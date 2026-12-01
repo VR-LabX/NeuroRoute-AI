@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 
 from api.app.db import RunStore
 from api.app.events import event_bus
+from api.app.evals.runner import run_benchmark_sync
 from api.app.executor import BoundedExecutor
 from api.app.planner import plan_run
 from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
@@ -207,3 +208,20 @@ async def get_trace(run_id: str) -> Dict[str, Any]:
         "receipt": run.receipt.model_dump() if run.receipt else None,
         "plan": run.plan.model_dump() if run.plan else None,
     }
+
+
+@router.post("/api/evals/run", response_model=Dict[str, Any])
+async def run_evals() -> Dict[str, Any]:
+    """Run the benchmark suite: baseline vs adaptive on identical cases.
+
+    Protected in deployment. Runs both pipelines on the same dataset,
+    computes metrics, and generates a comparison report.
+    """
+    try:
+        from api.app.evals.runner import BenchmarkRunner
+
+        runner = BenchmarkRunner()
+        result = await runner.run_dataset()
+        return result
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Benchmark failed: {exc}") from exc

@@ -39,3 +39,5 @@ mypy.ipynb
 *.db
 apps/web/.next/
 apps/web/node_modules/
+apps/web/.next/
+apps/web/node_modules/
