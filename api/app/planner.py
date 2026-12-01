@@ -1,11 +1,13 @@
 """Request Planner / Graph Generation (Stage 3 of the pipeline).
 
-Uses the Request Analyzer to classify the request, then builds a bounded
+Uses the Enhanced Request Analyzer to classify requests, then builds a bounded
 execution graph from registered, allowlisted components. The plan is validated
 by the GraphValidator before it can be executed.
 
 All routing rules are deterministic — no LLM controls permissions or budgets.
 """
+
+from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
@@ -17,6 +19,7 @@ from packages.shared_schemas.schemas import (
     RunRequest,
 )
 from api.app.analyzer import RequestAnalyzer
+from api.app.router_enhanced import EnhancedAnalyzer, RouteDecision
 from api.app.validator import GraphValidator
 
 # Hard bounds enforced outside the LLM
@@ -25,7 +28,7 @@ DEFAULT_MAX_NODES = 10
 DEFAULT_TIMEOUT_MS = 30000
 DEFAULT_MAX_RETRIES = 2
 
-_analyzer = RequestAnalyzer()
+_enhanced_analyzer = EnhancedAnalyzer()
 _validator = GraphValidator()
 
 
@@ -37,33 +40,35 @@ def plan_run(
     """Build a Plan from a RunRequest.
 
     Pipeline:
-    1. Analyze request (task type, complexity, risk, modalities)
-    2. Generate graph from allowlisted components based on classification
-    3. Validate plan against schema, allowlist, permissions, hard budgets
+    1. Enhanced Analyzer: classifies task type, complexity, risk (separate),
+       modalities, freshness, ambiguity; suggests mode
+    2. Graph Generation: builds bounded DAG from allowlisted components
+    3. Graph Validator: schema, allowlist, permissions, hard budget check
 
-    Returns a validated Plan ready for execution.
+    Returns a validated Plan with routing metadata attached.
     """
     files = files or []
 
-    # Stage 2: Analyze the request
-    analysis = _analyzer.analyze(request.query, request.mode, files)
-    mode = analysis["suggested_mode"]
-    task_type = analysis["task_type"]
-    complexity = analysis["complexity"]
-    risk = analysis["risk"]
-    modalities = analysis["modalities"]
+    # Stage 2: Enhanced analysis
+    analysis: RouteDecision = _enhanced_analyzer.analyze(
+        request.query, request.mode, files
+    )
+    mode = analysis.suggested_mode
+    task_type = analysis.task_type
+    complexity = analysis.complexity
+    risk = analysis.risk
+    modalities = analysis.modalities
 
     # Stage 3: Generate graph from allowlisted components
     nodes: List[Node] = []
     route: List[str] = []
 
     if task_type == "arithmetic":
-        # Easy request -> small model / deterministic calculator
         nodes.append(
             Node(
                 component_type="calculator",
                 component="calculator",
-                input={"expression": request.query, "node_id": "calc-1"},
+                input={"expression": request.query},
                 depends_on=[],
                 timeout_ms=5000,
                 max_retries=2,
@@ -73,9 +78,9 @@ def plan_run(
         route = ["calculator"]
 
     elif task_type == "document_qa":
-        # Moderate request -> retrieval + model (stronger if high_assurance/high risk)
         model_component = (
-            "mock-model-stronger" if mode == "high_assurance" or risk == "high"
+            "mock-model-stronger"
+            if mode == "high_assurance" or risk == "high"
             else "mock-model"
         )
         retrieval_node = Node(
@@ -106,7 +111,6 @@ def plan_run(
         route = ["mock-retrieval", model_component]
 
     elif task_type == "current_facts":
-        # Current facts -> retrieval + model
         retrieval_node = Node(
             component_type="retrieval",
             component="mock-retrieval",
@@ -136,7 +140,6 @@ def plan_run(
         route = ["mock-retrieval", model_component]
 
     else:
-        # General -> single model (stronger if high_assurance/high risk/high complexity)
         model_component = (
             "mock-model-stronger"
             if mode == "high_assurance" or risk == "high" or complexity == "high"
@@ -146,10 +149,7 @@ def plan_run(
             Node(
                 component_type="model",
                 component=model_component,
-                input={
-                    "prompt": request.query,
-                    "sources": [],
-                },
+                input={"prompt": request.query, "sources": []},
                 depends_on=[],
                 timeout_ms=10000,
                 max_retries=2,
@@ -157,10 +157,6 @@ def plan_run(
             )
         )
         route = [model_component]
-
-    # Handle multimodal inputs (vision/audio flagged but not yet processed in M2)
-    # In M2 we record the modality in the plan but route through text path.
-    # Future: add vision/audio processing nodes here.
 
     plan = Plan(
         run_id=run_id,
@@ -172,16 +168,30 @@ def plan_run(
         route=route,
     )
 
-    # Stage 3 (continued): Validate plan against schema, allowlist, permissions, budgets
+    # Validate plan
     _validator.validate(
         plan,
         allowed_tools=request.allowed_tools,
         max_cost_usd=request.max_cost_usd,
     )
 
-    # Attach analysis metadata to the plan for downstream stages
+    # Attach analysis metadata (enhanced routing info for UI)
     plan.dependencies = {
-        "analysis": analysis,
+        "analysis": {
+            "task_type": analysis.task_type,
+            "complexity": analysis.complexity,
+            "risk": analysis.risk,
+            "modalities": analysis.modalities,
+            "freshness_needed": analysis.freshness_needed,
+            "ambiguity": analysis.ambiguity,
+            "suggested_mode": analysis.suggested_mode.value if hasattr(analysis.suggested_mode, 'value') else analysis.suggested_mode,
+            "components": analysis.components,
+            "estimated_cost_usd": analysis.estimated_cost_usd,
+            "estimated_latency_ms": analysis.estimated_latency_ms,
+            "quality_threshold": analysis.quality_threshold,
+            "rationale": analysis.rationale,
+            "risk_separate_from_complexity": analysis.risk_separate_from_complexity,
+        },
         "task_type": task_type,
         "complexity": complexity,
         "risk": risk,
