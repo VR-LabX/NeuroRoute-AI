@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+.env
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Node / frontend
+node_modules/
+.next/
+out/
+dist/
+build/
+*.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Misc
+*.log
+.pytest_cache/
+.coverage
+htmlcov/
+mypy.ipynb
+*.db
