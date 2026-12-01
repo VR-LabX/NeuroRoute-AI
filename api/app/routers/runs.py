@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -21,13 +21,20 @@ _store = RunStore(db_path="neuroroute.db")
 
 @router.post("/api/runs", response_model=Dict[str, Any])
 async def create_run(request: RunRequest) -> Dict[str, Any]:
-    """Create a run from a query, mode, and budgets; return run_id."""
+    """Create a run from a query, mode, and budgets; return run_id.
+
+    Accepts JSON body per the RunRequest schema. File uploads are accepted
+    via the optional `files` field (list of file metadata dicts) for the MVP;
+    actual file content handling is behind the input gateway size/type limits.
+    """
     run_id = f"run_{__import__('uuid').uuid4().hex[:12]}"
+
     run = Run(run_id=run_id, status="created", mode=request.mode)
 
-    # Plan (graph generation) — may raise if plan violates bounds
+    # Plan (graph generation) — uses analyzer + validator
+    file_meta = request.files or []
     try:
-        plan = plan_run(request, run_id)
+        plan = plan_run(request, run_id, files=file_meta)
     except Exception as exc:
         run.status = "rejected"
         run.error = str(exc)
@@ -49,7 +56,11 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
             run_id=run_id,
             event_type=EventType.PLAN_CREATED,
             status="created",
-            payload={"nodes": [n.node_id for n in plan.nodes], "route": plan.route},
+            payload={
+                "nodes": [n.node_id for n in plan.nodes],
+                "route": plan.route,
+                "analysis": plan.dependencies,
+            },
         )
     )
     if _store:
@@ -61,11 +72,15 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
                 run_id=run_id,
                 event_type=EventType.PLAN_CREATED,
                 status="created",
-                payload={"nodes": [n.node_id for n in plan.nodes], "route": plan.route},
+                payload={
+                    "nodes": [n.node_id for n in plan.nodes],
+                    "route": plan.route,
+                    "analysis": plan.dependencies,
+                },
             )
         )
 
-    # Execute the graph in the background
+    # Execute the graph in the background (executor handles confidence + escalation)
     asyncio.create_task(_execute_background(run, plan))
 
     return {"run_id": run_id, "status": run.status, "route": plan.route}
@@ -85,8 +100,6 @@ async def _execute_background(run: Run, plan) -> None:
             if res.status == "completed" and res.output:
                 answer = str(res.output)
                 break
-        if not answer and any(r.status == "failed" for r in results.values()):
-            answer = None
 
         receipt = executor.build_receipt(answer=answer)
         run.receipt = receipt
@@ -98,7 +111,15 @@ async def _execute_background(run: Run, plan) -> None:
                 run_id=run.run_id,
                 event_type=EventType.RUN_COMPLETED,
                 status="completed",
-                payload={"stop_reason": receipt.stop_reason, "elapsed_ms": receipt.elapsed_ms},
+                payload={
+                    "stop_reason": receipt.stop_reason,
+                    "elapsed_ms": receipt.elapsed_ms,
+                    "confidence": (
+                        plan.dependencies.get("confidence", {})
+                        if plan.dependencies
+                        else {}
+                    ),
+                },
             )
         )
         if _store:
@@ -107,7 +128,10 @@ async def _execute_background(run: Run, plan) -> None:
                     run_id=run.run_id,
                     event_type=EventType.RUN_COMPLETED,
                     status="completed",
-                    payload={"stop_reason": receipt.stop_reason, "elapsed_ms": receipt.elapsed_ms},
+                    payload={
+                        "stop_reason": receipt.stop_reason,
+                        "elapsed_ms": receipt.elapsed_ms,
+                    },
                 )
             )
     except Exception as exc:  # noqa: BLE001
@@ -131,8 +155,6 @@ async def get_run(run_id: str) -> Dict[str, Any]:
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
 
-    # Rehydrate node results from the store so the top-level `results` field
-    # is consistent with the receipt's `node_results`.
     node_results = _store.get_node_results(run_id)
     results = {k: v.model_dump() for k, v in node_results.items()}
 

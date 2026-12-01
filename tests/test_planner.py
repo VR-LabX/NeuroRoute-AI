@@ -12,10 +12,12 @@ def test_arithmetic_routes_to_calculator():
     assert plan.nodes[0].input["expression"] == "2 + 2 * 3"
 
 
-def test_non_arithmetic_abstains_empty_plan():
+def test_non_arithmetic_routes_to_model():
+    """M2: general queries route to a model node (not empty plan)."""
     plan = plan_run(RunRequest(query="Explain quantum physics"), run_id="run_2")
-    assert len(plan.nodes) == 0
-    assert plan.route == []
+    assert len(plan.nodes) == 1
+    assert plan.nodes[0].component_type == "model"
+    assert len(plan.route) == 1
 
 
 def test_plan_respects_bounds():

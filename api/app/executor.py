@@ -1,8 +1,11 @@
-"""Bounded DAG executor for M1.
+"""Bounded DAG executor with confidence check and escalation (Stages 4-6).
 
 Runs nodes from a Plan, preserving dependency order, running independent nodes
 concurrently, emitting structured events, and enforcing per-node timeouts,
 retry limits, max node count, max depth, and total timeout.
+
+After execution, runs a Confidence Check (Stage 5) and, if needed, an
+Escalation/Termination decision (Stage 6) — bounded repair/escalate/abstain.
 
 All limits are enforced in code — outside the model — and cannot be overridden
 by model output.
@@ -23,7 +26,14 @@ from packages.shared_schemas.schemas import (
     Run,
 )
 from api.app.adapters.mock import MockModelAdapter, node_result_from_adapter
+from api.app.adapters.retrieval import MockRetrievalAdapter, node_result_from_retrieval
+from api.app.adapters.stronger import (
+    StrongerMockModelAdapter,
+    node_result_from_adapter as stronger_result_from_adapter,
+)
 from api.app.tools.calculator import run_calculator
+from api.app.confidence import ConfidenceChecker
+from api.app.escalation import EscalationController
 from api.app.events import event_bus
 
 
@@ -32,7 +42,7 @@ class ExecutionError(Exception):
 
 
 class BoundedExecutor:
-    """Executes a Plan as a bounded DAG."""
+    """Executes a Plan as a bounded DAG, with confidence check and escalation."""
 
     def __init__(self, run: Run, plan: Plan, store=None) -> None:
         self.run = run
@@ -41,8 +51,12 @@ class BoundedExecutor:
         self.results: Dict[str, NodeResult] = {}
         self._started = time.monotonic()
         self._adapter = MockModelAdapter()
+        self._stronger_adapter = StrongerMockModelAdapter()
+        self._retrieval_adapter = MockRetrievalAdapter()
         self._stop_reason = "completed"
         self._aborted = False
+        self._escalation_rounds = 0
+        self._max_escalation_rounds = plan.max_retries or 2
 
     # -- lifecycle events -------------------------------------------------
 
@@ -69,7 +83,6 @@ class BoundedExecutor:
     async def _run_node(self, node: Node) -> NodeResult:
         await self._emit(EventType.NODE_STARTED, "running", node.node_id)
 
-        # Respect per-node timeout with retries
         last_error: Optional[str] = None
         for attempt in range(node.max_retries + 1):
             try:
@@ -102,7 +115,6 @@ class BoundedExecutor:
                     {"error": last_error, "attempt": attempt + 1},
                 )
 
-        # All retries exhausted -> failed
         failed = NodeResult(
             node_id=node.node_id,
             status="failed",
@@ -120,43 +132,49 @@ class BoundedExecutor:
         return failed
 
     async def _execute_once(self, node: Node) -> NodeResult:
-        if node.component_type == "calculator" or node.component == "calculator":
+        comp = node.component
+        ctype = node.component_type
+
+        if ctype == "calculator" or comp == "calculator":
             return run_calculator(node.input)
-        if node.component == "mock-model":
+        if comp == "mock-model":
             adapter_result = await self._adapter.generate(
-                node.input, {"model": node.component, "tier": "lightweight"}
+                node.input, {"model": comp, "tier": "lightweight"}
             )
             return node_result_from_adapter(node.node_id, adapter_result)
-        raise ExecutionError(f"Unknown or unregistered component: {node.component}")
+        if comp == "mock-model-stronger":
+            adapter_result = await self._stronger_adapter.generate(
+                node.input, {"model": comp, "tier": "stronger"}
+            )
+            return stronger_result_from_adapter(node.node_id, adapter_result)
+        if comp == "mock-retrieval":
+            query = node.input.get("query", "")
+            adapter_result = await self._retrieval_adapter.retrieve(
+                query, {"model": comp}
+            )
+            return node_result_from_retrieval(node.node_id, adapter_result)
+        raise ExecutionError(f"Unknown or unregistered component: {comp}")
 
     # -- DAG orchestration ------------------------------------------------
 
-    async def execute(self) -> Dict[str, NodeResult]:
-        await self._emit(EventType.RUN_CREATED, "created")
-        # Note: the run row was already inserted by the API endpoint; we only
-        # refresh its status here to avoid a duplicate primary-key insert.
-        if self.store:
-            self.store.update_run_status(self.run.run_id, "created")
+    async def _execute_dag(self, nodes: List[Node]) -> Dict[str, NodeResult]:
+        """Execute a list of nodes as a bounded DAG. Returns node_id -> result."""
+        results: Dict[str, NodeResult] = {}
 
-        # Validate node count bound before execution
-        if len(self.plan.nodes) > self.plan.max_nodes:
-            raise ExecutionError(f"Plan has {len(self.plan.nodes)} nodes > max_nodes {self.plan.max_nodes}")
-
-        # Build adjacency / in-degree
-        node_map: Dict[str, Node] = {n.node_id: n for n in self.plan.nodes}
-        dependents: Dict[str, List[str]] = {n.node_id: [] for n in self.plan.nodes}
-        in_degree: Dict[str, int] = {n.node_id: len(n.depends_on) for n in self.plan.nodes}
-        for n in self.plan.nodes:
+        node_map: Dict[str, Node] = {n.node_id: n for n in nodes}
+        dependents: Dict[str, List[str]] = {n.node_id: [] for n in nodes}
+        in_degree: Dict[str, int] = {n.node_id: len(n.depends_on) for n in nodes}
+        for n in nodes:
             for dep in n.depends_on:
                 dependents.setdefault(dep, []).append(n.node_id)
 
-        # Validate dependencies exist
-        for n in self.plan.nodes:
+        for n in nodes:
             for dep in n.depends_on:
                 if dep not in node_map:
-                    raise ExecutionError(f"Node {n.node_id} depends on unknown node {dep}")
+                    raise ExecutionError(
+                        f"Node {n.node_id} depends on unknown node {dep}"
+                    )
 
-        # Ready queue: nodes with in_degree 0
         ready: List[str] = [nid for nid, deg in in_degree.items() if deg == 0]
         running: Dict[str, asyncio.Task] = {}
 
@@ -164,14 +182,12 @@ class BoundedExecutor:
             if self._aborted:
                 break
 
-            # Global timeout bound
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
             if elapsed_ms >= self.plan.timeout_ms:
                 self._stop_reason = "global_timeout"
                 self._aborted = True
                 break
 
-            # Launch newly ready nodes
             while ready:
                 nid = ready.pop(0)
                 task = asyncio.create_task(self._run_node(node_map[nid]))
@@ -180,7 +196,6 @@ class BoundedExecutor:
             if not running:
                 break
 
-            # Wait for at least one running node to finish
             done, _ = await asyncio.wait(
                 running.values(), return_when=asyncio.FIRST_COMPLETED
             )
@@ -188,47 +203,181 @@ class BoundedExecutor:
             for task in done:
                 nid = next(k for k, v in running.items() if v is task)
                 result = await task
-                self.results[nid] = result
+                results[nid] = result
                 del running[nid]
 
-                # If a node failed and has dependents, skip dependents
                 if result.status == "failed":
                     for dep_nid in dependents.get(nid, []):
-                        if dep_nid not in self.results and dep_nid not in running:
+                        if dep_nid not in results and dep_nid not in running:
                             skipped = NodeResult(
                                 node_id=dep_nid,
                                 status="skipped",
                                 error=f"Dependency {nid} failed",
                             )
-                            self.results[dep_nid] = skipped
+                            results[dep_nid] = skipped
                             await self._emit(
                                 EventType.NODE_FAILED,
                                 "skipped",
                                 dep_nid,
                                 {"reason": f"dependency {nid} failed"},
                             )
-                            # propagate skip to its dependents
                             ready = [r for r in ready if r != dep_nid]
-                            # decrement in-degree of dependents
                             for dd in dependents.get(dep_nid, []):
                                 in_degree[dd] -= 1
                                 if in_degree[dd] == 0:
                                     ready.append(dd)
 
-                # Decrement in-degree of dependents, add newly ready
                 for dep_nid in dependents.get(nid, []):
                     in_degree[dep_nid] -= 1
-                    if in_degree[dep_nid] == 0 and dep_nid not in self.results and dep_nid not in running:
+                    if (
+                        in_degree[dep_nid] == 0
+                        and dep_nid not in results
+                        and dep_nid not in running
+                    ):
                         ready.append(dep_nid)
 
-        # Determine stop reason
+        return results
+
+    # -- confidence + escalation (Stages 5-6) ----------------------------
+
+    def _extract_sources(self, results: Dict[str, NodeResult]) -> List[Dict[str, Any]]:
+        sources: List[Dict[str, Any]] = []
+        for r in results.values():
+            output = r.output or {}
+            if isinstance(output, dict) and "sources" in output:
+                sources.extend(output["sources"])
+        return sources
+
+    async def execute(self) -> Dict[str, NodeResult]:
+        await self._emit(EventType.RUN_CREATED, "created")
+        if self.store:
+            self.store.update_run_status(self.run.run_id, "created")
+
+        if len(self.plan.nodes) > self.plan.max_nodes:
+            raise ExecutionError(
+                f"Plan has {len(self.plan.nodes)} nodes > max_nodes {self.plan.max_nodes}"
+            )
+
+        # Extract analysis metadata from plan
+        analysis = self.plan.dependencies or {}
+        task_type = analysis.get("task_type", "general")
+        mode = analysis.get("mode", "balanced")
+
+        # Stage 4: Execute the initial DAG
+        if len(self.plan.nodes) == 0:
+            # Empty plan -> abstain, no escalation
+            self._stop_reason = "abstained_no_route"
+            await self._emit(
+                EventType.RUN_ABSTAINED,
+                "abstained",
+                payload={"reason": "no route matches request"},
+            )
+            return self.results
+
+        self.results = await self._execute_dag(self.plan.nodes)
+
+        # Stage 5: Confidence Check
         any_failed = any(r.status == "failed" for r in self.results.values())
+        validation_passed = not any_failed and len(self.results) > 0
+        sources = self._extract_sources(self.results)
+
+        checker = ConfidenceChecker(mode=mode)
+        confidence = checker.check(
+            task_type=task_type,
+            results={k: v.model_dump() for k, v in self.results.items()},
+            validation_passed=validation_passed,
+            sources=sources,
+        )
+
+        await self._emit(
+            EventType.VALIDATION_COMPLETED,
+            "completed" if validation_passed else "failed",
+            payload={
+                "confidence_level": confidence["level"],
+                "confidence_score": confidence["score"],
+                "evidence": confidence["evidence"],
+                "passes_threshold": confidence["passes_threshold"],
+            },
+        )
+
+        # Stage 6: Escalation / Termination
+        current_cost = sum(
+            (r.cost_usd or 0.0) for r in self.results.values() if r.cost_usd is not None
+        )
+        controller = EscalationController(
+            max_retries=self._max_escalation_rounds,
+            max_cost_usd=self.plan.timeout_ms and 1.00,  # hard cap
+            current_cost_usd=current_cost,
+        )
+
+        decision = controller.decide(
+            confidence=confidence,
+            results={k: v.model_dump() for k, v in self.results.items()},
+            plan=self.plan,
+            task_type=task_type,
+        )
+
+        if decision["action"] == "escalate" and decision["additional_nodes"]:
+            self._escalation_rounds += 1
+            await self._emit(
+                EventType.ESCALATION_TRIGGERED,
+                "triggered",
+                payload={
+                    "reason": decision["reason"],
+                    "round": self._escalation_rounds,
+                    "added_nodes": [n.node_id for n in decision["additional_nodes"]],
+                },
+            )
+
+            # Merge new nodes into the plan and re-execute only the new ones
+            new_nodes = decision["additional_nodes"]
+            self.plan.nodes.extend(new_nodes)
+            self.plan.max_nodes = min(
+                self.plan.max_nodes + len(new_nodes), self.plan.max_nodes * 2
+            )
+
+            # Re-execute only newly added nodes (dependencies already resolved)
+            new_results = await self._execute_dag(new_nodes)
+            self.results.update(new_results)
+
+            # Re-run confidence check after escalation
+            any_failed = any(r.status == "failed" for r in self.results.values())
+            validation_passed = not any_failed and len(self.results) > 0
+            sources = self._extract_sources(self.results)
+            confidence = checker.check(
+                task_type=task_type,
+                results={k: v.model_dump() for k, v in self.results.items()},
+                validation_passed=validation_passed,
+                sources=sources,
+            )
+
+            await self._emit(
+                EventType.VALIDATION_COMPLETED,
+                "completed" if validation_passed else "failed",
+                payload={
+                    "confidence_level": confidence["level"],
+                    "confidence_score": confidence["score"],
+                    "evidence": confidence["evidence"],
+                    "passes_threshold": confidence["passes_threshold"],
+                    "escalation_round": self._escalation_rounds,
+                },
+            )
+
+        # Determine final stop reason
         if self._aborted:
             self._stop_reason = "global_timeout"
-        elif any_failed:
+        elif decision["action"] == "abstain":
+            self._stop_reason = decision["stop_reason"]
+        elif decision["action"] == "terminate":
+            self._stop_reason = "completed"
+        elif any(r.status == "failed" for r in self.results.values()):
             self._stop_reason = "node_failure"
         elif not self.results and not self.plan.nodes:
             self._stop_reason = "abstained_no_route"
+
+        # Store confidence in plan for receipt building
+        self.plan.dependencies["confidence"] = confidence
+        self.plan.dependencies["escalation_decision"] = decision
 
         return self.results
 
@@ -239,17 +388,21 @@ class BoundedExecutor:
             (r.cost_usd or 0.0) for r in self.results.values() if r.cost_usd is not None
         )
         any_failed = any(r.status == "failed" for r in self.results.values())
-        validation_status = "failed" if any_failed else ("passed" if self.results else "skipped")
+        confidence = self.plan.dependencies.get("confidence", {})
+        escalation = self.plan.dependencies.get("escalation_decision", {})
+
+        validation_status = (
+            "failed" if any_failed else ("passed" if self.results else "skipped")
+        )
         elapsed_ms = int((time.monotonic() - self._started) * 1000)
 
         if self._aborted:
             validation_status = "timeout"
-            self._stop_reason = "global_timeout"
         elif not self.results and not self.plan.nodes:
             validation_status = "abstained"
-            self._stop_reason = "abstained_no_route"
 
         route = [r.component for r in self.plan.nodes]
+
         return Receipt(
             run_id=self.run.run_id,
             route=route,
@@ -260,7 +413,16 @@ class BoundedExecutor:
             stop_reason=self._stop_reason,
             answer=answer,
             node_results=self.results,
-            evidence=[],
+            evidence=[
+                {
+                    "confidence_level": confidence.get("level"),
+                    "confidence_score": confidence.get("score"),
+                    "confidence_evidence": confidence.get("evidence", []),
+                    "escalation_action": escalation.get("action"),
+                    "escalation_reason": escalation.get("reason"),
+                    "escalation_rounds": self._escalation_rounds,
+                }
+            ],
         )
 
 

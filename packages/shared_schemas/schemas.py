@@ -82,6 +82,7 @@ class RunRequest(BaseModel):
     max_cost_usd: Optional[float] = Field(default=None, ge=0)
     latency_target_ms: Optional[int] = Field(default=None, ge=0)
     allowed_tools: Optional[List[str]] = None
+    files: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
 
 
 class Node(BaseModel):
@@ -101,7 +102,7 @@ class Plan(BaseModel):
     plan_id: str = Field(default_factory=_new_id)
     run_id: str
     nodes: List[Node] = Field(default_factory=list)
-    dependencies: Dict[str, List[str]] = Field(default_factory=dict)
+    dependencies: Dict[str, Any] = Field(default_factory=dict)
     max_depth: int = Field(default=5, ge=1, le=20)
     max_nodes: int = Field(default=10, ge=1, le=100)
     timeout_ms: int = Field(default=30000, ge=1000)
