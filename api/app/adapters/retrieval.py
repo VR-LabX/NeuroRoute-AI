@@ -1,122 +1,65 @@
-"""Mock retrieval adapter — no network, no API keys.
+"""Retrieval adapter — wraps the keyword retriever as a ModelAdapter.
 
-Returns canned document passages with source provenance. Used to satisfy the
-'retrieval' computational component for document-grounded questions.
+Returns passages with source URLs/timestamps for citation. Implements the
+ModelAdapter interface so retrieval is a first-class component in the graph.
 """
 
 import time
 from typing import Any, Dict
 
+from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
+from api.app.retrieval.keyword import default_retriever
 from packages.shared_schemas.schemas import NodeResult
 
 
-class MockRetrievalAdapter:
-    """Mock retrieval provider.
+class RetrievalAdapter(ModelAdapter):
+    """Retrieval provider backed by keyword search over an in-memory index."""
 
-    retrieve(query, config) -> (passages, sources, usage, metadata)
-    """
+    def __init__(self, name: str = "mock-retrieval") -> None:
+        super().__init__(name=name, tier="lightweight")
+        _registry.register(name, self)
 
-    def __init__(self, name: str = "mock-retrieval"):
-        self.name = name
+    async def generate(
+        self, request: Dict[str, Any], model_config: Dict[str, Any]
+    ) -> AdapterResult:
+        """Retrieve passages for a query.
 
-        # Canned knowledge base: source_id -> (title, url, content)
-        self._kb: Dict[str, Dict[str, str]] = {
-            "src_neuroscience_1": {
-                "title": "Introduction to Neuroscience",
-                "url": "https://example.org/neuroscience-intro",
-                "content": "Neuroscience is the scientific study of the nervous system. "
-                           "It combines biology, chemistry, and physics to understand "
-                           "how neurons communicate and how the brain produces behavior.",
-            },
-            "src_neuroscience_2": {
-                "title": "Neurons and Synapses",
-                "url": "https://example.org/neurons-synapses",
-                "content": "Neurons transmit signals via electrical impulses called "
-                           "action potentials. Communication between neurons occurs "
-                           "at synapses through neurotransmitter release.",
-            },
-            "src_ai_1": {
-                "title": "AI Inference Basics",
-                "url": "https://example.org/ai-inference",
-                "content": "AI inference is the process of running a trained model "
-                           "to make predictions on new data. Adaptive inference routes "
-                           "different inputs to different computational paths.",
-            },
-        }
-
-    async def retrieve(
-        self,
-        query: str,
-        config: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """Retrieve relevant passages for a query.
-
-        Returns passages with source URLs/timestamps for citation.
+        request: {"query": str, ...}
+        model_config: {"model": str, ...}
         """
         start = time.monotonic()
-        q_lower = query.lower()
+        query = request.get("query", "")
+        top_k = request.get("top_k", 3)
 
-        matches = []
-        for src_id, src in self._kb.items():
-            score = 0
-            content_lower = src["content"].lower()
-            title_lower = src["title"].lower()
-            for term in q_lower.split():
-                if term in content_lower:
-                    score += 1
-                if term in title_lower:
-                    score += 2
-            if score > 0:
-                matches.append((score, src_id, src))
+        result = default_retriever.retrieve(query, top_k=top_k)
 
-        matches.sort(key=lambda x: -x[0])
-        top = matches[:3]
+        # Build a synthesized text output from retrieved passages
+        passages = result.get("passages", [])
+        if passages:
+            parts = []
+            for p in passages:
+                parts.append(f"[{p['source_title']}] {p['snippet']}")
+            output = "\n\n".join(parts)
+        else:
+            output = "No relevant passages found."
 
-        passages = []
-        sources = []
-        for score, src_id, src in top:
-            passages.append(
-                {
-                    "source_id": src_id,
-                    "title": src["title"],
-                    "url": src["url"],
-                    "snippet": src["content"][:200],
-                    "relevance_score": score,
-                }
-            )
-            sources.append(
-                {
-                    "source_id": src_id,
-                    "title": src["title"],
-                    "url": src["url"],
-                    "timestamp": "2026-12-01T00:00:00Z",
-                }
-            )
-
-        duration_ms = int((time.monotonic() - start) * 1000)
-        return {
-            "passages": passages,
-            "sources": sources,
-            "usage": {"passages_retrieved": len(passages)},
-            "provider": "mock",
-            "model": self.name,
-            "duration_ms": duration_ms,
-            "cost_basis": "estimated",
-            "cost_usd": 0.0,
-        }
+        duration_ms = result.get("duration_ms", int((time.monotonic() - start) * 1000))
+        return AdapterResult(
+            output=output,
+            provider=result.get("provider", "mock"),
+            model=result.get("model", self.name),
+            tier=self.tier,
+            usage=result.get("usage", {}),
+            cost_usd=result.get("cost_usd", 0.0),
+            cost_basis=result.get("cost_basis", "estimated"),
+            duration_ms=duration_ms,
+            metadata={
+                "passages": passages,
+                "sources": result.get("sources", []),
+                "passages_retrieved": len(passages),
+            },
+        )
 
 
-def node_result_from_retrieval(node_id: str, adapter_result: Dict[str, Any]) -> NodeResult:
-    return NodeResult(
-        node_id=node_id,
-        status="completed",
-        output={
-            "passages": adapter_result["passages"],
-            "sources": adapter_result["sources"],
-        },
-        duration_ms=adapter_result.get("duration_ms", 0),
-        provider=adapter_result.get("provider", "mock"),
-        usage=adapter_result.get("usage"),
-        cost_basis=adapter_result.get("cost_basis", "estimated"),
-        cost_usd=adapter_result.get("cost_usd", 0.0),
-    )
+def node_result_from_retrieval(node_id: str, result: AdapterResult) -> NodeResult:
+    return result.to_node_result(node_id)

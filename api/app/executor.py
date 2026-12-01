@@ -25,12 +25,7 @@ from packages.shared_schemas.schemas import (
     Receipt,
     Run,
 )
-from api.app.adapters.mock import MockModelAdapter, node_result_from_adapter
-from api.app.adapters.retrieval import MockRetrievalAdapter, node_result_from_retrieval
-from api.app.adapters.stronger import (
-    StrongerMockModelAdapter,
-    node_result_from_adapter as stronger_result_from_adapter,
-)
+from api.app.adapters.base import AdapterResult, registry as adapter_registry
 from api.app.tools.calculator import run_calculator
 from api.app.confidence import ConfidenceChecker
 from api.app.escalation import EscalationController
@@ -50,9 +45,6 @@ class BoundedExecutor:
         self.store = store
         self.results: Dict[str, NodeResult] = {}
         self._started = time.monotonic()
-        self._adapter = MockModelAdapter()
-        self._stronger_adapter = StrongerMockModelAdapter()
-        self._retrieval_adapter = MockRetrievalAdapter()
         self._stop_reason = "completed"
         self._aborted = False
         self._escalation_rounds = 0
@@ -137,23 +129,16 @@ class BoundedExecutor:
 
         if ctype == "calculator" or comp == "calculator":
             return run_calculator(node.input)
-        if comp == "mock-model":
-            adapter_result = await self._adapter.generate(
-                node.input, {"model": comp, "tier": "lightweight"}
-            )
-            return node_result_from_adapter(node.node_id, adapter_result)
-        if comp == "mock-model-stronger":
-            adapter_result = await self._stronger_adapter.generate(
-                node.input, {"model": comp, "tier": "stronger"}
-            )
-            return stronger_result_from_adapter(node.node_id, adapter_result)
-        if comp == "mock-retrieval":
-            query = node.input.get("query", "")
-            adapter_result = await self._retrieval_adapter.retrieve(
-                query, {"model": comp}
-            )
-            return node_result_from_retrieval(node.node_id, adapter_result)
-        raise ExecutionError(f"Unknown or unregistered component: {comp}")
+
+        # Look up the component in the adapter registry
+        adapter = adapter_registry.get(comp)
+        if adapter is None:
+            raise ExecutionError(f"Component '{comp}' not registered in adapter registry")
+
+        # Component name doubles as model identifier in model_config
+        model_config = {"model": comp, "tier": adapter.tier}
+        result: AdapterResult = await adapter.generate(node.input, model_config)
+        return result.to_node_result(node.node_id)
 
     # -- DAG orchestration ------------------------------------------------
 

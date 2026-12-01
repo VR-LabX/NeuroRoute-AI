@@ -4,22 +4,34 @@ An Adaptive, Self-Optimizing Agentic AI Inference Engine
 
 ## Status
 
-Milestone **M1** complete — schemas, mock model adapter, deterministic calculator, bounded graph executor, SSE event stream, SQLite persistence, and FastAPI API. Runs with **zero API keys**.
+Milestone **M3** complete — schemas, mock + stronger model adapters, retrieval adapter, Hugging Face optional adapter, adapter registry, bounded graph executor, confidence check, bounded escalation/abstention, SSE event stream, SQLite persistence, and FastAPI API. Runs with **zero API keys**.
 
 ## Repository layout
 
 ```
-api/                # FastAPI backend (app + routers)
+api/                # FastAPI backend
   app/
-    main.py         # FastAPI app + /health
+    main.py         # FastAPI app + /health (with adapter status)
     routers/runs.py # POST /api/runs, GET /api/runs/{id}, SSE /events, GET /trace
-    planner.py      # deterministic request -> graph planner
-    executor.py     # bounded DAG executor (timeouts, retries, bounds)
+    planner.py      # request analyzer + graph planner + validator integration
+    executor.py     # bounded DAG executor + confidence check + escalation
     events.py       # in-memory event bus for SSE
     db.py           # SQLite run/event/result store
-    adapters/mock.py # no-key mock model adapter
+    adapters/
+      base.py       # ModelAdapter ABC + AdapterRegistry
+      mock.py       # lightweight mock model adapter (no keys)
+      stronger.py   # stronger mock model tier
+      retrieval.py  # retrieval adapter wrapping keyword retriever
+      hf.py         # optional Hugging Face adapter (degrades gracefully)
+    retrieval/
+      chunker.py    # deterministic text chunking with source provenance
+      keyword.py    # keyword/BM25-style retrieval over in-memory index
+    analyzer.py     # request analyzer: task type, complexity, risk, modalities
+    validator.py    # graph validator: allowlist, bounds, cycles pre-execution
+    confidence.py   # evidence-based confidence checker (per-mode thresholds)
+    escalation.py   # bounded escalation/termination controller
     tools/calculator.py # safe deterministic arithmetic (AST whitelist)
-packages/shared-schemas/  # Pydantic request/plan/node/event/receipt models
+packages/shared_schemas/  # Pydantic request/plan/node/event/receipt models
 evals/datasets/   # versioned benchmark cases (JSONL)
 evals/reports/    # generated benchmark outputs
 docs/             # architecture & decision records
@@ -40,18 +52,21 @@ pip install -r requirements.txt
 # 3. Run the API
 uvicorn api.app.main:app --reload --port 8000
 
-# 4. Submit a run (arithmetic routes to the calculator)
+# 4. Check health (shows registered adapters)
+curl http://localhost:8000/health
+
+# 5. Submit a run (arithmetic routes to the calculator)
 curl -X POST http://localhost:8000/api/runs \
   -H "Content-Type: application/json" \
   -d '{"query": "2 + 2 * 3", "mode": "balanced"}'
 
-# 5. Poll for the result / receipt
+# 6. Poll for the result / receipt
 curl http://localhost:8000/api/runs/{run_id}
 
-# 6. Stream execution events (SSE)
+# 7. Stream execution events (SSE)
 curl -N http://localhost:8000/api/runs/{run_id}/events
 
-# 7. Get the sanitized trace
+# 8. Get the sanitized trace
 curl http://localhost:8000/api/runs/{run_id}/trace
 ```
 
@@ -61,15 +76,40 @@ curl http://localhost:8000/api/runs/{run_id}/trace
 pytest -q
 ```
 
-## M1 acceptance criteria (verifiable)
+## Pipeline stages (per request)
 
-- `POST /api/runs` with an arithmetic query returns a `run_id` and route `["calculator"]`
-- SSE emits real `run.created → plan.created → node.started → node.completed → run.completed` events
-- `GET /api/runs/{id}` returns the answer plus a receipt (route, elapsed time, cost labeled estimate, validation status, stop reason)
-- Non-arithmetic input returns a qualified / abstained response (no hallucinated answer)
-- Calculator rejects arbitrary code (`__import__`, `open`, names, calls)
+| Stage | Component | Description |
+|-------|-----------|-------------|
+| 1. Input | API gateway | Validates query/mode/budgets, creates run_id |
+| 2. Complexity Estimator | Request analyzer | Task type, complexity, risk (separate), modalities, freshness |
+| 3. Graph Generation | Planner | Builds bounded DAG from allowlisted components |
+| 3. Graph Validation | Graph validator | Schema, allowlist, permissions, budget — pre-execution |
+| 4. Execution | Bounded DAG executor | Concurrent, dependency-ordered, timeouts, retries |
+| 5. Confidence Check | Confidence checker | Evidence-based, per-mode thresholds |
+| 6. Escalation/Termination | Escalation controller | Targeted repair or transparent abstention |
+
+## Route examples
+
+| Query | Mode | Route | Components |
+|-------|------|-------|------------|
+| "2 + 2 * 3" | balanced | `["calculator"]` | calculator |
+| "What does the document say?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
+| "What is the latest news?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
+| "Explain AI inference" | high_assurance | `["mock-model-stronger"]` | stronger model |
+
+## M3 acceptance criteria (verifiable)
+
+- `POST /api/runs` returns a `run_id` with route and executes via SSE stream
+- At least 4 computational components: calculator, mock-model, mock-model-stronger, mock-retrieval
+- At least 4 distinct routes: arithmetic, document_qa, current_facts, general
+- Confidence estimation with per-mode thresholds (fast/balanced/high_assurance)
+- Cost/latency tracking: cost_usd, cost_basis (estimated/unavailable), elapsed_ms
+- Bounded escalation: failed validation → targeted repair or transparent abstention
+- Hugging Face adapter optional: degrades gracefully without HF_TOKEN/HF_MODEL
+- No LLM-generated arbitrary code execution; calculator uses AST whitelist
 - All bounds enforced: max nodes, max depth, per-node timeout, max retries, global timeout
-- Runs with zero API keys (mock adapter is default)
+- Runs with zero API keys (mock adapters are default)
+- HF token never appears in adapter output or metadata
 
 ## Project rules
 

@@ -60,3 +60,19 @@ def test_analysis_result_wrapper():
     wrapped = AnalysisResult(data)
     assert wrapped.task_type == "arithmetic"
     assert wrapped.risk == "low"
+
+
+def test_meaning_of_life_is_general_not_current_facts():
+    """'what is the' should not over-match current_facts for philosophical questions."""
+    a = RequestAnalyzer()
+    result = a.analyze("What is the meaning of life?")
+    assert result["task_type"] == "general"
+    assert result["freshness_needed"] is False
+
+
+def test_what_is_the_latest_is_current_facts():
+    """Specific current-facts phrasing should still be detected."""
+    a = RequestAnalyzer()
+    result = a.analyze("What is the latest news about AI?")
+    assert result["task_type"] == "current_facts"
+    assert result["freshness_needed"] is True

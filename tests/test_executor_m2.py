@@ -34,9 +34,9 @@ async def test_arithmetic_end_to_end():
 
 @pytest.mark.asyncio
 async def test_retrieval_node():
-    from api.app.adapters.retrieval import MockRetrievalAdapter, node_result_from_retrieval
-    adapter = MockRetrievalAdapter()
-    result = await adapter.retrieve("neurons", {})
+    from api.app.adapters.retrieval import RetrievalAdapter, node_result_from_retrieval
+    adapter = RetrievalAdapter()
+    result = await adapter.generate({"query": "neurons"}, {"model": "mock-retrieval"})
     node_result = node_result_from_retrieval("r1", result)
     assert node_result.status == "completed"
     assert len(node_result.output["passages"]) > 0

@@ -28,7 +28,10 @@ _DOCUMENT_HINTS = re.compile(
     r"\b(pdf|document|file|upload|attachment|page|chapter|section)\b", re.IGNORECASE
 )
 _CURRENT_FACTS_HINTS = re.compile(
-    r"\b(today|now|current|latest|news|weather|stock|price|who is|what is the)|^what happened|^when did",
+    r"\b(today|now|current|latest|breaking news|weather forecast|stock price|"
+    r"who is the (president|prime minister|ceo)|"
+    r"what is the (latest|current|price of|weather in|stock of)|"
+    r"^what happened|^when did|^who won)",
     re.IGNORECASE,
 )
 _VISION_HINTS = re.compile(r"\b(image|photo|picture|screenshot|diagram|chart)\b", re.IGNORECASE)
