@@ -37,3 +37,5 @@ Thumbs.db
 htmlcov/
 mypy.ipynb
 *.db
+apps/web/.next/
+apps/web/node_modules/
