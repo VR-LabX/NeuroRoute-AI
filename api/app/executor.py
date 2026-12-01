@@ -30,6 +30,7 @@ from api.app.tools.calculator import run_calculator
 from api.app.confidence import ConfidenceChecker
 from api.app.escalation import EscalationController
 from api.app.events import event_bus
+from api.app.verification import Verifier
 
 
 class ExecutionError(Exception):
@@ -257,21 +258,61 @@ class BoundedExecutor:
                 "abstained",
                 payload={"reason": "no route matches request"},
             )
+            self.plan.dependencies["escalation_decision"] = {
+                "action": "abstain",
+                "reason": "no route matches request",
+                "stop_reason": "abstained_no_route",
+            }
+            self.plan.dependencies["verification"] = []
             return self.results
 
         self.results = await self._execute_dag(self.plan.nodes)
 
-        # Stage 5: Confidence Check
+        # Stage 5a: Verification (task-specific evidence checks)
+        verifier = Verifier()
+        plan_deps = self.plan.dependencies or {}
+        verification_results = verifier.verify(
+            task_type=task_type,
+            node_results=self.results,
+            plan_dependencies=plan_deps,
+        )
+
+        # Emit verification events per node
+        for vr in verification_results:
+            await self._emit(
+                EventType.VALIDATION_COMPLETED,
+                "completed" if vr.passed else "failed",
+                node_id=vr.node_id,
+                payload={
+                    "checks": [c.name for c in vr.checks],
+                    "all_passed": vr.passed,
+                    "evidence": [e for e in vr.evidence],
+                },
+            )
+
+        # Overall validation_passed: no node failures AND all verifications passed
         any_failed = any(r.status == "failed" for r in self.results.values())
-        validation_passed = not any_failed and len(self.results) > 0
+        all_verifications_passed = all(vr.passed for vr in verification_results)
+        validation_passed = not any_failed and len(self.results) > 0 and all_verifications_passed
+
+        # Collect sources from retrieval outputs
         sources = self._extract_sources(self.results)
 
+        # Stage 5b: Confidence Check (evidence-based)
         checker = ConfidenceChecker(mode=mode)
         confidence = checker.check(
             task_type=task_type,
             results={k: v.model_dump() for k, v in self.results.items()},
             validation_passed=validation_passed,
             sources=sources,
+        )
+
+        # Add verification evidence to confidence evidence
+        confidence["evidence"].extend(
+            [
+                f"verification: {vr.node_id} checks={[c.name for c in vr.checks]} passed={vr.passed}"
+                for vr in verification_results
+            ]
         )
 
         await self._emit(
@@ -282,6 +323,14 @@ class BoundedExecutor:
                 "confidence_score": confidence["score"],
                 "evidence": confidence["evidence"],
                 "passes_threshold": confidence["passes_threshold"],
+                "verification_results": [
+                    {
+                        "node_id": vr.node_id,
+                        "passed": vr.passed,
+                        "checks": [c.name for c in vr.checks],
+                    }
+                    for vr in verification_results
+                ],
             },
         )
 
@@ -301,6 +350,17 @@ class BoundedExecutor:
             plan=self.plan,
             task_type=task_type,
         )
+
+        # If verification failed but confidence still passes threshold,
+        # force escalation (verification is the ground truth gate)
+        if decision["action"] == "terminate" and not all_verifications_passed:
+            decision = {
+                "action": "escalate",
+                "reason": "verification failed — confidence threshold met but evidence checks not satisfied",
+                "additional_nodes": controller._build_verification_node(self.plan),
+                "stop_reason": "escalation_verification_failure",
+            }
+            controller.escalation_count += 1
 
         if decision["action"] == "escalate" and decision["additional_nodes"]:
             self._escalation_rounds += 1
@@ -325,15 +385,31 @@ class BoundedExecutor:
             new_results = await self._execute_dag(new_nodes)
             self.results.update(new_results)
 
-            # Re-run confidence check after escalation
+            # Re-run verification after escalation
+            verification_results = verifier.verify(
+                task_type=task_type,
+                node_results=self.results,
+                plan_dependencies=plan_deps,
+            )
+            all_verifications_passed = all(vr.passed for vr in verification_results)
             any_failed = any(r.status == "failed" for r in self.results.values())
-            validation_passed = not any_failed and len(self.results) > 0
+            validation_passed = (
+                not any_failed and len(self.results) > 0 and all_verifications_passed
+            )
+
+            # Re-run confidence check after escalation
             sources = self._extract_sources(self.results)
             confidence = checker.check(
                 task_type=task_type,
                 results={k: v.model_dump() for k, v in self.results.items()},
                 validation_passed=validation_passed,
                 sources=sources,
+            )
+            confidence["evidence"].extend(
+                [
+                    f"verification: {vr.node_id} checks={[c.name for c in vr.checks]} passed={vr.passed}"
+                    for vr in verification_results
+                ]
             )
 
             await self._emit(
@@ -344,6 +420,14 @@ class BoundedExecutor:
                     "confidence_score": confidence["score"],
                     "evidence": confidence["evidence"],
                     "passes_threshold": confidence["passes_threshold"],
+                    "verification_results": [
+                        {
+                            "node_id": vr.node_id,
+                            "passed": vr.passed,
+                            "checks": [c.name for c in vr.checks],
+                        }
+                        for vr in verification_results
+                    ],
                     "escalation_round": self._escalation_rounds,
                 },
             )
@@ -360,8 +444,18 @@ class BoundedExecutor:
         elif not self.results and not self.plan.nodes:
             self._stop_reason = "abstained_no_route"
 
-        # Store confidence in plan for receipt building
+        # Store confidence + verification + escalation in plan for receipt building
         self.plan.dependencies["confidence"] = confidence
+        self.plan.dependencies["verification"] = [
+            {
+                "node_id": vr.node_id,
+                "task_type": vr.task_type,
+                "passed": vr.passed,
+                "checks": [c.name for c in vr.checks],
+                "evidence": vr.evidence,
+            }
+            for vr in verification_results
+        ]
         self.plan.dependencies["escalation_decision"] = decision
 
         return self.results
@@ -388,6 +482,8 @@ class BoundedExecutor:
 
         route = [r.component for r in self.plan.nodes]
 
+        verification = self.plan.dependencies.get("verification", [])
+
         return Receipt(
             run_id=self.run.run_id,
             route=route,
@@ -406,6 +502,7 @@ class BoundedExecutor:
                     "escalation_action": escalation.get("action"),
                     "escalation_reason": escalation.get("reason"),
                     "escalation_rounds": self._escalation_rounds,
+                    "verification": verification,
                 }
             ],
         )

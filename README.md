@@ -4,7 +4,7 @@ An Adaptive, Self-Optimizing Agentic AI Inference Engine
 
 ## Status
 
-Milestone **M3** complete — schemas, mock + stronger model adapters, retrieval adapter, Hugging Face optional adapter, adapter registry, bounded graph executor, confidence check, bounded escalation/abstention, SSE event stream, SQLite persistence, and FastAPI API. Runs with **zero API keys**.
+Milestone **M4** complete — schemas, mock + stronger model adapters, retrieval adapter, Hugging Face optional adapter, adapter registry, bounded graph executor, confidence check, verification layer, bounded escalation/abstention, SSE event stream, SQLite persistence, and FastAPI API. Runs with **zero API keys**.
 
 ## Repository layout
 
@@ -30,6 +30,7 @@ api/                # FastAPI backend
     validator.py    # graph validator: allowlist, bounds, cycles pre-execution
     confidence.py   # evidence-based confidence checker (per-mode thresholds)
     escalation.py   # bounded escalation/termination controller
+    verification.py # task-specific verification layer
     tools/calculator.py # safe deterministic arithmetic (AST whitelist)
 packages/shared_schemas/  # Pydantic request/plan/node/event/receipt models
 evals/datasets/   # versioned benchmark cases (JSONL)
@@ -85,7 +86,8 @@ pytest -q
 | 3. Graph Generation | Planner | Builds bounded DAG from allowlisted components |
 | 3. Graph Validation | Graph validator | Schema, allowlist, permissions, budget — pre-execution |
 | 4. Execution | Bounded DAG executor | Concurrent, dependency-ordered, timeouts, retries |
-| 5. Confidence Check | Confidence checker | Evidence-based, per-mode thresholds |
+| 5a. Verification | Verifier | Task-specific evidence checks: arithmetic re-computation, schema, source support, document grounding, consistency |
+| 5b. Confidence Check | Confidence checker | Evidence-based, per-mode thresholds |
 | 6. Escalation/Termination | Escalation controller | Targeted repair or transparent abstention |
 
 ## Route examples
@@ -96,6 +98,15 @@ pytest -q
 | "What does the document say?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
 | "What is the latest news?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
 | "Explain AI inference" | high_assurance | `["mock-model-stronger"]` | stronger model |
+
+## M4 acceptance criteria (verifiable)
+
+- Verification layer runs task-specific checks: arithmetic re-computation, schema validation, source support, document grounding, consistency
+- Failed verification triggers bounded escalation (stronger model, added retrieval, verification) or transparent abstention
+- Arithmetic failures that cannot be recovered by a model result in transparent abstention (no silent conversion of tool failures into confident answers)
+- Budget exhaustion and max-escalation-limit both trigger clean abstention
+- Failed node dependents are skipped, not executed
+- All 4 pipeline stages verified: input → complexity estimation → graph generation → execution → verification → confidence → escalation/termination
 
 ## M3 acceptance criteria (verifiable)
 
