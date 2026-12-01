@@ -11,7 +11,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import { useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
-import { componentLabel } from "@/lib/utils";
+import { componentLabel, componentIcon } from "@/lib/utils";
 
 interface GraphNode {
   id: string;
@@ -34,6 +34,13 @@ interface ExecutionGraphProps {
   edges: GraphEdge[];
 }
 
+const ICON_MAP: Record<string, string> = {
+  Calculator: "🧮",
+  "Model (Light)": "🤖",
+  "Model (Strong)": "🧠",
+  Retrieval: "🔍",
+};
+
 function ExecutionNode({
   id,
   data,
@@ -42,48 +49,53 @@ function ExecutionNode({
   sublabel: string;
   status: string;
   duration: string;
+  cost: string;
+  provider: string;
 }>) {
   const statusStyles: Record<string, string> = {
-    completed: "bg-green-100 text-green-800 border-green-200",
-    failed: "bg-red-100 text-red-800 border-red-200",
-    running: "bg-blue-100 text-blue-800 border-blue-200 animate-pulse",
-    pending: "bg-slate-100 text-slate-600 border-slate-200",
-    skipped: "bg-amber-100 text-amber-800 border-amber-200",
-    retrying: "bg-orange-100 text-orange-800 border-orange-200 animate-pulse",
+    completed: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30 shadow-[0_0_15px_rgba(16,185,129,0.3)]",
+    failed: "bg-rose-500/20 text-rose-400 border-rose-500/30",
+    running: "bg-blue-500/20 text-blue-400 border-blue-500/30 animate-pulse shadow-[0_0_15px_rgba(59,130,246,0.3)]",
+    pending: "bg-slate-500/20 text-slate-400 border-slate-500/30",
+    skipped: "bg-amber-500/20 text-amber-400 border-amber-500/30",
+    retrying: "bg-orange-500/20 text-orange-400 border-orange-500/30 animate-pulse",
   };
 
   return (
     <div
       className={cn(
-        "w-[200px] h-[90px] rounded-xl border p-3 shadow-sm flex flex-col gap-1",
+        "w-[210px] h-[100px] rounded-2xl border p-3 shadow-xl flex flex-col gap-1.5 transition-all duration-300",
         statusStyles[data.status]
       )}
     >
       <div className="flex items-start gap-2">
         <div
-          className={`w-2 h-2 rounded-full ${
+          className={`w-2.5 h-2.5 rounded-full ${
             data.status === "completed"
-              ? "bg-green-500"
+              ? "bg-emerald-400"
               : data.status === "running"
-              ? "bg-blue-500"
-              : "bg-slate-400"
+              ? "bg-blue-400"
+              : "bg-slate-500"
           }`}
         />
-        <span className="text-xs font-medium text-slate-700 truncate">
+        <span className="text-xs font-bold text-slate-200 truncate">
           {data.label}
         </span>
       </div>
-      <div className="text-[10px] text-slate-500 truncate">{data.sublabel}</div>
+      <div className="text-[9px] text-slate-500 truncate">{data.sublabel}</div>
       <div className="mt-2 flex items-center justify-between">
         <span
           className={cn(
-            "px-1.5 py-0.5 rounded text-[10px] font-medium",
+            "px-2 py-0.5 rounded text-[9px] font-bold",
             statusStyles[data.status]
           )}
         >
           {data.status}
         </span>
-        <span className="text-[10px] text-slate-400">{data.duration}</span>
+        <div className="flex items-center gap-1">
+          <span className="text-[9px] text-slate-400 font-mono">{data.duration}</span>
+          <span className="text-[9px] text-slate-400">{data.cost}</span>
+        </div>
       </div>
     </div>
   );
@@ -117,12 +129,14 @@ export default function ExecutionGraph({ nodes, edges }: ExecutionGraphProps) {
       nodeMap.set(n.id, {
         id: n.id,
         type: "default",
-        position: { x: depth * 320 + 100, y: index * 140 + 60 },
+        position: { x: depth * 340 + 120, y: index * 150 + 60 },
         data: {
           label: componentLabel(n.component),
           sublabel: n.component_type,
           status: n.status,
           duration: n.duration_ms != null ? `${n.duration_ms} ms` : "—",
+          cost: n.cost_usd != null ? `$${n.cost_usd.toFixed(4)}` : "—",
+          provider: n.provider ?? "—",
         },
       });
     });
@@ -133,8 +147,8 @@ export default function ExecutionGraph({ nodes, edges }: ExecutionGraphProps) {
       target: e.target,
       type: "smoothstep",
       animated: true,
-      markerEnd: { type: MarkerType.Arrow, height: 12, width: 12, color: "#94a3b8" } as any,
-      style: { stroke: "#94a3b8", strokeWidth: 1.5 },
+      markerEnd: { type: MarkerType.Arrow, height: 14, width: 14, color: "#94a3b8" } as any,
+      style: { stroke: "#94a3b8", strokeWidth: 2 } as any,
     }));
 
     return { flowNodes: Array.from(nodeMap.values()), flowEdges };
@@ -146,27 +160,18 @@ export default function ExecutionGraph({ nodes, edges }: ExecutionGraphProps) {
   }, [computedNodes, computedEdges]);
 
   return (
-    <div className="h-full w-full rounded-xl border border-slate-200 bg-white shadow-sm flex flex-col">
-      <div className="px-4 py-2 border-b border-slate-100 bg-slate-50 flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-slate-800">Execution Graph</h3>
-        <div className="flex items-center gap-2 text-xs text-slate-500">
-          <span className="w-2 h-2 rounded-full bg-green-500" /> Completed{" "}
-          <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse" /> Running{" "}
-          <span className="w-2 h-2 rounded-full bg-slate-400" /> Pending{" "}
-          <span className="w-2 h-2 rounded-full bg-red-500" /> Failed{" "}
-          <span className="w-2 h-2 rounded-full bg-amber-500" /> Skipped
-        </div>
-      </div>
+    <div className="h-full w-full flex flex-col">
       <div className="flex-1 relative">
         <ReactFlow
           nodes={flowNodes}
           edges={flowEdges}
           nodeTypes={{ default: ExecutionNode as any }}
-          minZoom={0.5}
+          minZoom={0.4}
           maxZoom={2}
+          panOnScroll={true}
         >
           <Controls position="top-right" />
-          <Background gap={12} />
+          <Background gap={16} />
         </ReactFlow>
       </div>
     </div>

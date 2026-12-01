@@ -32,6 +32,14 @@ export async function getTrace(runId: string): Promise<{
   return res.json();
 }
 
+export async function runEvals(): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/evals/run`, {
+    method: "POST",
+  });
+  if (!res.ok) throw new Error(`Benchmark failed: ${res.status}`);
+  return res.json();
+}
+
 export function subscribeToEvents(
   runId: string,
   onEvent: (event: RunEvent) => void,
@@ -54,4 +62,10 @@ export function subscribeToEvents(
   };
 
   return () => es.close();
+}
+
+export async function healthCheck(): Promise<any> {
+  const res = await fetch(`${API_BASE}/health`);
+  if (!res.ok) throw new Error(`Health check failed: ${res.status}`);
+  return res.json();
 }

@@ -116,3 +116,14 @@ export interface EscalationData {
   reason: string;
   stop_reason: string;
 }
+
+export interface DemoScenario {
+  id: string;
+  title: string;
+  description: string;
+  query: string;
+  mode: RunMode;
+  expectedRoute: string[];
+  category: string;
+  icon: string;
+}
