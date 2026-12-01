@@ -130,6 +130,12 @@ async def get_run(run_id: str) -> Dict[str, Any]:
     run = _store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
+
+    # Rehydrate node results from the store so the top-level `results` field
+    # is consistent with the receipt's `node_results`.
+    node_results = _store.get_node_results(run_id)
+    results = {k: v.model_dump() for k, v in node_results.items()}
+
     return {
         "run_id": run.run_id,
         "status": run.status,
@@ -137,7 +143,7 @@ async def get_run(run_id: str) -> Dict[str, Any]:
         "created_at": run.created_at,
         "updated_at": run.updated_at,
         "plan": run.plan.model_dump() if run.plan else None,
-        "results": {k: v.model_dump() for k, v in run.results.items()},
+        "results": results,
         "receipt": run.receipt.model_dump() if run.receipt else None,
         "error": run.error,
     }

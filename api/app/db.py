@@ -1,7 +1,7 @@
 """SQLite persistence for runs, plans, node results, and events.
 
-Uses SQLAlchemy 2.0 sync engine for simplicity in the MVP. Each run is a row;
-events and results are stored as JSON.
+Uses the Python standard-library sqlite3 module for simplicity in the MVP.
+Each run is a row; events and results are stored as JSON.
 """
 
 import json
@@ -148,10 +148,16 @@ class RunStore:
         ).fetchall()
         results: Dict[str, NodeResult] = {}
         for row in rows:
+            output = None
+            if row["output_json"]:
+                try:
+                    output = json.loads(row["output_json"])
+                except (json.JSONDecodeError, TypeError):
+                    output = row["output_json"]
             results[row["node_id"]] = NodeResult(
                 node_id=row["node_id"],
                 status=row["status"],
-                output=None,
+                output=output,
                 error=row["error"],
                 duration_ms=row["duration_ms"],
                 provider=row["provider"],
