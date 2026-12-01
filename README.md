@@ -1,133 +1,171 @@
 # NeuroRoute-AI
 
-An Adaptive, Self-Optimizing Agentic AI Inference Engine
+**Hackathon-Ready Adaptive AI Inference Engine**
 
-## Status
+NeuroRoute dynamically designs a task-specific computational pathway for every
+input — selecting the right model, tools, retrieval, and verification **only
+when needed**. Built for production-grade demos with bounded execution,
+evidence-based verification, and measurable trade-offs against a fixed baseline.
 
-Milestone **M4** complete — schemas, mock + stronger model adapters, retrieval adapter, Hugging Face optional adapter, adapter registry, bounded graph executor, confidence check, verification layer, bounded escalation/abstention, SSE event stream, SQLite persistence, and FastAPI API. Runs with **zero API keys**.
+## 🚀 Quick Start
 
-## Repository layout
-
-```
-api/                # FastAPI backend
-  app/
-    main.py         # FastAPI app + /health (with adapter status)
-    routers/runs.py # POST /api/runs, GET /api/runs/{id}, SSE /events, GET /trace
-    planner.py      # request analyzer + graph planner + validator integration
-    executor.py     # bounded DAG executor + confidence check + escalation
-    events.py       # in-memory event bus for SSE
-    db.py           # SQLite run/event/result store
-    adapters/
-      base.py       # ModelAdapter ABC + AdapterRegistry
-      mock.py       # lightweight mock model adapter (no keys)
-      stronger.py   # stronger mock model tier
-      retrieval.py  # retrieval adapter wrapping keyword retriever
-      hf.py         # optional Hugging Face adapter (degrades gracefully)
-    retrieval/
-      chunker.py    # deterministic text chunking with source provenance
-      keyword.py    # keyword/BM25-style retrieval over in-memory index
-    analyzer.py     # request analyzer: task type, complexity, risk, modalities
-    validator.py    # graph validator: allowlist, bounds, cycles pre-execution
-    confidence.py   # evidence-based confidence checker (per-mode thresholds)
-    escalation.py   # bounded escalation/termination controller
-    verification.py # task-specific verification layer
-    tools/calculator.py # safe deterministic arithmetic (AST whitelist)
-packages/shared_schemas/  # Pydantic request/plan/node/event/receipt models
-evals/datasets/   # versioned benchmark cases (JSONL)
-evals/reports/    # generated benchmark outputs
-docs/             # architecture & decision records
-tests/            # pytest suite
-.env.example      # placeholder env vars (no secrets)
-```
-
-## Quick start
+### Backend (Python/FastAPI)
 
 ```bash
-# 1. Create a virtual environment
-python -m venv .venv
+cd /Users/vijay/Downloads/DevHub/NeuroRoute-AI
+python3 -m venv .venv
 source .venv/bin/activate
-
-# 2. Install dependencies
 pip install -r requirements.txt
-
-# 3. Run the API
 uvicorn api.app.main:app --reload --port 8000
-
-# 4. Check health (shows registered adapters)
-curl http://localhost:8000/health
-
-# 5. Submit a run (arithmetic routes to the calculator)
-curl -X POST http://localhost:8000/api/runs \
-  -H "Content-Type: application/json" \
-  -d '{"query": "2 + 2 * 3", "mode": "balanced"}'
-
-# 6. Poll for the result / receipt
-curl http://localhost:8000/api/runs/{run_id}
-
-# 7. Stream execution events (SSE)
-curl -N http://localhost:8000/api/runs/{run_id}/events
-
-# 8. Get the sanitized trace
-curl http://localhost:8000/api/runs/{run_id}/trace
 ```
 
-## Test
+### Frontend (Next.js)
 
 ```bash
-pytest -q
+cd apps/web
+npm install
+npm run dev
+# Open http://localhost:3000
 ```
 
-## Pipeline stages (per request)
+**No API keys required** — mock adapters run in demo mode by default.
 
-| Stage | Component | Description |
-|-------|-----------|-------------|
-| 1. Input | API gateway | Validates query/mode/budgets, creates run_id |
-| 2. Complexity Estimator | Request analyzer | Task type, complexity, risk (separate), modalities, freshness |
-| 3. Graph Generation | Planner | Builds bounded DAG from allowlisted components |
-| 3. Graph Validation | Graph validator | Schema, allowlist, permissions, budget — pre-execution |
-| 4. Execution | Bounded DAG executor | Concurrent, dependency-ordered, timeouts, retries |
-| 5a. Verification | Verifier | Task-specific evidence checks: arithmetic re-computation, schema, source support, document grounding, consistency |
-| 5b. Confidence Check | Confidence checker | Evidence-based, per-mode thresholds |
-| 6. Escalation/Termination | Escalation controller | Targeted repair or transparent abstention |
+---
 
-## Route examples
+## 🎯 What Makes This Different
 
-| Query | Mode | Route | Components |
-|-------|------|-------|------------|
-| "2 + 2 * 3" | balanced | `["calculator"]` | calculator |
-| "What does the document say?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
-| "What is the latest news?" | balanced | `["mock-retrieval", "mock-model"]` | retrieval + model |
-| "Explain AI inference" | high_assurance | `["mock-model-stronger"]` | stronger model |
+| Traditional AI | NeuroRoute |
+|---------------|------------|
+| One model for everything | **Dynamic routing** per input |
+| Always uses the largest model | **Right-sized compute** per task |
+| No verification | **Evidence-based confidence** |
+| Unbounded cost/latency | **Hard budgets enforced** |
+| Self-reported scores | **Task-specific verification** |
 
-## M4 acceptance criteria (verifiable)
+---
 
-- Verification layer runs task-specific checks: arithmetic re-computation, schema validation, source support, document grounding, consistency
-- Failed verification triggers bounded escalation (stronger model, added retrieval, verification) or transparent abstention
-- Arithmetic failures that cannot be recovered by a model result in transparent abstention (no silent conversion of tool failures into confident answers)
-- Budget exhaustion and max-escalation-limit both trigger clean abstention
-- Failed node dependents are skipped, not executed
-- All 4 pipeline stages verified: input → complexity estimation → graph generation → execution → verification → confidence → escalation/termination
+## 🏆 Hackathon Demo Scenarios
 
-## M3 acceptance criteria (verifiable)
+| Scenario | Query | Route | Why |
+|----------|-------|-------|-----|
+| **Instant Math** | `(144 / 12) * 7 + 25` | Calculator | Deterministic, no LLM |
+| **Document Q&A** | `What does the doc say about neurons?` | Retrieval + Model | Source provenance + citations |
+| **Current Facts** | `Latest AI inference news` | Retrieval + Model | Freshness-aware retrieval |
+| **General Reasoning** | `Explain quantum computing` | Model (Light or Strong) | Complexity-based tiering |
+| **High Risk** | `Medical dosage question` | Stronger Model + Verification | **Risk ≠ Complexity** escalation |
 
-- `POST /api/runs` returns a `run_id` with route and executes via SSE stream
-- At least 4 computational components: calculator, mock-model, mock-model-stronger, mock-retrieval
-- At least 4 distinct routes: arithmetic, document_qa, current_facts, general
-- Confidence estimation with per-mode thresholds (fast/balanced/high_assurance)
-- Cost/latency tracking: cost_usd, cost_basis (estimated/unavailable), elapsed_ms
-- Bounded escalation: failed validation → targeted repair or transparent abstention
-- Hugging Face adapter optional: degrades gracefully without HF_TOKEN/HF_MODEL
-- No LLM-generated arbitrary code execution; calculator uses AST whitelist
-- All bounds enforced: max nodes, max depth, per-node timeout, max retries, global timeout
-- Runs with zero API keys (mock adapters are default)
-- HF token never appears in adapter output or metadata
+---
 
-## Project rules
+## 🏗️ Pipeline (6 Stages)
 
-See `skills.md` for the full engineering working rules. Key constraints:
-- No LLM-generated arbitrary code execution
-- Planner only selects registered, allowlisted components
-- Hard budgets/permissions enforced outside the model
-- UI graph reflects actual backend events (not hardcoded progress)
-- Never expose hidden chain-of-thought
-- Mock adapters; product runs without API keys
+```
+Input → Complexity Estimator → Graph Generation → Execution → Verification → Confidence Check → Escalation/Termination
+```
+
+1. **Input Gateway** — Validates text/files, enforces size/type limits, creates `run_id`
+2. **Complexity Estimator** — Task type, complexity, **risk (separate!)**, modalities, freshness
+3. **Graph Generation** — Bounded DAG from allowlisted components only
+4. **Execution** — Concurrent DAG, per-node timeouts, retries, SSE event stream
+5. **Verification** — Arithmetic re-check, schema, source support, grounding, consistency
+6. **Escalation/Termination** — Targeted repair or transparent abstention, bounded by budget
+
+---
+
+## 📊 API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `POST /api/runs` | POST | Create a run from query, mode, budgets |
+| `GET /api/runs/{run_id}` | GET | Current status and final result |
+| `GET /api/runs/{run_id}/events` | GET | SSE stream of execution events |
+| `GET /api/runs/{run_id}/trace` | GET | Sanitized trace + execution receipt |
+| `POST /api/evals/run` | POST | Baseline vs adaptive benchmark |
+
+---
+
+## 🧪 Benchmark Results
+
+Run `POST /api/evals/run` to execute both pipelines on 16 identical cases:
+
+| Metric | Baseline (Fixed) | Adaptive (NeuroRoute) |
+|--------|-----------------|----------------------|
+| Routes | 1 (always strong model) | 4+ (task-specific) |
+| Components | 1 | 4 (calculator, 2 model tiers, retrieval) |
+| Verification | None | Task-specific + confidence |
+| Escalation | None | Bounded repair or transparent abstention |
+| Cost/Latency | Not tracked | Measured + labeled estimate/unavailable |
+
+---
+
+## 🔒 Non-Negotiable Rules (Enforced)
+
+- ✅ No LLM-generated arbitrary code execution (AST whitelist calculator)
+- ✅ Planner only selects registered, allowlisted components
+- ✅ Hard budgets enforced outside the model
+- ✅ Complexity separate from risk
+- ✅ Self-reported model confidence ≠ ground truth
+- ✅ UI graph reflects **actual** backend SSE events
+- ✅ Mock adapters — runs with zero API keys
+- ✅ Every route: bounded depth, nodes, timeout, retries
+- ✅ No silent conversion of tool failures into answers
+- ✅ No production claims without tests + evidence
+- ✅ Never expose hidden chain-of-thought
+
+---
+
+## 📁 Repository Structure
+
+```
+api/                 # FastAPI backend
+  app/
+    main.py          # App + /health (adapter status)
+    routers/runs.py  # All API endpoints
+    planner.py       # Analyzer + graph generation + validation
+    executor.py      # Bounded DAG + confidence + escalation
+    events.py        # SSE event bus
+    db.py            # SQLite store
+    adapters/        # mock, stronger, retrieval, HF (optional)
+    retrieval/       # Chunker + keyword retriever
+    analyzer.py      # Task type, complexity, risk
+    router_enhanced.py # Cost/latency estimation, route rationale
+    validator.py     # Pre-execution graph validation
+    confidence.py    # Evidence-based confidence
+    escalation.py    # Bounded repair/abstention
+    verification.py  # Task-specific verifiers
+    evals/           # Baseline, adaptive, metrics, report, runner
+  tools/calculator.py # Safe deterministic arithmetic
+packages/shared_schemas/  # Pydantic models
+evals/datasets/      # Versioned benchmark JSONL (16 cases)
+evals/reports/       # Generated benchmark reports (JSON + markdown)
+apps/web/            # Next.js frontend
+tests/               # 113 pytest tests
+.env.example         # Placeholder env vars
+```
+
+---
+
+## 🧪 Test Suite
+
+```bash
+# Backend (113 tests)
+pytest -q
+
+# Frontend (type check + build)
+cd apps/web
+npx tsc --noEmit
+npx next build
+```
+
+---
+
+## 🛡️ Security
+
+- No LLM-generated code execution
+- Allowlisted components only
+- File size/type limits on uploads
+- Secrets excluded from Git (`.env.example` only)
+- HF_TOKEN backend-only, never in frontend
+
+---
+
+Built for hackathons — production-grade architecture, measurable trade-offs, polished UI.
