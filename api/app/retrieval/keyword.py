@@ -55,13 +55,13 @@ class KeywordRetriever:
             "title": title,
             "url": url,
             "timestamp": timestamp or "2026-12-01T00:00:00Z",
+            "collection": "logs" if "log" in document_id.lower() else "docs",
         }
         self._indexed = False
 
     def _ensure_indexed(self) -> None:
         if self._indexed:
             return
-        # Compute document frequencies for IDF-like weighting
         doc_terms: Dict[str, set] = {}
         for c in self._chunks:
             terms = set(_tokenize(c.text))
@@ -74,18 +74,25 @@ class KeywordRetriever:
         self,
         query: str,
         top_k: int = 3,
+        collection: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Retrieve top-k chunks matching the query.
-
-        Returns passages with source URLs/timestamps for citation.
-        """
+        """Retrieve top-k chunks matching the query, optionally scoped by collection ('logs' | 'docs')."""
         import time
 
         start = time.monotonic()
         self._ensure_indexed()
 
         query_terms = _tokenize(query)
-        if not query_terms or not self._chunks:
+        candidate_chunks = (
+            [
+                c
+                for c in self._chunks
+                if self._sources.get(c.source_id, {}).get("collection") == collection
+            ]
+            if collection in ("logs", "docs")
+            else self._chunks
+        )
+        if not query_terms or not candidate_chunks:
             return {
                 "passages": [],
                 "sources": [],
@@ -100,7 +107,7 @@ class KeywordRetriever:
         # Score each chunk: sum of TF * log(N/df) for query terms
         n_chunks = len(self._chunks)
         scored: List[tuple] = []
-        for c in self._chunks:
+        for c in candidate_chunks:
             chunk_terms = _tokenize(c.text)
             chunk_len = max(len(chunk_terms), 1)
             score = 0.0
@@ -125,7 +132,7 @@ class KeywordRetriever:
                     "source_id": chunk.source_id,
                     "source_title": src.get("title", chunk.source_id),
                     "source_url": src.get("url"),
-                    "snippet": chunk.text[:200],
+                    "snippet": chunk.text[:400],
                     "relevance_score": round(score, 4),
                 }
             )
@@ -147,6 +154,26 @@ class KeywordRetriever:
             "cost_basis": "estimated",
             "cost_usd": 0.0,
         }
+
+
+    def clone_with_documents(self, extra_docs: List[Dict[str, Any]]) -> "KeywordRetriever":
+        """Create a per-run retriever clone containing default docs + extra uploaded docs."""
+        cloned = KeywordRetriever()
+        cloned._chunks = list(self._chunks)
+        cloned._sources = dict(self._sources)
+        cloned._indexed = False
+        for doc in extra_docs or []:
+            content = doc.get("content", "")
+            if not content:
+                continue
+            cloned.add_document(
+                document_id=doc["document_id"],
+                title=doc.get("title", doc["document_id"]),
+                content=content,
+                url=doc.get("url"),
+                timestamp=doc.get("timestamp"),
+            )
+        return cloned
 
 
 # Default retriever instance — populated with canned knowledge base
@@ -182,6 +209,40 @@ _DEFAULT_DOCS = [
         "to make predictions on new data. Adaptive inference routes "
         "different inputs to different computational paths based on "
         "complexity, risk, and budget constraints.",
+    ),
+    (
+        "quantum_computing",
+        "Quantum Computing Overview",
+        "https://example.org/quantum-computing",
+        "Quantum computing uses quantum-mechanical phenomena such as "
+        "superposition and entanglement to perform computation. "
+        "Unlike classical bits that hold 0 or 1, qubits exist in "
+        "coherent superpositions enabling specialized quantum algorithms.",
+    ),
+    (
+        "neuroroute_architecture",
+        "NeuroRoute Adaptive Inference Architecture",
+        "https://example.org/neuroroute-architecture",
+        "NeuroRoute is a self-optimizing AI inference architecture that "
+        "estimates complexity and risk separately, generates a bounded DAG "
+        "of tools, retrieval, multimodal processors, and model tiers, "
+        "verifies evidence, and performs bounded recovery or abstention.",
+    ),
+    (
+        "prod_error_logs",
+        "Application Error Logs (Production)",
+        "https://logs.internal/api-gateway/2026-12-01",
+        "2026-12-01T10:14:22Z ERROR db.pool: ConnectionTimeoutError after 5000ms "
+        "acquiring PostgreSQL connection from pool (active=50/50, waiting=19). "
+        "Upstream request /api/orders failed with HTTP 503.",
+    ),
+    (
+        "db_connection_docs",
+        "PostgreSQL Connection Pool Runbook",
+        "https://docs.internal/runbooks/db-pool-exhaustion",
+        "Root cause for ConnectionTimeoutError with active=50/50 is connection pool exhaustion "
+        "under burst traffic or unclosed transactions. Recommended fix: verify idle_in_transaction "
+        "timeout, enable PgBouncer transaction pooling, and increase max_pool_size safely.",
     ),
 ]
 

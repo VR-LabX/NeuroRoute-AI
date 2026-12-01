@@ -2,19 +2,60 @@ export type RunMode = "fast" | "balanced" | "high_assurance";
 
 export type NodeStatus = "pending" | "running" | "completed" | "failed" | "skipped" | "retrying";
 
+export interface UploadedFilePayload {
+  filename: string;
+  mime_type: string;
+  size: number;
+  content?: string;
+  base64_content?: string;
+}
+
 export interface RunRequest {
   query: string;
   mode?: RunMode;
   max_cost_usd?: number;
   latency_target_ms?: number;
   allowed_tools?: string[];
-  files?: Array<{ filename: string; mime_type: string; size: number }>;
+  files?: UploadedFilePayload[];
 }
 
 export interface RunResponse {
   run_id: string;
   status: string;
   route: string[];
+}
+
+export interface RunSummary {
+  run_id: string;
+  status: string;
+  mode: RunMode;
+  query: string;
+  task_type: string;
+  route: string[];
+  cost_usd: number | null;
+  elapsed_ms: number | null;
+  validation_status: string | null;
+  created_at: string;
+}
+
+export interface PlanPreview {
+  preview_only: boolean;
+  task_type: string;
+  complexity: string;
+  evidence_required: string;
+  risk: string;
+  modalities: string[];
+  freshness_needed: boolean;
+  ambiguity: string;
+  clarification_needed: boolean;
+  suggested_mode: RunMode;
+  components: string[];
+  estimated_cost_usd: number;
+  estimated_latency_ms: number;
+  quality_threshold: number;
+  constraints_applied: string[];
+  feasible: boolean;
+  rationale: string;
 }
 
 export interface Run {
@@ -64,6 +105,13 @@ export interface NodeResult {
   cost_usd: number | null;
 }
 
+export interface Citation {
+  source_id: string;
+  title: string;
+  url?: string | null;
+  timestamp?: string;
+}
+
 export interface Receipt {
   run_id: string;
   route: string[];
@@ -73,6 +121,8 @@ export interface Receipt {
   validation_status: string;
   stop_reason: string;
   answer: string | null;
+  citations?: Citation[];
+  limitations?: string[];
   evidence: Array<{
     confidence_level: string;
     confidence_score: number;
@@ -86,6 +136,9 @@ export interface Receipt {
       passed: boolean;
       checks: string[];
       evidence: any[];
+      decision?: string;
+      failed_checks?: string[];
+      supported_claims?: string[];
     }>;
   }>;
   node_results: Record<string, NodeResult>;
@@ -101,20 +154,49 @@ export interface RunEvent {
   payload: any;
 }
 
-export interface AnalysisData {
+export interface ReplayProofResponse {
+  run_id: string;
+  query: string;
   task_type: string;
-  complexity: string;
-  risk: string;
-  modalities: string[];
-  freshness_needed: boolean;
-  ambiguity: string;
-  suggested_mode: RunMode;
-}
-
-export interface EscalationData {
-  action: string;
-  reason: string;
-  stop_reason: string;
+  recorded_run: {
+    source: string;
+    route: string[];
+    elapsed_ms: number;
+    cost_usd: number;
+    cost_basis: string;
+    validation_status: string;
+    stop_reason: string;
+    citations_count: number;
+    escalation_rounds: number;
+    answer: string | null;
+    events: RunEvent[];
+  };
+  counterfactuals: {
+    fixed_baseline: {
+      source: string;
+      label: string;
+      route: string[];
+      elapsed_ms: number;
+      cost_usd: number;
+      cost_basis: string;
+      evidence_support: string | null;
+      output: string;
+    };
+    fast_only: {
+      source: string;
+      label: string;
+      route?: string[];
+      elapsed_ms?: number;
+      cost_usd?: number;
+      cost_basis?: string;
+      output?: string;
+    };
+  };
+  deltas: {
+    cost_saved_vs_baseline_usd: number;
+    latency_delta_vs_baseline_ms: number;
+  };
+  proof_questions: Array<{ question: string; answer: string }>;
 }
 
 export interface DemoScenario {

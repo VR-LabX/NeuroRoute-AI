@@ -1,5 +1,15 @@
 import { API_BASE } from "./utils";
-import type { RunRequest, RunResponse, Run, RunEvent, Receipt, Plan } from "@/types";
+import type {
+  RunRequest,
+  RunResponse,
+  Run,
+  RunEvent,
+  Receipt,
+  Plan,
+  PlanPreview,
+  RunSummary,
+  ReplayProofResponse,
+} from "@/types";
 
 export async function createRun(request: RunRequest): Promise<RunResponse> {
   const res = await fetch(`${API_BASE}/api/runs`, {
@@ -14,9 +24,40 @@ export async function createRun(request: RunRequest): Promise<RunResponse> {
   return res.json();
 }
 
+export async function previewPlan(request: RunRequest): Promise<PlanPreview> {
+  const res = await fetch(`${API_BASE}/api/plan/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `Failed to preview route: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function listRuns(limit = 8): Promise<RunSummary[]> {
+  const res = await fetch(`${API_BASE}/api/runs?limit=${limit}`, { cache: "no-store" });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.runs ?? [];
+}
+
 export async function getRun(runId: string): Promise<Run> {
-  const res = await fetch(`${API_BASE}/api/runs/${runId}`);
+  const res = await fetch(`${API_BASE}/api/runs/${runId}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Failed to fetch run: ${res.status}`);
+  return res.json();
+}
+
+export async function replayRun(runId: string): Promise<ReplayProofResponse> {
+  const res = await fetch(`${API_BASE}/api/runs/${runId}/replay`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `Failed to replay run: ${res.status}`);
+  }
   return res.json();
 }
 
@@ -27,7 +68,7 @@ export async function getTrace(runId: string): Promise<{
   receipt: Receipt | null;
   plan: Plan | null;
 }> {
-  const res = await fetch(`${API_BASE}/api/runs/${runId}/trace`);
+  const res = await fetch(`${API_BASE}/api/runs/${runId}/trace`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Failed to fetch trace: ${res.status}`);
   return res.json();
 }
@@ -43,9 +84,14 @@ export async function runEvals(): Promise<any> {
 export function subscribeToEvents(
   runId: string,
   onEvent: (event: RunEvent) => void,
-  onClose?: () => void
+  onClose?: () => void,
+  onOpen?: () => void
 ): () => void {
   const es = new EventSource(`${API_BASE}/api/runs/${runId}/events`);
+
+  es.onopen = () => {
+    onOpen?.();
+  };
 
   es.onmessage = (evt) => {
     try {
@@ -65,7 +111,7 @@ export function subscribeToEvents(
 }
 
 export async function healthCheck(): Promise<any> {
-  const res = await fetch(`${API_BASE}/health`);
+  const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Health check failed: ${res.status}`);
   return res.json();
 }

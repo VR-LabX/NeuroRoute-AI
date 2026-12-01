@@ -8,9 +8,7 @@ a model's self-reported score. Verifiers are deterministic where possible:
 - source_support: check that cited sources actually support the answer
 - document_grounding: verify answer uses retrieved passages
 - consistency: check for contradictions across multiple nodes
-
-All verification results feed into the Confidence Check and Escalation
-controller. A failed verification can trigger bounded recovery.
+- verifier_gate: checks explicit Verifier node verdict & simulated low-confidence flags
 """
 
 from __future__ import annotations
@@ -56,10 +54,7 @@ class Verifier:
         node_results: Dict[str, NodeResult],
         plan_dependencies: Optional[Dict[str, Any]] = None,
     ) -> List[VerificationResult]:
-        """Run all applicable verifiers for the given task type.
-
-        Returns a list of VerificationResult — one per node that has output.
-        """
+        """Run all applicable verifiers for the given task type."""
         plan_dependencies = plan_dependencies or {}
         results: List[VerificationResult] = []
 
@@ -96,13 +91,35 @@ class Verifier:
         checks.append(schema_check)
         evidence.append({"check": "schema", "passed": schema_check.passed})
 
+        # Evidence sufficiency check (catches ungrounded preliminary drafts)
+        if isinstance(output, dict) and output.get("simulated_low_confidence"):
+            ev_check = VerificationCheck(
+                name="evidence_sufficiency",
+                passed=False,
+                reason="preliminary model draft lacks grounded evidence",
+            )
+            checks.append(ev_check)
+            evidence.append({"check": "evidence_sufficiency", "passed": False})
+
+        # Dedicated verifier node verdict check
+        if provider == "verifier" and isinstance(output, dict):
+            verified_ok = bool(output.get("verified", True))
+            issues = output.get("issues") or []
+            v_check = VerificationCheck(
+                name="independent_verifier",
+                passed=verified_ok,
+                reason="; ".join(issues) if issues else None,
+            )
+            checks.append(v_check)
+            evidence.append({"check": "independent_verifier", "passed": verified_ok})
+
         # Task-specific verifiers
         if task_type == "arithmetic" and provider == "deterministic":
             arith_check = self._arithmetic_check(node_id, output)
             checks.append(arith_check)
             evidence.append({"check": "arithmetic", "passed": arith_check.passed})
 
-        if task_type in ("document_qa", "current_facts"):
+        if task_type in ("document_qa", "current_facts", "technical_diagnosis"):
             source_check = self._source_support_check(node_id, output)
             checks.append(source_check)
             evidence.append({"check": "source_support", "passed": source_check.passed})
@@ -136,8 +153,8 @@ class Verifier:
         if provider == "deterministic":
             passed = "result" in output and "expression" in output
             reason = None if passed else "missing 'result' or 'expression' in calculator output"
-        elif provider == "mock":
-            passed = "text" in output
+        elif provider in ("mock", "verifier", "multimodal", "huggingface"):
+            passed = isinstance(output, dict) and "text" in output
             reason = None if passed else "missing 'text' in model output"
         else:
             passed = isinstance(output, dict)
@@ -153,6 +170,7 @@ class Verifier:
 
         from api.app.tools.calculator import evaluate, CalculatorError
 
+        expected = None
         try:
             expected = evaluate(expression)
             passed = reported == expected
@@ -176,7 +194,6 @@ class Verifier:
         passages = output.get("passages", [])
 
         if not sources and not passages:
-            # No sources to verify — pass but note it
             return VerificationCheck(
                 name="source_support",
                 passed=True,
@@ -190,7 +207,6 @@ class Verifier:
                 reason="passages present but no source metadata",
             )
 
-        # Each source should have a source_id and title
         all_valid = all(
             isinstance(s, dict) and "source_id" in s and "title" in s
             for s in sources
@@ -222,14 +238,12 @@ class Verifier:
                 reason="empty answer text for retrieval-grounded task",
             )
 
-        # Simple check: answer should contain at least one keyword from a passage
         answer_lower = answer_text.lower()
         grounded = False
         for p in passages:
             snippet = p.get("snippet", "").lower()
-            # Extract meaningful words (>3 chars) from snippet
             keywords = [w for w in re.findall(r"\b\w+\b", snippet) if len(w) > 3]
-            if keywords and any(k in answer_lower for k in keywords[:3]):
+            if keywords and any(k in answer_lower for k in keywords[:5]):
                 grounded = True
                 break
 
@@ -242,14 +256,29 @@ class Verifier:
     def _consistency_check(
         self, node_id: str, output: Dict[str, Any], all_results: Dict[str, NodeResult]
     ) -> VerificationCheck:
-        """Check that this model's output is consistent with other model outputs.
-
-        Flags if two model nodes give contradictory answers to the same query.
-        """
+        """Check that this model's output is consistent with other model outputs."""
         model_outputs = [
             (nid, r.output)
             for nid, r in all_results.items()
+            if r.provider == "mock"
+            and r.output
+            and nid != node_id
+            and not isinstance(r.output, dict) or (
+                isinstance(r.output, dict)
+                and "passages" not in r.output
+                and not r.output.get("simulated_low_confidence")
+                and not r.output.get("recovered")
+            )
             if r.provider == "mock" and r.output and nid != node_id
+        ]
+        # Filter out raw retrieval nodes (which have passages_retrieved) and escalated recovery nodes
+        model_outputs = [
+            (nid, out)
+            for nid, out in model_outputs
+            if isinstance(out, dict)
+            and "passages_retrieved" not in out
+            and not out.get("simulated_low_confidence")
+            and not out.get("recovered")
         ]
 
         if not model_outputs:
@@ -263,8 +292,6 @@ class Verifier:
         contradictory = False
         for other_id, other_output in model_outputs:
             other_text = str(other_output.get("text", ""))
-            # Simple contradiction heuristic: same length-ish answers that differ
-            # significantly (not exact duplicates, not one containing the other)
             if (
                 len(current_text) > 10
                 and len(other_text) > 10

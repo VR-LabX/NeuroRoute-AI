@@ -3,15 +3,21 @@
 Implements the ModelAdapter interface. No network, no API keys.
 """
 
+import asyncio
 import time
 from typing import Any, Dict
 
 from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
+from api.app.adapters.mock import (
+    _knowledge_response,
+    _safety_response,
+    _synthesize_from_passages,
+)
 from packages.shared_schemas.schemas import NodeResult
 
 
 class StrongerMockModelAdapter(ModelAdapter):
-    """Stronger mock model provider for escalation / complex tasks."""
+    """Stronger mock model provider for escalation / high-risk / complex tasks."""
 
     def __init__(self, name: str = "mock-model-stronger") -> None:
         super().__init__(name=name, tier="stronger")
@@ -21,25 +27,64 @@ class StrongerMockModelAdapter(ModelAdapter):
         self, request: Dict[str, Any], model_config: Dict[str, Any]
     ) -> AdapterResult:
         start = time.monotonic()
-        prompt = request.get("prompt", "")
-        sources = request.get("sources", [])
+        await asyncio.sleep(0.018)
 
-        if sources:
+        prompt = request.get("prompt", "") or request.get("query", "")
+        sources = request.get("sources", [])
+        passages = request.get("passages", [])
+        multimodal_ctx = request.get("multimodal_context")
+
+        safety = _safety_response(prompt)
+        extra_meta: Dict[str, Any] = {}
+
+        if request.get("clarification_needed"):
+            output = (
+                "Clarification needed before proceeding safely: please share the specific document, "
+                "system component, or constraint so NeuroRoute can verify the answer."
+            )
+            extra_meta["clarification_requested"] = True
+        elif safety:
+            output = safety
+            extra_meta["safety_refusal"] = True
+        elif "trigger recovery" in prompt.lower() or "[trigger-recovery]" in prompt.lower():
+            output = (
+                "Recovered high-assurance response: initial lightweight route lacked sufficient "
+                "evidence, so NeuroRoute escalated to the stronger tier with independent verification."
+            )
+            extra_meta["recovered"] = True
+        elif passages:
+            synthesized = _synthesize_from_passages(prompt, passages)
+            source_titles = ", ".join(s.get("title", "unknown") for s in sources[:3])
+            output = (
+                f"{synthesized}\n\n"
+                f"Verified synthesis across retrieved sources ({source_titles})."
+                if source_titles
+                else synthesized
+            )
+            extra_meta = {"passages": passages, "sources": sources}
+        elif sources:
             source_titles = ", ".join(s.get("title", "unknown") for s in sources[:3])
             output = (
                 f"Based on the retrieved sources ({source_titles}), "
                 f"the answer is synthesized from document-grounded evidence. "
                 f"Query addressed: {prompt[:80]}..."
             )
-        elif "arithmetic" in prompt.lower() or any(ch in prompt for ch in "+-*/%"):
+            extra_meta = {"sources": sources}
+        elif "arithmetic" in prompt.lower():
             output = "This is an arithmetic question. Use the calculator tool for an exact result."
+        elif multimodal_ctx:
+            output = (
+                f"Multimodal analysis ({multimodal_ctx.get('summary', 'media')}): "
+                f"{_knowledge_response(prompt, self.tier)}"
+            )
+            extra_meta = {"multimodal_context": multimodal_ctx}
         else:
-            output = f"Stronger model response to: {prompt[:80]}..."
+            output = _knowledge_response(prompt, self.tier)
 
-        duration_ms = int((time.monotonic() - start) * 1000)
+        duration_ms = max(1, int((time.monotonic() - start) * 1000))
         usage = {
-            "prompt_tokens": len(prompt.split()),
-            "completion_tokens": len(output.split()),
+            "prompt_tokens": max(1, len(prompt.split())),
+            "completion_tokens": max(1, len(output.split())),
         }
         return AdapterResult(
             output=output,
@@ -50,6 +95,7 @@ class StrongerMockModelAdapter(ModelAdapter):
             cost_usd=0.01,
             cost_basis="estimated",
             duration_ms=duration_ms,
+            metadata=extra_meta,
         )
 
 

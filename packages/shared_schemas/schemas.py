@@ -40,6 +40,7 @@ class ComponentType(str, Enum):
     RETRIEVAL = "retrieval"
     CALCULATOR = "calculator"
     VERIFIER = "verifier"
+    MULTIMODAL = "multimodal"
 
 
 class NodeStatus(str, Enum):
@@ -75,7 +76,10 @@ class CostBasis(str, Enum):
 
 
 class RunRequest(BaseModel):
-    model_config = ConfigDict(json_schema_extra={"example": {"query": "What is 2 + 2 * 3?"}})
+    model_config = ConfigDict(
+        use_enum_values=True,
+        json_schema_extra={"example": {"query": "What is 2 + 2 * 3?"}},
+    )
 
     query: str = Field(..., min_length=1, max_length=4000)
     mode: Mode = Mode.BALANCED
@@ -88,6 +92,8 @@ class RunRequest(BaseModel):
 class Node(BaseModel):
     """A single node in the execution graph."""
 
+    model_config = ConfigDict(use_enum_values=True)
+
     node_id: str = Field(default_factory=_new_id)
     component_type: ComponentType
     component: str  # registered component name, e.g. "calculator", "mock-model"
@@ -99,6 +105,8 @@ class Node(BaseModel):
 
 
 class Plan(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
     plan_id: str = Field(default_factory=_new_id)
     run_id: str
     nodes: List[Node] = Field(default_factory=list)
@@ -116,6 +124,8 @@ class Plan(BaseModel):
 
 
 class NodeResult(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
     node_id: str
     status: NodeStatus = NodeStatus.PENDING
     output: Optional[Any] = None
@@ -128,6 +138,8 @@ class NodeResult(BaseModel):
 
 
 class Event(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
     event_id: str = Field(default_factory=_new_id)
     run_id: str
     timestamp: str = Field(default_factory=_now_iso)
@@ -146,6 +158,8 @@ class ValidationResult(BaseModel):
 
 
 class Receipt(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
     run_id: str
     route: List[str]
     elapsed_ms: int
@@ -154,11 +168,15 @@ class Receipt(BaseModel):
     validation_status: str
     stop_reason: str
     answer: Optional[str] = None
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
     evidence: List[Dict[str, Any]] = Field(default_factory=list)
     node_results: Dict[str, NodeResult] = Field(default_factory=dict)
 
 
 class Run(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+
     run_id: str
     status: str = "created"
     mode: Mode = Mode.BALANCED

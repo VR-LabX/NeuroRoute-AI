@@ -8,7 +8,7 @@ the model.
 
 from typing import Any, Dict, List, Optional
 
-from packages.shared_schemas.schemas import Node, NodeResult, Plan
+from packages.shared_schemas.schemas import Node, Plan
 
 
 class EscalationController:
@@ -32,16 +32,8 @@ class EscalationController:
         plan: Plan,
         task_type: str,
     ) -> Dict[str, Any]:
-        """Return an escalation decision.
-
-        Returns: {
-            "action": "terminate" | "escalate" | "abstain",
-            "reason": str,
-            "additional_nodes": list[Node],  # nodes to add if escalating
-            "stop_reason": str,
-        }
-        """
-        # 1. If confidence is sufficient, terminate
+        """Return an escalation decision."""
+        # 1. If confidence is sufficient and no failures, terminate
         if confidence.get("passes_threshold", False) and not any(
             r.get("status") == "failed" for r in results.values()
         ):
@@ -73,19 +65,22 @@ class EscalationController:
         # 4. Determine escalation strategy based on task type and failures
         any_failed = any(r.get("status") == "failed" for r in results.values())
         has_model = any(
-            r.get("provider") == "mock" and r.get("output", {}).get("text")
+            r.get("provider") == "mock"
+            and isinstance(r.get("output"), dict)
+            and r.get("output", {}).get("text")
             for r in results.values()
         )
-        has_calculator = any(
-            r.get("provider") == "deterministic" for r in results.values()
-        )
         has_retrieval = any(
-            "passages" in (r.get("output") or {}) for r in results.values()
+            isinstance(r.get("output"), dict) and "passages" in r.get("output", {})
+            for r in results.values()
         )
 
+        deps = plan.dependencies or {}
+        query = deps.get("query", "")
+        uploaded_docs = deps.get("uploaded_docs", [])
+        allowed_tools = deps.get("allowed_tools")
+
         if any_failed and task_type == "arithmetic":
-            # Calculator failed -> try once more (bounded retry already in executor)
-            # No point escalating arithmetic to a model; abstain
             return {
                 "action": "abstain",
                 "reason": "deterministic calculation failed and cannot be recovered by model",
@@ -94,34 +89,53 @@ class EscalationController:
             }
 
         if task_type == "document_qa" and not has_retrieval:
-            # Document question without retrieval -> add retrieval + stronger model
-            self.escalation_count += 1
-            return {
-                "action": "escalate",
-                "reason": "document question lacks retrieval; adding retrieval + stronger model",
-                "additional_nodes": self._build_retrieval_model_nodes(plan),
-                "stop_reason": "escalation_retrieval",
-            }
+            if not allowed_tools or ("mock-retrieval" in allowed_tools and "mock-model-stronger" in allowed_tools):
+                self.escalation_count += 1
+                return {
+                    "action": "escalate",
+                    "reason": "document question lacks retrieval; adding retrieval + stronger model",
+                    "additional_nodes": self._build_retrieval_model_nodes(
+                        plan, query=query, uploaded_docs=uploaded_docs
+                    ),
+                    "stop_reason": "escalation_retrieval",
+                }
 
         if task_type in ("general", "current_facts") and not has_model:
-            # No model output -> add stronger model
-            self.escalation_count += 1
-            return {
-                "action": "escalate",
-                "reason": "no model output generated; adding stronger model",
-                "additional_nodes": self._build_stronger_model_node(plan),
-                "stop_reason": "escalation_stronger_model",
-            }
+            if not allowed_tools or "mock-model-stronger" in allowed_tools:
+                self.escalation_count += 1
+                return {
+                    "action": "escalate",
+                    "reason": "no model output generated; adding stronger model",
+                    "additional_nodes": self._build_stronger_model_node(plan, query=query),
+                    "stop_reason": "escalation_stronger_model",
+                }
 
         if confidence.get("level") in ("low", "insufficient") and has_model:
-            # Model output but low confidence -> add verification (stronger model review)
-            self.escalation_count += 1
-            return {
-                "action": "escalate",
-                "reason": "low confidence; adding independent verification",
-                "additional_nodes": self._build_verification_node(plan),
-                "stop_reason": "escalation_verification",
-            }
+            # Escalate to stronger model + verifier if stronger hasn't run yet, else verifier
+            already_stronger = any(
+                n.component == "mock-model-stronger" for n in plan.nodes
+            )
+            already_verifier = any(
+                n.component == "verifier" for n in plan.nodes
+            )
+            if not already_stronger and (not allowed_tools or "mock-model-stronger" in allowed_tools):
+                self.escalation_count += 1
+                return {
+                    "action": "escalate",
+                    "reason": "low confidence or failed evidence check; escalating to stronger model + verifier",
+                    "additional_nodes": self._build_stronger_and_verifier_nodes(
+                        plan, query=query, include_verifier=(not allowed_tools or "verifier" in allowed_tools)
+                    ),
+                    "stop_reason": "escalation_stronger_model",
+                }
+            if not already_verifier and (not allowed_tools or "verifier" in allowed_tools):
+                self.escalation_count += 1
+                return {
+                    "action": "escalate",
+                    "reason": "low confidence; adding independent verification",
+                    "additional_nodes": self._build_verification_node(plan, query=query),
+                    "stop_reason": "escalation_verification",
+                }
 
         # 5. Default: abstain transparently
         return {
@@ -131,7 +145,9 @@ class EscalationController:
             "stop_reason": "abstained_insufficient_evidence",
         }
 
-    def _build_retrieval_model_nodes(self, plan: Plan) -> List[Node]:
+    def _build_retrieval_model_nodes(
+        self, plan: Plan, query: str = "", uploaded_docs: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Node]:
         """Build retrieval + stronger model nodes for escalation."""
         existing_ids = {n.node_id for n in plan.nodes}
         new_nodes: List[Node] = []
@@ -144,7 +160,7 @@ class EscalationController:
                 node_id=retrieval_id,
                 component_type="retrieval",
                 component="mock-retrieval",
-                input={"query": "", "node_id": retrieval_id},
+                input={"query": query, "uploaded_docs": uploaded_docs or [], "node_id": retrieval_id},
                 depends_on=[],
                 timeout_ms=8000,
                 max_retries=1,
@@ -160,7 +176,7 @@ class EscalationController:
                 node_id=model_id,
                 component_type="model",
                 component="mock-model-stronger",
-                input={"prompt": "", "sources": [], "node_id": model_id},
+                input={"prompt": query, "sources": [], "node_id": model_id},
                 depends_on=[retrieval_id],
                 timeout_ms=10000,
                 max_retries=1,
@@ -169,9 +185,36 @@ class EscalationController:
         )
         return new_nodes
 
-    def _build_stronger_model_node(self, plan: Plan) -> List[Node]:
+    def _build_stronger_model_node(self, plan: Plan, query: str = "") -> List[Node]:
+        existing_ids = {n.node_id for n in plan.nodes}
+        model_id = f"model-stronger-esc-{self.escalation_count}"
+        while model_id in existing_ids:
+            model_id = f"model-stronger-esc-{self.escalation_count}-1"
+        return [
+            Node(
+                node_id=model_id,
+                component_type="model",
+                component="mock-model-stronger",
+                input={"prompt": query, "sources": [], "node_id": model_id},
+                depends_on=[],
+                timeout_ms=10000,
+                max_retries=1,
+                validators=["schema_check"],
+            )
+        ]
+
+    def _build_stronger_and_verifier_nodes(
+        self, plan: Plan, query: str = "", include_verifier: bool = True
+    ) -> List[Node]:
         existing_ids = {n.node_id for n in plan.nodes}
         new_nodes: List[Node] = []
+
+        # Link to existing retrieval/multimodal nodes if present so evidence is preserved
+        upstream_deps = [
+            n.node_id for n in plan.nodes
+            if n.component_type in ("retrieval", "multimodal")
+        ]
+
         model_id = f"model-stronger-esc-{self.escalation_count}"
         while model_id in existing_ids:
             model_id = f"model-stronger-esc-{self.escalation_count}-{len(new_nodes)}"
@@ -180,31 +223,51 @@ class EscalationController:
                 node_id=model_id,
                 component_type="model",
                 component="mock-model-stronger",
-                input={"prompt": "", "sources": [], "node_id": model_id},
-                depends_on=[],
+                input={"prompt": query, "sources": [], "node_id": model_id},
+                depends_on=upstream_deps,
                 timeout_ms=10000,
                 max_retries=1,
                 validators=["schema_check"],
             )
         )
+
+        if include_verifier:
+            ver_id = f"verifier-esc-{self.escalation_count}"
+            while ver_id in existing_ids:
+                ver_id = f"verifier-esc-{self.escalation_count}-{len(new_nodes)}"
+            new_nodes.append(
+                Node(
+                    node_id=ver_id,
+                    component_type="verifier",
+                    component="verifier",
+                    input={"prompt": query, "sources": [], "node_id": ver_id},
+                    depends_on=[model_id] + upstream_deps,
+                    timeout_ms=6000,
+                    max_retries=1,
+                    validators=["verification_check"],
+                )
+            )
         return new_nodes
 
-    def _build_verification_node(self, plan: Plan) -> List[Node]:
+    def _build_verification_node(self, plan: Plan, query: str = "") -> List[Node]:
         existing_ids = {n.node_id for n in plan.nodes}
-        new_nodes: List[Node] = []
         verifier_id = f"verifier-esc-{self.escalation_count}"
         while verifier_id in existing_ids:
-            verifier_id = f"verifier-esc-{self.escalation_count}-{len(new_nodes)}"
-        new_nodes.append(
+            verifier_id = f"verifier-esc-{self.escalation_count}-1"
+
+        deps = [
+            n.node_id for n in plan.nodes
+            if n.component_type in ("model", "retrieval")
+        ]
+        return [
             Node(
                 node_id=verifier_id,
-                component_type="model",
-                component="mock-model-stronger",
-                input={"prompt": "", "sources": [], "node_id": verifier_id},
-                depends_on=[],
-                timeout_ms=10000,
+                component_type="verifier",
+                component="verifier",
+                input={"prompt": query, "sources": [], "node_id": verifier_id},
+                depends_on=deps,
+                timeout_ms=6000,
                 max_retries=1,
-                validators=["schema_check"],
+                validators=["verification_check"],
             )
-        )
-        return new_nodes
+        ]

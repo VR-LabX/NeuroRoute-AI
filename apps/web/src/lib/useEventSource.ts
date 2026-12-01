@@ -1,25 +1,31 @@
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef } from "react";
 import { subscribeToEvents } from "./api";
 import type { RunEvent } from "@/types";
 
 export function useEventSource(
   runId: string | null,
   onEvent: (event: RunEvent) => void,
-  onClose?: () => void
+  onClose?: () => void,
+  onOpen?: () => void
 ) {
   const onEventRef = useRef(onEvent);
   const onCloseRef = useRef(onClose);
+  const onOpenRef = useRef(onOpen);
 
   useEffect(() => {
     onEventRef.current = onEvent;
     onCloseRef.current = onClose;
-  }, [onEvent, onClose]);
+    onOpenRef.current = onOpen;
+  }, [onEvent, onClose, onOpen]);
 
   useEffect(() => {
     if (!runId) return;
 
-    const cleanup = subscribeToEvents(runId, (e) => onEventRef.current(e), () =>
-      onCloseRef.current?.()
+    const cleanup = subscribeToEvents(
+      runId,
+      (e) => onEventRef.current(e),
+      () => onCloseRef.current?.(),
+      () => onOpenRef.current?.()
     );
     return cleanup;
   }, [runId]);

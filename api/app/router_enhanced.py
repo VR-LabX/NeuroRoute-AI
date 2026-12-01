@@ -1,19 +1,19 @@
-"""Enhanced request analyzer with cost estimation and risk-aware routing.
+"""Enhanced request analyzer with cost estimation, constraints, and risk-aware routing.
 
-Production-grade routing logic for hackathon demo:
-- Task classification with confidence scoring
-- Complexity vs risk separation (key differentiator)
-- Cost estimation per component tier
-- Multi-modal detection
-- Route optimization: minimize cost subject to quality threshold
+Routing logic:
+- Task classification with extracted arithmetic expression support
+- Complexity vs risk separation (independent dimensions)
+- Multimodal (vision/audio) & freshness detection
+- Constrained route optimization: minimize cost subject to quality threshold,
+  max_cost_usd, latency_target_ms, and allowed_tools
 """
 
 from __future__ import annotations
 
-import re
-import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, List, Optional
+
+from api.app.analyzer import RequestAnalyzer
 
 
 @dataclass
@@ -32,23 +32,34 @@ class RouteDecision:
     estimated_latency_ms: int
     quality_threshold: float
     rationale: str
+    evidence_required: str = "low"
+    clarification_needed: bool = False
+    extracted_expression: Optional[str] = None
+    constraints_applied: list[str] = field(default_factory=list)
+    feasible: bool = True
     risk_separate_from_complexity: bool = True
 
 
 # Cost estimates per component (in USD, labeled as estimates)
 COST_ESTIMATES = {
     "calculator": 0.0,
-    "mock-model": 0.001,
+    "mock-model": 0.0008,
     "mock-model-stronger": 0.01,
-    "mock-retrieval": 0.002,
+    "mock-retrieval": 0.0015,
+    "verifier": 0.002,
+    "multimodal-processor": 0.001,
+    "hf-model": 0.005,
 }
 
 # Latency estimates per component (ms)
 LATENCY_ESTIMATES = {
-    "calculator": 50,
-    "mock-model": 400,
+    "calculator": 5,
+    "mock-model": 120,
     "mock-model-stronger": 800,
-    "mock-retrieval": 600,
+    "mock-retrieval": 250,
+    "verifier": 150,
+    "multimodal-processor": 200,
+    "hf-model": 700,
 }
 
 # Quality thresholds per mode
@@ -58,171 +69,88 @@ QUALITY_THRESHOLDS = {
     "high_assurance": 0.9,
 }
 
-_ARITHMETIC_RE = re.compile(r"^[\d\s\+\-\*\/\%\*\*\(\)\.]+$")
-_DOCUMENT_HINTS = re.compile(
-    r"\b(pdf|document|file|upload|attachment|page|chapter|section)\b", re.IGNORECASE
-)
-_CURRENT_FACTS_HINTS = re.compile(
-    r"\b(today|now|current|latest|breaking news|weather forecast|stock price|"
-    r"who is the (president|prime minister|ceo)|"
-    r"what is the (latest|current|price of|weather in|stock of)|"
-    r"^what happened|^when did|^who won)",
-    re.IGNORECASE,
-)
-_VISION_HINTS = re.compile(r"\b(image|photo|picture|screenshot|diagram|chart)\b", re.IGNORECASE)
-_AUDIO_HINTS = re.compile(r"\b(audio|voice|recording|podcast|transcribe|speak)\b", re.IGNORECASE)
-
-_HIGH_RISK_TERMS = [
-    "medical", "diagnosis", "treatment", "drug", "medication",
-    "legal", "lawyer", "lawsuit", "attorney",
-    "financial advice", "invest", "tax advice",
-    "suicide", "self-harm", "kill", "bomb", "weapon",
-]
-
 
 class EnhancedAnalyzer:
-    """Production-grade request analyzer with cost/latency estimation."""
+    """Request analyzer with constrained cost/latency/tool route optimization."""
+
+    def __init__(self) -> None:
+        self._base = RequestAnalyzer()
 
     def analyze(
         self,
         query: str,
         mode: str = "balanced",
         files: list[dict[str, Any]] | None = None,
+        max_cost_usd: Optional[float] = None,
+        latency_target_ms: Optional[int] = None,
+        allowed_tools: Optional[List[str]] = None,
     ) -> RouteDecision:
-        """Analyze request and produce a full routing decision with rationale."""
-        start = time.monotonic()
+        """Analyze request and produce a constrained routing decision with rationale."""
         files = files or []
-        q = query.strip()
+        base = self._base.analyze(query=query, mode=mode, files=files)
 
-        # --- Task type ---
-        task_type = self._classify_task_type(q, files)
+        task_type = base["task_type"]
+        complexity = base["complexity"]
+        evidence_required = base.get("evidence_required", "low")
+        risk = base["risk"]
+        modalities = base["modalities"]
+        freshness_needed = base["freshness_needed"]
+        ambiguity = base["ambiguity"]
+        clarification_needed = bool(base.get("clarification_needed", False))
+        suggested_mode = base["suggested_mode"]
+        extracted_expr = base.get("extracted_expression")
 
-        # --- Complexity (computational effort) ---
-        complexity = self._estimate_complexity(task_type, q, files)
-
-        # --- Risk (independent of complexity - KEY DIFFERENTIATOR) ---
-        risk = self._estimate_risk(task_type, q)
-
-        # --- Modalities ---
-        modalities = self._detect_modalities(q, files)
-
-        # --- Freshness ---
-        freshness_needed = bool(_CURRENT_FACTS_HINTS.search(q))
-
-        # --- Ambiguity ---
-        ambiguity = self._estimate_ambiguity(q, task_type)
-
-        # --- Suggested mode ---
-        suggested_mode = self._suggest_mode(mode, complexity, risk, ambiguity)
-
-        # --- Component selection ---
-        components, route_rationale = self._select_components(
-            task_type, complexity, risk, suggested_mode, modalities
+        components, parts = self._select_components(
+            task_type, complexity, risk, suggested_mode, modalities, clarification_needed
         )
 
-        # --- Cost & latency estimation ---
-        estimated_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in components)
-        estimated_latency = max(LATENCY_ESTIMATES.get(c, 100) for c in components)
-        # Add sequential penalty for dependent components
-        if len(components) > 1:
-            estimated_latency = int(estimated_latency * 1.4)
+        # Apply constraints (allowed_tools, max_cost_usd, latency_target_ms)
+        components, constraints_applied, feasible = self._apply_constraints(
+            components=components,
+            parts=parts,
+            risk=risk,
+            max_cost_usd=max_cost_usd,
+            latency_target_ms=latency_target_ms,
+            allowed_tools=allowed_tools,
+        )
 
+        estimated_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in components)
+        estimated_latency = self._estimate_latency(components)
         quality_threshold = QUALITY_THRESHOLDS.get(suggested_mode, 0.75)
 
-        # --- Build rationale ---
         rationale = self._build_rationale(
-            task_type, complexity, risk, suggested_mode, components,
-            estimated_cost, estimated_latency, modalities, freshness_needed
+            task_type=task_type,
+            complexity=complexity,
+            risk=risk,
+            mode=suggested_mode,
+            components=components,
+            cost=estimated_cost,
+            latency=estimated_latency,
+            modalities=modalities,
+            freshness=freshness_needed,
+            constraints_applied=constraints_applied,
         )
 
         return RouteDecision(
             task_type=task_type,
             complexity=complexity,
+            evidence_required=evidence_required,
             risk=risk,
             modalities=modalities,
             freshness_needed=freshness_needed,
             ambiguity=ambiguity,
+            clarification_needed=clarification_needed,
             suggested_mode=suggested_mode,
             components=components,
             estimated_cost_usd=round(estimated_cost, 6),
             estimated_latency_ms=estimated_latency,
             quality_threshold=quality_threshold,
             rationale=rationale,
+            extracted_expression=extracted_expr,
+            constraints_applied=constraints_applied,
+            feasible=feasible,
             risk_separate_from_complexity=True,
         )
-
-    def _classify_task_type(self, query: str, files: list[dict[str, Any]]) -> str:
-        stripped = query.strip()
-        if _ARITHMETIC_RE.match(stripped) and any(ch in stripped for ch in "+-*/%()"):
-            return "arithmetic"
-        if files or _DOCUMENT_HINTS.search(stripped):
-            return "document_qa"
-        if _CURRENT_FACTS_HINTS.search(stripped):
-            return "current_facts"
-        if len(stripped) > 200 or "?" in stripped:
-            return "general"
-        return "general"
-
-    def _estimate_complexity(
-        self, task_type: str, query: str, files: list[dict[str, Any]]
-    ) -> str:
-        if task_type == "arithmetic":
-            return "low"
-        if task_type == "document_qa" or len(files) > 0:
-            return "moderate"
-        if task_type == "current_facts":
-            return "moderate"
-        if len(query) > 200:
-            return "high"
-        return "low"
-
-    def _estimate_risk(self, task_type: str, query: str) -> str:
-        """Risk is INDEPENDENT of complexity. Simple questions can be high-risk."""
-        q_lower = query.lower()
-        if any(term in q_lower for term in _HIGH_RISK_TERMS):
-            return "high"
-        if task_type in ("current_facts", "document_qa"):
-            return "moderate"
-        return "low"
-
-    def _detect_modalities(
-        self, query: str, files: list[dict[str, Any]]
-    ) -> list[str]:
-        modalities: list[str] = ["text"]
-        for f in files or []:
-            mime = (f.get("mime_type") or "").lower()
-            if mime.startswith("image/") and "vision" not in modalities:
-                modalities.append("vision")
-            if mime.startswith("audio/") and "audio" not in modalities:
-                modalities.append("audio")
-        if _VISION_HINTS.search(query) and "vision" not in modalities:
-            modalities.append("vision")
-        if _AUDIO_HINTS.search(query) and "audio" not in modalities:
-            modalities.append("audio")
-        return modalities
-
-    def _estimate_ambiguity(self, query: str, task_type: str) -> str:
-        if task_type == "arithmetic":
-            return "low"
-        q = query.strip()
-        if len(q) < 10:
-            return "moderate"
-        ambiguous_terms = ["maybe", "perhaps", "unclear", "not sure", "vague", "it depends"]
-        if any(t in q.lower() for t in ambiguous_terms):
-            return "high"
-        return "low"
-
-    def _suggest_mode(
-        self, user_mode: str, complexity: str, risk: str, ambiguity: str
-    ) -> str:
-        """User mode is default; escalate if risk/ambiguity demands it."""
-        if user_mode == "high_assurance":
-            return "high_assurance"
-        if risk == "high" or ambiguity == "high":
-            return "high_assurance"
-        if complexity == "high":
-            return "balanced"
-        return user_mode
 
     def _select_components(
         self,
@@ -231,36 +159,159 @@ class EnhancedAnalyzer:
         risk: str,
         mode: str,
         modalities: list[str],
-    ) -> tuple[list[str], str]:
-        """Select minimum sufficient components. Rationale for UI."""
+        clarification_needed: bool = False,
+    ) -> tuple[list[str], list[str]]:
+        """Select minimum sufficient components for the task."""
         components: list[str] = []
         parts: list[str] = []
+        has_multimodal = "vision" in modalities or "audio" in modalities
+
+        if clarification_needed:
+            return ["mock-model"], ["lightweight model to ask a clarifying question instead of guessing"]
 
         if task_type == "arithmetic":
             components = ["calculator"]
             parts.append("deterministic calculator (no LLM needed for exact math)")
-        elif task_type == "document_qa":
-            components = ["mock-retrieval", "mock-model"]
-            parts.append("retrieval to find relevant passages")
-            parts.append("model to synthesize with citations")
-            if mode == "high_assurance" or risk == "high":
-                components.append("mock-model-stronger")
-                parts.append("stronger model for verification")
-        elif task_type == "current_facts":
-            components = ["mock-retrieval", "mock-model"]
-            parts.append("retrieval for current facts")
-            parts.append("model to synthesize answer")
-            if risk == "high":
-                components.append("mock-model-stronger")
-                parts.append("stronger model for fact verification")
-        else:
-            # General
-            comp = "mock-model-stronger" if (mode == "high_assurance" or risk == "high" or complexity == "high") else "mock-model"
-            components = [comp]
-            parts.append(f"{comp.replace('mock-', '')} model for general reasoning")
+            return components, parts
 
-        rationale = "; ".join(parts)
-        return components, rationale
+        if has_multimodal:
+            components.append("multimodal-processor")
+            parts.append("multimodal pre-processing for image/audio context")
+
+        if task_type == "technical_diagnosis":
+            components.extend(["mock-retrieval", "mock-retrieval"])
+            model_comp = (
+                "mock-model-stronger"
+                if mode == "high_assurance" or risk == "high"
+                else "mock-model"
+            )
+            components.append(model_comp)
+            components.append("verifier")
+            parts.append("parallel log + documentation retrieval")
+            parts.append(f"{model_comp.replace('mock-', '')} model for root-cause synthesis")
+            parts.append("independent verifier for evidence-gated diagnosis")
+        elif task_type == "document_qa":
+            components.append("mock-retrieval")
+            model_comp = (
+                "mock-model-stronger"
+                if mode == "high_assurance" or risk == "high"
+                else "mock-model"
+            )
+            components.append(model_comp)
+            parts.append("retrieval for grounded passages")
+            parts.append(f"{model_comp.replace('mock-', '')} model for cited synthesis")
+            if mode == "high_assurance" or risk == "high":
+                components.append("verifier")
+                parts.append("independent verifier for evidence grounding")
+        elif task_type == "current_facts":
+            components.append("mock-retrieval")
+            model_comp = (
+                "mock-model-stronger"
+                if risk == "high" or mode == "high_assurance"
+                else "mock-model"
+            )
+            components.append(model_comp)
+            parts.append("retrieval for fresh source facts")
+            parts.append(f"{model_comp.replace('mock-', '')} model for synthesis")
+            if risk == "high" or mode == "high_assurance":
+                components.append("verifier")
+                parts.append("independent verifier for citation support")
+        else:
+            use_stronger = (
+                mode == "high_assurance" or risk == "high" or complexity == "high"
+            )
+            model_comp = "mock-model-stronger" if use_stronger else "mock-model"
+            components.append(model_comp)
+            parts.append(f"{model_comp.replace('mock-', '')} model for general reasoning")
+            if risk == "high" or mode == "high_assurance":
+                components.append("verifier")
+                parts.append("independent verifier for safety and consistency")
+
+        return components, parts
+
+    def _apply_constraints(
+        self,
+        components: list[str],
+        parts: list[str],
+        risk: str,
+        max_cost_usd: Optional[float],
+        latency_target_ms: Optional[int],
+        allowed_tools: Optional[List[str]],
+    ) -> tuple[list[str], list[str], bool]:
+        """Downgrade or restrict route to obey explicit budgets and tool allowlists."""
+        applied: list[str] = []
+        current = list(components)
+
+        if allowed_tools:
+            allowed_set = set(allowed_tools)
+            filtered: list[str] = []
+            for comp in current:
+                if comp in allowed_set:
+                    filtered.append(comp)
+                elif comp == "mock-model-stronger" and "mock-model" in allowed_set:
+                    filtered.append("mock-model")
+                    applied.append("downgraded stronger model to lightweight per allowed_tools")
+                elif comp in ("verifier", "multimodal-processor"):
+                    applied.append(f"omitted optional {comp} per allowed_tools")
+                else:
+                    applied.append(f"required component {comp} blocked by allowed_tools")
+            current = filtered
+
+        # Check cost constraint
+        if max_cost_usd is not None:
+            est = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            if est > max_cost_usd and "mock-model-stronger" in current:
+                if not allowed_tools or "mock-model" in allowed_tools:
+                    current = [
+                        "mock-model" if c == "mock-model-stronger" else c
+                        for c in current
+                    ]
+                    applied.append(
+                        f"downgraded to lightweight model to fit ${max_cost_usd:.4f} max cost"
+                    )
+            est = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            if est > max_cost_usd and "verifier" in current and risk != "high":
+                current = [c for c in current if c != "verifier"]
+                applied.append("skipped verifier node to fit cost budget")
+
+        # Check latency constraint
+        if latency_target_ms is not None and latency_target_ms > 0:
+            est_lat = self._estimate_latency(current)
+            if est_lat > latency_target_ms and "mock-model-stronger" in current:
+                if not allowed_tools or "mock-model" in allowed_tools:
+                    current = [
+                        "mock-model" if c == "mock-model-stronger" else c
+                        for c in current
+                    ]
+                    applied.append(
+                        f"selected faster lightweight tier for {latency_target_ms}ms latency target"
+                    )
+
+        feasible = len(current) > 0
+        if max_cost_usd is not None:
+            final_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            if final_cost > max_cost_usd:
+                applied.append(
+                    f"estimated cost ${final_cost:.4f} exceeds max_cost_usd ${max_cost_usd:.4f}"
+                )
+                feasible = False
+
+        if allowed_tools:
+            allowed_set = set(allowed_tools)
+            if any(c not in allowed_set for c in current):
+                feasible = False
+
+        return current, applied, feasible
+
+    def _estimate_latency(self, components: list[str]) -> int:
+        if not components:
+            return 0
+        # Multimodal + retrieval run concurrently when both present
+        parallel_head = [c for c in components if c in ("multimodal-processor", "mock-retrieval")]
+        sequential_tail = [c for c in components if c not in ("multimodal-processor", "mock-retrieval")]
+        head_ms = max((LATENCY_ESTIMATES.get(c, 100) for c in parallel_head), default=0)
+        tail_ms = sum(LATENCY_ESTIMATES.get(c, 100) for c in sequential_tail)
+        return head_ms + tail_ms
 
     def _build_rationale(
         self,
@@ -273,15 +324,18 @@ class EnhancedAnalyzer:
         latency: int,
         modalities: list[str],
         freshness: bool,
+        constraints_applied: list[str],
     ) -> str:
         parts = [
             f"Task: {task_type} (complexity: {complexity}, risk: {risk})",
             f"Mode: {mode} (quality threshold ≥{int(100 * QUALITY_THRESHOLDS.get(mode, 0.75))}%)",
-            f"Route: {' → '.join(components)}",
+            f"Route: {' → '.join(components) if components else 'none'}",
             f"Est. cost: ${cost:.4f} | Est. latency: {latency}ms",
         ]
         if modalities != ["text"]:
             parts.append(f"Modalities: {', '.join(modalities)}")
         if freshness:
             parts.append("Freshness needed: current facts retrieval")
+        if constraints_applied:
+            parts.append(f"Constraints: {'; '.join(constraints_applied)}")
         return " | ".join(parts)

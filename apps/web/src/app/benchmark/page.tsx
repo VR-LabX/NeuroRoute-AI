@@ -1,9 +1,17 @@
 "use client";
 
 import { useState, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { runEvals } from "@/lib/api";
-import { TrendingUp, DollarSign, Clock, CheckCircle, BarChart as BarChartIcon } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { componentLabel } from "@/lib/utils";
+import {
+  TrendingUp,
+  DollarSign,
+  Clock,
+  CheckCircle,
+  BarChart as BarChartIcon,
+  ArrowLeft,
+} from "lucide-react";
 
 interface BenchmarkMetrics {
   total_cases: number;
@@ -23,16 +31,8 @@ interface BenchmarkMetrics {
   evidence_support_rate: number | null;
 }
 
-interface Comparison {
-  accuracy_delta: number;
-  latency_delta_ms: number;
-  cost_delta_usd: number;
-  model_calls_delta: number;
-  escalation_rate_delta: number;
-  abstention_rate_delta: number;
-}
-
 export default function BenchmarkPage() {
+  const router = useRouter();
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<any>(null);
   const [error, setError] = useState("");
@@ -52,22 +52,43 @@ export default function BenchmarkPage() {
 
   if (!report) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100">
-        <nav className="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-50">
-          <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
-            <button onClick={() => window.history.back()} className="text-sm text-slate-400 hover:text-white">← Back</button>
-            <h1 className="ml-4 text-xl font-bold text-white">Benchmark</h1>
+      <div className="min-h-screen bg-grid-pattern text-slate-100">
+        <nav className="border-b border-white/10 bg-[#060913]/80 backdrop-blur-xl sticky top-0 z-50">
+          <div className="max-w-6xl mx-auto px-5 py-3.5 flex items-center justify-between">
+            <button
+              onClick={() => router.push("/")}
+              className="text-sm text-slate-400 hover:text-white flex items-center gap-1.5"
+            >
+              <ArrowLeft className="w-4 h-4" /> Workspace
+            </button>
+            <div className="flex items-center gap-1.5 bg-slate-900/90 border border-white/10 rounded-xl p-1">
+              <a
+                href="/"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5"
+              >
+                Workspace
+              </a>
+              <a
+                href="/benchmark"
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white"
+              >
+                Benchmark Proof
+              </a>
+            </div>
           </div>
         </nav>
-        <div className="max-w-4xl mx-auto px-4 py-12">
-          <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center shadow-2xl">
+        <div className="max-w-3xl mx-auto px-5 py-16">
+          <div className="rounded-3xl border border-white/10 bg-slate-900/80 backdrop-blur-xl p-8 text-center shadow-[0_24px_70px_-15px_rgba(0,0,0,0.75)]">
             <div className="w-16 h-16 rounded-full bg-slate-800 flex items-center justify-center mx-auto mb-4">
               <BarChartIcon className="w-8 h-8 text-indigo-400" />
             </div>
-            <h2 className="text-2xl font-bold text-white mb-2">Benchmark Suite</h2>
-            <p className="text-slate-400 mb-6">
-              Run both the fixed baseline and adaptive pipeline on the same dataset
-              and compare measured results.
+            <h2 className="text-2xl font-bold text-white mb-2">
+              Fixed Baseline vs. NeuroRoute Adaptive
+            </h2>
+            <p className="text-slate-400 mb-6 text-sm">
+              Execute both pipelines on the exact same benchmark dataset (arithmetic, document Q&A,
+              current facts, general reasoning, high-risk, controlled recovery, and multimodal) and
+              compare measured accuracy, evidence support, latency, and cost.
             </p>
             <button
               onClick={runBenchmark}
@@ -76,48 +97,65 @@ export default function BenchmarkPage() {
             >
               {loading ? "Running Benchmark…" : "Run Benchmark"}
             </button>
-            {error && (
-              <p className="mt-4 text-sm text-rose-400">{error}</p>
-            )}
+            {error && <p className="mt-4 text-sm text-rose-400">{error}</p>}
           </div>
         </div>
       </div>
     );
   }
 
-  const b = report.baseline ?? {};
-  const a = report.adaptive ?? {};
+  const b: BenchmarkMetrics = report.baseline_summary ?? report.baseline ?? {};
+  const a: BenchmarkMetrics = report.adaptive_summary ?? report.adaptive ?? {};
   const c = report.comparison ?? {};
+  const cases: any[] = report.cases ?? [];
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <nav className="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
-          <button onClick={() => window.history.back()} className="text-sm text-slate-400 hover:text-white">← Back</button>
-          <h1 className="ml-4 text-xl font-bold text-white">Benchmark Results</h1>
+    <div className="min-h-screen bg-grid-pattern text-slate-100">
+      <nav className="border-b border-white/10 bg-[#060913]/80 backdrop-blur-xl sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-5 py-3.5 flex items-center justify-between">
+          <button
+            onClick={() => router.push("/")}
+            className="text-sm text-slate-400 hover:text-white flex items-center gap-1.5"
+          >
+            <ArrowLeft className="w-4 h-4" /> Workspace
+          </button>
+          <div className="flex items-center gap-1.5 bg-slate-900/90 border border-white/10 rounded-xl p-1">
+            <a
+              href="/"
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5"
+            >
+              Workspace
+            </a>
+            <a
+              href="/benchmark"
+              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white"
+            >
+              Benchmark Proof
+            </a>
+          </div>
         </div>
       </nav>
 
-      <div className="max-w-7xl mx-auto px-4 py-6">
-        <div className="flex items-center justify-between mb-6">
+      <div className="max-w-7xl mx-auto px-4 py-6 space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <h2 className="text-2xl font-bold text-white">Benchmark Report</h2>
+            <h2 className="text-2xl font-bold text-white">Benchmark Comparison Report</h2>
             <p className="text-sm text-slate-400">
-              Dataset v{report.dataset_version} • {report.total_cases} cases •{' '}
+              Dataset v{report.dataset_version} • {report.total_cases} cases •{" "}
               <span className="text-xs font-mono text-slate-500">{report.report_id}</span>
             </p>
           </div>
           <button
             onClick={runBenchmark}
             disabled={loading}
-            className="px-4 py-2 rounded-lg text-sm font-medium transition-all bg-slate-800 text-white hover:bg-slate-700 disabled:opacity-50"
+            className="px-4 py-2 rounded-lg text-sm font-medium transition-all bg-indigo-600 text-white hover:bg-indigo-500 disabled:opacity-50"
           >
-            Re-run
+            {loading ? "Re-running…" : "Re-run Benchmark"}
           </button>
         </div>
 
         {/* Comparison Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-8">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <ComparisonCard
             title="Accuracy"
             baseline={b.accuracy ?? 0}
@@ -125,59 +163,196 @@ export default function BenchmarkPage() {
             delta={c.accuracy_delta ?? 0}
             icon={<CheckCircle className="w-5 h-5 text-emerald-400" />}
             format="pct"
+            lowerIsBetter={false}
           />
           <ComparisonCard
             title="p50 Latency"
             baseline={b.p50_latency_ms ?? 0}
             adaptive={a.p50_latency_ms ?? 0}
-            delta={c.latency_delta_ms ?? 0}
+            delta={(a.p50_latency_ms ?? 0) - (b.p50_latency_ms ?? 0)}
             icon={<Clock className="w-5 h-5 text-blue-400" />}
             format="ms"
+            lowerIsBetter
           />
           <ComparisonCard
-            title="Cost"
+            title="Mean Cost"
             baseline={b.mean_cost_usd ?? 0}
             adaptive={a.mean_cost_usd ?? 0}
             delta={c.cost_delta_usd ?? 0}
             icon={<DollarSign className="w-5 h-5 text-emerald-400" />}
             format="usd"
+            lowerIsBetter
           />
           <ComparisonCard
-            title="Model Calls"
+            title="Mean Model Calls"
             baseline={b.mean_model_calls ?? 0}
             adaptive={a.mean_model_calls ?? 0}
             delta={c.model_calls_delta ?? 0}
             icon={<TrendingUp className="w-5 h-5 text-purple-400" />}
             format="num"
+            lowerIsBetter
           />
+        </div>
+
+        {/* Visual Trade-off Bars */}
+        <div className="rounded-2xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+            Baseline vs. Adaptive Visual Comparison
+          </h3>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            <ComparisonBar
+              label="Task Accuracy"
+              baselineVal={(b.accuracy ?? 0) * 100}
+              adaptiveVal={(a.accuracy ?? 0) * 100}
+              maxVal={100}
+              unit="%"
+            />
+            <ComparisonBar
+              label="Evidence Support (Doc/Facts)"
+              baselineVal={(b.evidence_support_rate ?? 0) * 100}
+              adaptiveVal={(a.evidence_support_rate ?? 0) * 100}
+              maxVal={100}
+              unit="%"
+            />
+            <ComparisonBar
+              label="Mean Cost (USD × 1000)"
+              baselineVal={(b.mean_cost_usd ?? 0) * 1000}
+              adaptiveVal={(a.mean_cost_usd ?? 0) * 1000}
+              maxVal={Math.max((b.mean_cost_usd ?? 0) * 1000, (a.mean_cost_usd ?? 0) * 1000, 1)}
+              unit="m$"
+            />
+          </div>
         </div>
 
         {/* Detailed Tables */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <PipelineTable
             title="Baseline (Fixed Pipeline)"
-            subtitle="Stronger model only, no routing"
+            subtitle="Stronger model only, no routing or verification"
             data={b}
-            color="text-slate-400"
           />
           <PipelineTable
             title="Adaptive (NeuroRoute)"
-            subtitle="Dynamic routing + verification"
+            subtitle="Dynamic routing, retrieval, multimodal, and verification"
             data={a}
-            color="text-indigo-400"
           />
         </div>
 
+        {/* Per-Case Breakdown Table */}
+        {cases.length > 0 && (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900 overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                Per-Case Execution Comparison ({cases.length} cases)
+              </h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950/60 text-slate-400 uppercase text-[10px]">
+                  <tr>
+                    <th className="px-4 py-2.5">Case</th>
+                    <th className="px-4 py-2.5">Category</th>
+                    <th className="px-4 py-2.5">Query</th>
+                    <th className="px-4 py-2.5">Baseline</th>
+                    <th className="px-4 py-2.5">NeuroRoute Adaptive</th>
+                    <th className="px-4 py-2.5">Adaptive Route</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {cases.map((row) => (
+                    <tr key={row.case_id} className="hover:bg-slate-800/30">
+                      <td className="px-4 py-2.5 font-mono text-slate-400">{row.case_id}</td>
+                      <td className="px-4 py-2.5 capitalize text-slate-300">{row.category}</td>
+                      <td className="px-4 py-2.5 text-slate-200 max-w-xs truncate" title={row.query}>
+                        {row.query}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={
+                            row.baseline?.correctness === "correct"
+                              ? "text-emerald-400 font-semibold"
+                              : "text-rose-400 font-semibold"
+                          }
+                        >
+                          {row.baseline?.correctness ?? "—"}
+                        </span>{" "}
+                        <span className="text-slate-500 font-mono">
+                          (${Number(row.baseline?.cost_usd ?? 0).toFixed(4)})
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={
+                            row.adaptive?.correctness === "correct"
+                              ? "text-emerald-400 font-semibold"
+                              : "text-rose-400 font-semibold"
+                          }
+                        >
+                          {row.adaptive?.correctness ?? "—"}
+                        </span>{" "}
+                        <span className="text-slate-500 font-mono">
+                          (${Number(row.adaptive?.cost_usd ?? 0).toFixed(4)})
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-indigo-300">
+                        {(row.adaptive?.components_used ?? []).map(componentLabel).join(" → ")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {/* Notes */}
-        <div className="mt-8 rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Notes</h3>
-          <ul className="text-sm text-slate-300 space-y-2">
-            <li>Baseline = fixed pipeline (stronger model only, no routing/adaptation)</li>
-            <li>Adaptive = NeuroRoute dynamic routing with verification and bounded execution</li>
-            <li>Cost values labeled as "estimated" unless metered by provider</li>
-            <li>No metrics are fabricated; unavailable values are shown as N/A</li>
-            <li>Both pipelines run on identical test cases for fair comparison</li>
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Notes</h3>
+          <ul className="text-xs text-slate-300 space-y-1.5">
+            <li>Baseline = fixed pipeline (stronger model only, no routing/adaptation).</li>
+            <li>Adaptive = NeuroRoute dynamic routing with verification and bounded recovery.</li>
+            <li>Cost values are labeled as estimated unless metered by a live provider.</li>
+            <li>Both pipelines run on identical test cases for reproducible comparison.</li>
           </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ComparisonBar({
+  label,
+  baselineVal,
+  adaptiveVal,
+  maxVal,
+  unit,
+}: {
+  label: string;
+  baselineVal: number;
+  adaptiveVal: number;
+  maxVal: number;
+  unit: string;
+}) {
+  const bPct = Math.min(100, (baselineVal / Math.max(maxVal, 1e-6)) * 100);
+  const aPct = Math.min(100, (adaptiveVal / Math.max(maxVal, 1e-6)) * 100);
+
+  return (
+    <div className="space-y-2">
+      <div className="text-xs font-medium text-slate-300">{label}</div>
+      <div className="space-y-1.5 text-[11px]">
+        <div className="flex items-center justify-between text-slate-400">
+          <span>Baseline</span>
+          <span className="font-mono">{baselineVal.toFixed(1)}{unit}</span>
+        </div>
+        <div className="h-2 bg-slate-800 rounded-full overflow-hidden">
+          <div className="h-full bg-slate-500" style={{ width: `${bPct}%` }} />
+        </div>
+        <div className="flex items-center justify-between text-indigo-300">
+          <span>NeuroRoute</span>
+          <span className="font-mono">{adaptiveVal.toFixed(1)}{unit}</span>
+        </div>
+        <div className="h-2 bg-slate-800 rounded-full overflow-hidden">
+          <div className="h-full bg-gradient-to-r from-indigo-500 to-purple-500" style={{ width: `${aPct}%` }} />
         </div>
       </div>
     </div>
@@ -191,6 +366,7 @@ function ComparisonCard({
   delta,
   icon,
   format,
+  lowerIsBetter,
 }: {
   title: string;
   baseline: number;
@@ -198,17 +374,21 @@ function ComparisonCard({
   delta: number;
   icon: React.ReactNode;
   format: "pct" | "ms" | "usd" | "num";
+  lowerIsBetter: boolean;
 }) {
-  const isPositive = delta >= 0;
-  const isBetter = format === "ms" || format === "usd" ? delta <= 0 : delta >= 0;
+  const isBetter = lowerIsBetter ? delta <= 0 : delta >= 0;
   const deltaColor = isBetter ? "text-emerald-400" : "text-rose-400";
 
   const fmt = (v: number) => {
     switch (format) {
-      case "pct": return `${(v * 100).toFixed(1)}%`;
-      case "ms": return `${v.toFixed(1)} ms`;
-      case "usd": return `$${v.toFixed(4)}`;
-      case "num": return v.toFixed(2);
+      case "pct":
+        return `${(v * 100).toFixed(1)}%`;
+      case "ms":
+        return `${v.toFixed(1)} ms`;
+      case "usd":
+        return `$${v.toFixed(4)}`;
+      case "num":
+        return v.toFixed(2);
     }
   };
 
@@ -218,17 +398,14 @@ function ComparisonCard({
         <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider">{title}</h4>
         {icon}
       </div>
-      <div className="flex items-end gap-2">
-        <span className="text-[10px] text-slate-500 baseline">baseline</span>
+      <div className="flex items-baseline gap-2">
         <span className="text-2xl font-bold text-white">{fmt(adaptive)}</span>
-        <span className={`text-xs font-bold ml-1 ${deltaColor}`}>
-          {delta >= 0 ? "+" : ""}{fmt(delta)}
+        <span className={`text-xs font-bold ${deltaColor}`}>
+          {delta >= 0 ? "+" : ""}
+          {fmt(delta)}
         </span>
       </div>
-      <div className="mt-1 flex items-center gap-1">
-        <span className="w-1 h-1 rounded-full bg-slate-600" />
-        <span className="text-[10px] text-slate-500">baseline: {fmt(baseline)}</span>
-      </div>
+      <div className="mt-1 text-[11px] text-slate-500">baseline: {fmt(baseline)}</div>
     </div>
   );
 }
@@ -237,13 +414,20 @@ function PipelineTable({
   title,
   subtitle,
   data,
-  color,
 }: {
   title: string;
   subtitle: string;
   data: BenchmarkMetrics;
-  color: string;
 }) {
+  const fmtPct = (v: number | null | undefined) =>
+    v != null ? `${(v * 100).toFixed(1)}%` : "N/A";
+  const fmtMs = (v: number | null | undefined) =>
+    v != null ? `${v.toFixed(1)} ms` : "N/A";
+  const fmtUsd = (v: number | null | undefined) =>
+    v != null ? `$${v.toFixed(4)}` : "N/A";
+  const fmtNum = (v: number | null | undefined) =>
+    v != null ? v.toFixed(2) : "N/A";
+
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
       <div className="flex items-center justify-between mb-4">
@@ -253,36 +437,40 @@ function PipelineTable({
       <table className="w-full text-left text-xs border-collapse">
         <tbody className="divide-y divide-slate-800">
           <tr>
-            <td className="text-slate-400 py-1">Accuracy</td>
-            <td className="text-slate-200 font-mono text-right">{data.accuracy ? (data.accuracy * 100).toFixed(1) + "%" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Accuracy</td>
+            <td className="text-slate-200 font-mono text-right">{fmtPct(data.accuracy)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">p50 Latency</td>
-            <td className="text-slate-200 font-mono text-right">{data.p50_latency_ms ? data.p50_latency_ms.toFixed(1) + " ms" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Evidence Support</td>
+            <td className="text-slate-200 font-mono text-right">{fmtPct(data.evidence_support_rate)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">p95 Latency</td>
-            <td className="text-slate-200 font-mono text-right">{data.p95_latency_ms ? data.p95_latency_ms.toFixed(1) + " ms" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">p50 Latency</td>
+            <td className="text-slate-200 font-mono text-right">{fmtMs(data.p50_latency_ms)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">Mean Cost</td>
-            <td className="text-slate-200 font-mono text-right">{data.mean_cost_usd ? `$${data.mean_cost_usd.toFixed(4)}` : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">p95 Latency</td>
+            <td className="text-slate-200 font-mono text-right">{fmtMs(data.p95_latency_ms)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">Model Calls</td>
-            <td className="text-slate-200 font-mono text-right">{data.mean_model_calls ? data.mean_model_calls.toFixed(2) : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Mean Cost</td>
+            <td className="text-slate-200 font-mono text-right">{fmtUsd(data.mean_cost_usd)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">Escalation Rate</td>
-            <td className="text-slate-200 font-mono text-right">{data.escalation_rate ? (data.escalation_rate * 100).toFixed(1) + "%" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Mean Model Calls</td>
+            <td className="text-slate-200 font-mono text-right">{fmtNum(data.mean_model_calls)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">Abstention Rate</td>
-            <td className="text-slate-200 font-mono text-right">{data.abstention_rate ? (data.abstention_rate * 100).toFixed(1) + "%" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Escalation Rate</td>
+            <td className="text-slate-200 font-mono text-right">{fmtPct(data.escalation_rate)}</td>
           </tr>
           <tr>
-            <td className="text-slate-400 py-1">Verification Pass</td>
-            <td className="text-slate-200 font-mono text-right">{data.verification_pass_rate ? (data.verification_pass_rate * 100).toFixed(1) + "%" : "N/A"}</td>
+            <td className="text-slate-400 py-1.5">Abstention Rate</td>
+            <td className="text-slate-200 font-mono text-right">{fmtPct(data.abstention_rate)}</td>
+          </tr>
+          <tr>
+            <td className="text-slate-400 py-1.5">Verification Pass Rate</td>
+            <td className="text-slate-200 font-mono text-right">{fmtPct(data.verification_pass_rate)}</td>
           </tr>
         </tbody>
       </table>

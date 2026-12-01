@@ -7,40 +7,37 @@ existing planner and executor directly (same process, no HTTP needed).
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Optional
 
 from api.app.db import RunStore
 from api.app.events import event_bus
-from api.app.executor import BoundedExecutor
+from api.app.executor import BoundedExecutor, extract_clean_answer
 from api.app.planner import plan_run
-from packages.shared_schemas.schemas import Run, RunRequest
+from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
 
 
 class AdaptivePipelineRunner:
-    """Runs queries through the NeuroRoute adaptive pipeline via the
-    planner and executor directly (same process)."""
+    """Runs queries through the NeuroRoute adaptive pipeline."""
 
     def __init__(self, api_base: str = "http://localhost:8000") -> None:
         self.api_base = api_base
         self._store = RunStore(db_path="neuroroute_eval.db")
 
-    async def run(self, query: str, mode: str = "balanced") -> dict[str, Any]:
-        """Run a query through the NeuroRoute adaptive pipeline.
-
-        Creates a run, plans the graph, executes it, and returns
-        structured results.
-        """
+    async def run(
+        self,
+        query: str,
+        mode: str = "balanced",
+        files: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
+        """Run a query through the NeuroRoute adaptive pipeline."""
         run_id = f"eval_{int(time.time() * 1000000)}"
-        request = RunRequest(query=query, mode=mode)  # type: ignore[arg-type]
+        file_list = files or []
+        request = RunRequest(query=query, mode=mode, files=file_list)  # type: ignore[arg-type]
         run = Run(run_id=run_id, status="created", mode=mode)  # type: ignore[arg-type]
 
-        # Plan the graph
-        plan = plan_run(request, run_id)
+        plan = plan_run(request, run_id, files=file_list)
         run.plan = plan
         self._store.create_run(run)
-
-        # Emit events
-        from packages.shared_schemas.schemas import Event, EventType
 
         await event_bus.publish(
             Event(run_id=run_id, event_type=EventType.RUN_CREATED, status="created")
@@ -54,19 +51,12 @@ class AdaptivePipelineRunner:
             )
         )
 
-        # Execute
         executor = BoundedExecutor(run, plan, store=self._store)
         results = await executor.execute()
         run.results = results
         run.status = "completed"
 
-        # Build answer from results
-        answer = None
-        for nid, res in results.items():
-            if res.status == "completed" and res.output:
-                answer = str(res.output)
-                break
-
+        answer = extract_clean_answer(plan, results)
         receipt = executor.build_receipt(answer=answer)
         run.receipt = receipt
         self._store.save_receipt(run.run_id, receipt)
@@ -81,25 +71,29 @@ class AdaptivePipelineRunner:
             )
         )
 
-        # Count model calls from node results
         model_calls = sum(
-            1 for r in results.values() if r.provider == "mock"
+            1
+            for n in plan.nodes
+            if n.component_type == "model"
+            and results.get(n.node_id)
+            and results[n.node_id].status == "completed"
         )
 
+        ev0 = receipt.evidence[0] if receipt.evidence else {}
         return {
             "run_id": run_id,
             "output": receipt.answer,
             "elapsed_ms": receipt.elapsed_ms,
-            "cost_usd": receipt.cost_usd,
-            "cost_basis": receipt.cost_basis,
+            "cost_usd": receipt.cost_usd if receipt.cost_usd is not None else 0.0,
+            "cost_basis": str(getattr(receipt.cost_basis, "value", receipt.cost_basis)),
             "model_calls": model_calls,
             "components_used": receipt.route,
-            "escalated": receipt.evidence[0].get("escalation_action", "") in ("escalate",) if receipt.evidence else False,
+            "escalated": ev0.get("escalation_action", "") == "escalate",
             "abstained": receipt.validation_status == "abstained",
             "verification_passed": receipt.validation_status == "passed",
             "stop_reason": receipt.stop_reason,
-            "confidence_level": receipt.evidence[0].get("confidence_level") if receipt.evidence else None,
-            "confidence_score": receipt.evidence[0].get("confidence_score") if receipt.evidence else None,
+            "confidence_level": ev0.get("confidence_level"),
+            "confidence_score": ev0.get("confidence_score"),
             "provider": "mock",
             "model": "adaptive",
             "status": run.status,

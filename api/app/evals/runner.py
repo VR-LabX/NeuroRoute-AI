@@ -7,18 +7,19 @@ computes metrics, and generates a comparison report.
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Any
 
-# Import and instantiate adapters to trigger self-registration
 from api.app.adapters.mock import MockModelAdapter
+from api.app.adapters.multimodal import MultimodalAdapter
 from api.app.adapters.retrieval import RetrievalAdapter
 from api.app.adapters.stronger import StrongerMockModelAdapter
+from api.app.adapters.verifier import VerifierAdapter
 
-# Register adapters
 MockModelAdapter()
 StrongerMockModelAdapter()
 RetrievalAdapter()
+VerifierAdapter()
+MultimodalAdapter()
 
 from api.app.evals.adaptive import AdaptivePipelineRunner
 from api.app.evals.baseline import FixedBaselinePipeline
@@ -42,7 +43,9 @@ class BenchmarkRunner:
             case.category, case.expected_answer, baseline_output
         )
 
-        adaptive_output = await self.adaptive.run(case.query, case.mode)
+        adaptive_output = await self.adaptive.run(
+            case.query, case.mode, files=getattr(case, "files", None)
+        )
         adaptive_metrics = compute_case_result(
             case.category, case.expected_answer, adaptive_output
         )
@@ -81,12 +84,39 @@ class BenchmarkRunner:
             "baseline_summary": report["baseline"],
             "adaptive_summary": report["adaptive"],
             "comparison": report["comparison"],
+            "cases": [
+                {
+                    "case_id": r["case_id"],
+                    "category": r["category"],
+                    "query": r["query"],
+                    "mode": r["mode"],
+                    "baseline": {
+                        "correctness": r["baseline"].get("correctness"),
+                        "cost_usd": r["baseline"].get("cost_usd"),
+                        "elapsed_ms": r["baseline"].get("elapsed_ms"),
+                        "components_used": r["baseline"].get("components_used"),
+                        "evidence_support": r["baseline"].get("evidence_support"),
+                    },
+                    "adaptive": {
+                        "correctness": r["adaptive"].get("correctness"),
+                        "cost_usd": r["adaptive"].get("cost_usd"),
+                        "elapsed_ms": r["adaptive"].get("elapsed_ms"),
+                        "components_used": r["adaptive"].get("components_used"),
+                        "evidence_support": r["adaptive"].get("evidence_support"),
+                        "confidence_level": r["adaptive"].get("confidence_level"),
+                    },
+                }
+                for r in case_results
+            ],
             "json_path": report["json_path"],
             "markdown_path": report["markdown_path"],
         }
 
 
-def run_benchmark_sync(api_base: str = "http://localhost:8000", dataset_path: str = DEFAULT_DATASET_PATH) -> dict[str, Any]:
+def run_benchmark_sync(
+    api_base: str = "http://localhost:8000",
+    dataset_path: str = DEFAULT_DATASET_PATH,
+) -> dict[str, Any]:
     """Synchronous wrapper for the benchmark runner."""
     runner = BenchmarkRunner(api_base=api_base)
     return asyncio.run(runner.run_dataset(dataset_path))

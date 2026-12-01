@@ -3,11 +3,6 @@
 Evidence-based confidence — a model's self-reported score is never treated as
 ground truth (skills.md rule #5). Confidence is derived from observable
 evidence: exact computation results, source provenance, verification outcomes.
-
-Confidence thresholds per mode:
-- fast:       lower bar (acceptable for low-risk simple tasks)
-- balanced:   default bar
-- high_assurance: strictest bar
 """
 
 from typing import Any, Dict, List, Optional
@@ -16,7 +11,6 @@ Mode = str  # "fast" | "balanced" | "high_assurance"
 ConfidenceLevel = str  # "high" | "medium" | "low" | "insufficient"
 
 
-# Per-mode confidence thresholds (score out of 1.0)
 CONFIDENCE_THRESHOLDS = {
     "fast": {"high": 0.8, "medium": 0.5, "low": 0.2},
     "balanced": {"high": 0.85, "medium": 0.55, "low": 0.3},
@@ -38,24 +32,21 @@ class ConfidenceChecker:
         validation_passed: bool,
         sources: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Compute confidence level and score from observable evidence.
-
-        Returns: {"level": str, "score": float, "evidence": list[str], "passes_threshold": bool}
-        """
+        """Compute confidence level and score from observable evidence."""
         evidence: List[str] = []
         score = 0.0
 
         # Base score from task type
         if task_type == "arithmetic":
-            # Deterministic computation = high base confidence
             score = 0.9
             evidence.append("deterministic arithmetic computation")
+        elif task_type == "technical_diagnosis":
+            score = 0.55
+            evidence.append("technical diagnosis grounded in logs and docs")
         elif task_type == "document_qa":
-            # Grounded in retrieved sources
             score = 0.5
             evidence.append("document-grounded task")
         elif task_type == "current_facts":
-            # Requires retrieval, moderate base
             score = 0.45
             evidence.append("current-facts task requiring retrieval")
         else:
@@ -76,10 +67,22 @@ class ConfidenceChecker:
             score = 0.1
             evidence.append("no nodes completed")
 
-        # Source support boosts confidence for document tasks
+        # Source support boosts confidence for retrieval-backed tasks
         if sources and len(sources) > 0:
             score = min(0.95, score + 0.25)
             evidence.append(f"{len(sources)} source(s) with provenance")
+
+        # Independent verifier node boosts observable confidence when passed
+        verifier_passed = any(
+            r.get("provider") == "verifier"
+            and r.get("status") == "completed"
+            and isinstance(r.get("output"), dict)
+            and r.get("output", {}).get("verified") is True
+            for r in results.values()
+        )
+        if verifier_passed:
+            score = min(0.96, score + 0.15)
+            evidence.append("independent verifier node passed")
 
         # Validation outcome is the strongest signal
         if validation_passed:
@@ -91,7 +94,6 @@ class ConfidenceChecker:
 
         score = max(0.0, min(1.0, score))
 
-        # Determine level
         if score >= self.thresholds["high"]:
             level = "high"
         elif score >= self.thresholds["medium"]:

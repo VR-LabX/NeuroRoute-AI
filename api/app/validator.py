@@ -23,6 +23,9 @@ class GraphValidator:
         "mock-model": "model",
         "mock-model-stronger": "model",
         "mock-retrieval": "retrieval",
+        "verifier": "verifier",
+        "multimodal-processor": "multimodal",
+        "hf-model": "model",
     }
 
     # Component -> required validators
@@ -31,6 +34,9 @@ class GraphValidator:
         "mock-model": ["schema_check"],
         "mock-model-stronger": ["schema_check"],
         "mock-retrieval": ["source_provenance"],
+        "verifier": ["verification_check", "schema_check"],
+        "multimodal-processor": ["multimodal_check", "schema_check"],
+        "hf-model": ["schema_check"],
     }
 
     # Hard bounds (enforced outside the model)
@@ -73,7 +79,6 @@ class GraphValidator:
         # 2. Tool allowlist + permissions
         effective_tools = set(allowed_tools or [])
         if not effective_tools:
-            # Default: all allowlisted components permitted
             effective_tools = set(self.ALLOWLISTED_COMPONENTS.keys())
 
         for node in plan.nodes:
@@ -132,7 +137,7 @@ class GraphValidator:
                 if dep not in node_map:
                     continue
                 if color[dep] == GRAY:
-                    return True  # cycle
+                    return True
                 if color[dep] == WHITE and dfs(dep):
                     return True
             color[nid] = BLACK

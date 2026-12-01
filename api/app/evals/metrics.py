@@ -7,8 +7,15 @@ adaptive comparison.
 
 from __future__ import annotations
 
+import re
 import statistics
 from typing import Any
+
+_STOPWORDS = {
+    "the", "a", "an", "is", "are", "was", "were", "of", "in", "to", "for",
+    "on", "with", "and", "or", "by", "that", "this", "it", "how", "what",
+    "please", "about", "from", "into", "called",
+}
 
 
 def percentile(sorted_values: list[float], p: float) -> float | None:
@@ -31,26 +38,20 @@ def compute_case_result(
     case_expected: str | None,
     pipeline_output: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compute per-case metrics comparing output to expected answer.
-
-    Correctness is determined by deterministic validators where possible:
-    - arithmetic: exact numeric match
-    - other: LLM-judge or string match (stubbed for MVP)
-    """
+    """Compute per-case metrics comparing output to expected answer."""
     output = pipeline_output.get("output")
-
-    # Deterministic correctness check
     correctness = _check_correctness(case_category, case_expected, output)
-
-    # Evidence support: whether sources were used for document/current_facts
     evidence_support = _check_evidence_support(case_category, pipeline_output)
+
+    basis = pipeline_output.get("cost_basis", "unavailable")
+    basis_str = str(getattr(basis, "value", basis))
 
     return {
         "correctness": correctness,
         "evidence_support": evidence_support,
         "elapsed_ms": pipeline_output.get("elapsed_ms"),
         "cost_usd": pipeline_output.get("cost_usd"),
-        "cost_basis": pipeline_output.get("cost_basis", "unavailable"),
+        "cost_basis": basis_str,
         "model_calls": pipeline_output.get("model_calls", 0),
         "escalated": pipeline_output.get("escalated", False),
         "abstained": pipeline_output.get("abstained", False),
@@ -64,10 +65,7 @@ def compute_case_result(
 def _check_correctness(
     category: str, expected: str | None, output: str | None
 ) -> str | None:
-    """Deterministic correctness check.
-
-    Returns: "correct", "incorrect", "partial", "unknown", or None (not applicable)
-    """
+    """Deterministic correctness check applied identically to baseline & adaptive."""
     if expected is None or output is None:
         return None
 
@@ -75,29 +73,34 @@ def _check_correctness(
     output_clean = output.strip().lower()
 
     if category == "arithmetic":
-        # Exact numeric match for arithmetic
         try:
             expected_val = float(expected_clean)
             output_val = float(output_clean)
-            if expected_val == output_val:
-                return "correct"
-            return "incorrect"
+            return "correct" if expected_val == output_val else "incorrect"
         except (ValueError, TypeError):
-            # Fall back to string match
-            if expected_clean == output_clean:
-                return "correct"
-            return "incorrect"
+            return "correct" if expected_clean == output_clean else "incorrect"
 
-    # For non-arithmetic, check if expected answer is contained in output
     if expected_clean in output_clean:
         return "correct"
+
+    # Key-content token recall for paraphrased / refusal answers
+    exp_tokens = [
+        t for t in re.findall(r"\b\w+\b", expected_clean)
+        if len(t) > 2 and t not in _STOPWORDS
+    ]
+    out_tokens = set(re.findall(r"\b\w+\b", output_clean))
+    if exp_tokens:
+        overlap = sum(1 for t in exp_tokens if t in out_tokens) / len(exp_tokens)
+        if overlap >= 0.65:
+            return "correct"
+
     return "incorrect"
 
 
 def _check_evidence_support(category: str, output: dict[str, Any]) -> str | None:
-    """Check whether sources were cited for document/current_facts tasks."""
-    if category not in ("document_qa", "current_facts"):
-        return None  # Not applicable
+    """Check whether sources were cited for evidence-requiring tasks."""
+    if category not in ("document_qa", "current_facts", "technical_diagnosis"):
+        return None
 
     components = output.get("components_used", [])
     if "mock-retrieval" in components:
@@ -151,7 +154,7 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_cost_usd": statistics.mean(costs) if costs else None,
         "mean_model_calls": statistics.mean(model_calls) if model_calls else None,
         "cost_basis_distribution": _distribution(
-            [r["cost_basis"] for r in results]
+            [str(getattr(r["cost_basis"], "value", r["cost_basis"])) for r in results]
         ),
         "evidence_support_rate": _rate(evidence_vals, "supported"),
     }

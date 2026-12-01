@@ -50,8 +50,8 @@ class RunStore:
                 FOREIGN KEY (run_id) REFERENCES runs(run_id)
             );
             CREATE TABLE IF NOT EXISTS node_results (
-                node_id TEXT PRIMARY KEY,
                 run_id TEXT NOT NULL,
+                node_id TEXT NOT NULL,
                 status TEXT NOT NULL,
                 output_json TEXT,
                 error TEXT,
@@ -60,11 +60,41 @@ class RunStore:
                 usage_json TEXT,
                 cost_basis TEXT,
                 cost_usd REAL,
+                PRIMARY KEY (run_id, node_id),
                 FOREIGN KEY (run_id) REFERENCES runs(run_id)
             );
             CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
             """
         )
+
+        # Safely migrate older DBs where node_results had node_id as single PK
+        cols = self._conn.execute("PRAGMA table_info(node_results)").fetchall()
+        pk_cols = [c["name"] for c in cols if c["pk"] > 0]
+        if pk_cols == ["node_id"]:
+            self._conn.executescript(
+                """
+                ALTER TABLE node_results RENAME TO node_results_old;
+                CREATE TABLE node_results (
+                    run_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output_json TEXT,
+                    error TEXT,
+                    duration_ms INTEGER,
+                    provider TEXT,
+                    usage_json TEXT,
+                    cost_basis TEXT,
+                    cost_usd REAL,
+                    PRIMARY KEY (run_id, node_id),
+                    FOREIGN KEY (run_id) REFERENCES runs(run_id)
+                );
+                INSERT OR IGNORE INTO node_results
+                    (run_id, node_id, status, output_json, error, duration_ms, provider, usage_json, cost_basis, cost_usd)
+                SELECT run_id, node_id, status, output_json, error, duration_ms, provider, usage_json, cost_basis, cost_usd
+                FROM node_results_old;
+                DROP TABLE node_results_old;
+                """
+            )
         self._conn.commit()
 
     def create_run(self, run: Run) -> None:
@@ -101,6 +131,54 @@ class RunStore:
             error=row["error"],
         )
 
+    def list_runs(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """List recent runs for workspace history."""
+        rows = self._conn.execute(
+            "SELECT run_id, status, mode, created_at, updated_at, plan_json, receipt_json "
+            "FROM runs ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        items: List[Dict[str, Any]] = []
+        for row in rows:
+            query = ""
+            route: List[str] = []
+            task_type = "general"
+            if row["plan_json"]:
+                try:
+                    p = json.loads(row["plan_json"])
+                    deps = p.get("dependencies") or {}
+                    query = deps.get("query", "")
+                    task_type = deps.get("task_type", "general")
+                    route = p.get("route", [])
+                except Exception:
+                    pass
+            cost_usd = None
+            elapsed_ms = None
+            validation_status = None
+            if row["receipt_json"]:
+                try:
+                    r = json.loads(row["receipt_json"])
+                    cost_usd = r.get("cost_usd")
+                    elapsed_ms = r.get("elapsed_ms")
+                    validation_status = r.get("validation_status")
+                except Exception:
+                    pass
+            items.append(
+                {
+                    "run_id": row["run_id"],
+                    "status": row["status"],
+                    "mode": row["mode"],
+                    "query": query,
+                    "task_type": task_type,
+                    "route": route,
+                    "cost_usd": cost_usd,
+                    "elapsed_ms": elapsed_ms,
+                    "validation_status": validation_status,
+                    "created_at": row["created_at"],
+                }
+            )
+        return items
+
     def update_run_status(self, run_id: str, status: str, error: Optional[str] = None) -> None:
         self._conn.execute(
             "UPDATE runs SET status = ?, updated_at = ?, error = ? WHERE run_id = ?",
@@ -125,13 +203,13 @@ class RunStore:
     def save_node_result(self, run_id: str, result: NodeResult) -> None:
         self._conn.execute(
             "INSERT OR REPLACE INTO node_results "
-            "(node_id, run_id, status, output_json, error, duration_ms, provider, usage_json, cost_basis, cost_usd) "
+            "(run_id, node_id, status, output_json, error, duration_ms, provider, usage_json, cost_basis, cost_usd) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                result.node_id,
                 run_id,
+                result.node_id,
                 result.status,
-                result.model_dump_json() if result.output is not None else None,
+                json.dumps(result.output) if result.output is not None else None,
                 result.error,
                 result.duration_ms,
                 result.provider,
@@ -162,14 +240,14 @@ class RunStore:
                 duration_ms=row["duration_ms"],
                 provider=row["provider"],
                 usage=json.loads(row["usage_json"]) if row["usage_json"] else None,
-                cost_basis=row["cost_basis"],
+                cost_basis=row["cost_basis"] or "unavailable",
                 cost_usd=row["cost_usd"],
             )
         return results
 
     def save_event(self, event: Event) -> None:
         self._conn.execute(
-            "INSERT INTO events (event_id, run_id, timestamp, node_id, event_type, status, payload_json) "
+            "INSERT OR IGNORE INTO events (event_id, run_id, timestamp, node_id, event_type, status, payload_json) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 event.event_id,
@@ -185,7 +263,7 @@ class RunStore:
 
     def get_events(self, run_id: str) -> List[Event]:
         rows = self._conn.execute(
-            "SELECT * FROM events WHERE run_id = ? ORDER BY timestamp ASC", (run_id,)
+            "SELECT * FROM events WHERE run_id = ? ORDER BY rowid ASC", (run_id,)
         ).fetchall()
         events: List[Event] = []
         for row in rows:

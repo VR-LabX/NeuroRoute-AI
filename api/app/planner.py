@@ -1,8 +1,8 @@
 """Request Planner / Graph Generation (Stage 3 of the pipeline).
 
-Uses the Enhanced Request Analyzer to classify requests, then builds a bounded
-execution graph from registered, allowlisted components. The plan is validated
-by the GraphValidator before it can be executed.
+Uses the Input Gateway and Enhanced Request Analyzer to classify requests,
+then builds a bounded execution DAG from registered, allowlisted components.
+The plan is validated by the GraphValidator before it can be executed.
 
 All routing rules are deterministic — no LLM controls permissions or budgets.
 """
@@ -12,15 +12,13 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from packages.shared_schemas.schemas import (
-    ComponentType,
-    Mode,
     Node,
     Plan,
     RunRequest,
 )
-from api.app.analyzer import RequestAnalyzer
+from api.app.gateway import validate_and_process_files
 from api.app.router_enhanced import EnhancedAnalyzer, RouteDecision
-from api.app.validator import GraphValidator
+from api.app.validator import GraphValidator, ValidationError
 
 # Hard bounds enforced outside the LLM
 DEFAULT_MAX_DEPTH = 5
@@ -37,166 +35,235 @@ def plan_run(
     run_id: str,
     files: Optional[List[Dict[str, Any]]] = None,
 ) -> Plan:
-    """Build a Plan from a RunRequest.
+    """Build a validated bounded DAG Plan from a RunRequest."""
+    raw_files = files if files is not None else (request.files or [])
+    sanitized_files, extracted_docs = validate_and_process_files(raw_files)
 
-    Pipeline:
-    1. Enhanced Analyzer: classifies task type, complexity, risk (separate),
-       modalities, freshness, ambiguity; suggests mode
-    2. Graph Generation: builds bounded DAG from allowlisted components
-    3. Graph Validator: schema, allowlist, permissions, hard budget check
-
-    Returns a validated Plan with routing metadata attached.
-    """
-    files = files or []
-
-    # Stage 2: Enhanced analysis
     analysis: RouteDecision = _enhanced_analyzer.analyze(
-        request.query, request.mode, files
+        request.query,
+        request.mode,
+        sanitized_files,
+        max_cost_usd=request.max_cost_usd,
+        latency_target_ms=request.latency_target_ms,
+        allowed_tools=request.allowed_tools,
     )
+
+    if not analysis.feasible:
+        raise ValidationError(
+            "No feasible route satisfies constraints: "
+            + ("; ".join(analysis.constraints_applied) or "budget/tool limits")
+        )
+
     mode = analysis.suggested_mode
     task_type = analysis.task_type
     complexity = analysis.complexity
     risk = analysis.risk
     modalities = analysis.modalities
+    components = analysis.components
 
-    # Stage 3: Generate graph from allowlisted components
     nodes: List[Node] = []
-    route: List[str] = []
+    route: List[str] = list(components)
+    node_reasons: Dict[str, str] = {}
 
-    if task_type == "arithmetic":
-        nodes.append(
-            Node(
-                component_type="calculator",
-                component="calculator",
-                input={"expression": request.query},
-                depends_on=[],
-                timeout_ms=5000,
-                max_retries=2,
-                validators=["arithmetic_schema"],
-            )
-        )
-        route = ["calculator"]
-
-    elif task_type == "document_qa":
-        model_component = (
-            "mock-model-stronger"
-            if mode == "high_assurance" or risk == "high"
-            else "mock-model"
-        )
-        retrieval_node = Node(
-            component_type="retrieval",
-            component="mock-retrieval",
-            input={"query": request.query},
+    if components == ["calculator"]:
+        expr = analysis.extracted_expression or request.query
+        calc_node = Node(
+            component_type="calculator",
+            component="calculator",
+            input={"expression": expr, "original_query": request.query},
             depends_on=[],
-            timeout_ms=8000,
-            max_retries=1,
-            validators=["source_provenance"],
+            timeout_ms=5000,
+            max_retries=2,
+            validators=["arithmetic_schema"],
         )
-        retrieval_id = retrieval_node.node_id
-        nodes.append(retrieval_node)
-        model_node = Node(
-            component_type="model",
-            component=model_component,
-            input={
-                "prompt": request.query,
-                "sources": [],
-                "retrieval_node_id": retrieval_id,
-            },
-            depends_on=[retrieval_id],
-            timeout_ms=10000,
-            max_retries=1,
-            validators=["schema_check"],
+        nodes.append(calc_node)
+        node_reasons[calc_node.node_id] = (
+            "Exact arithmetic expression detected; deterministic AST calculator avoids LLM latency and hallucination."
         )
-        nodes.append(model_node)
-        route = ["mock-retrieval", model_component]
-
-    elif task_type == "current_facts":
-        retrieval_node = Node(
-            component_type="retrieval",
-            component="mock-retrieval",
-            input={"query": request.query},
-            depends_on=[],
-            timeout_ms=8000,
-            max_retries=1,
-            validators=["source_provenance"],
-        )
-        retrieval_id = retrieval_node.node_id
-        nodes.append(retrieval_node)
-        model_component = "mock-model-stronger" if risk == "high" else "mock-model"
-        model_node = Node(
-            component_type="model",
-            component=model_component,
-            input={
-                "prompt": request.query,
-                "sources": [],
-                "retrieval_node_id": retrieval_id,
-            },
-            depends_on=[retrieval_id],
-            timeout_ms=10000,
-            max_retries=1,
-            validators=["schema_check"],
-        )
-        nodes.append(model_node)
-        route = ["mock-retrieval", model_component]
-
     else:
-        model_component = (
-            "mock-model-stronger"
-            if mode == "high_assurance" or risk == "high" or complexity == "high"
-            else "mock-model"
-        )
-        nodes.append(
-            Node(
-                component_type="model",
-                component=model_component,
-                input={"prompt": request.query, "sources": []},
+        parallel_deps: List[str] = []
+
+        if "multimodal-processor" in components:
+            mm_node = Node(
+                component_type="multimodal",
+                component="multimodal-processor",
+                input={
+                    "query": request.query,
+                    "files": sanitized_files,
+                    "modalities": modalities,
+                },
                 depends_on=[],
+                timeout_ms=6000,
+                max_retries=1,
+                validators=["multimodal_check"],
+            )
+            nodes.append(mm_node)
+            parallel_deps.append(mm_node.node_id)
+            node_reasons[mm_node.node_id] = (
+                f"Detected non-text modality ({', '.join(modalities)}); extracting visual/audio context first."
+            )
+
+        retrieval_count = components.count("mock-retrieval")
+        if task_type == "technical_diagnosis" and retrieval_count >= 2:
+            logs_node = Node(
+                component_type="retrieval",
+                component="mock-retrieval",
+                input={
+                    "query": request.query,
+                    "collection": "logs",
+                    "label": "Retrieve application logs",
+                    "uploaded_docs": extracted_docs,
+                },
+                depends_on=[],
+                timeout_ms=8000,
+                max_retries=1,
+                validators=["source_provenance"],
+            )
+            docs_node = Node(
+                component_type="retrieval",
+                component="mock-retrieval",
+                input={
+                    "query": request.query,
+                    "collection": "docs",
+                    "label": "Search technical docs",
+                    "uploaded_docs": extracted_docs,
+                },
+                depends_on=[],
+                timeout_ms=8000,
+                max_retries=1,
+                validators=["source_provenance"],
+            )
+            nodes.extend([logs_node, docs_node])
+            parallel_deps.extend([logs_node.node_id, docs_node.node_id])
+            node_reasons[logs_node.node_id] = (
+                "Technical diagnosis requires production error logs; running in parallel with documentation search."
+            )
+            node_reasons[docs_node.node_id] = (
+                "Searching engineering runbooks concurrently to correlate error signatures with documented fixes."
+            )
+        elif retrieval_count >= 1:
+            ret_node = Node(
+                component_type="retrieval",
+                component="mock-retrieval",
+                input={
+                    "query": request.query,
+                    "uploaded_docs": extracted_docs,
+                },
+                depends_on=[],
+                timeout_ms=8000,
+                max_retries=1,
+                validators=["source_provenance"],
+            )
+            nodes.append(ret_node)
+            parallel_deps.append(ret_node.node_id)
+            node_reasons[ret_node.node_id] = (
+                "Task requires source provenance (document Q&A or freshness); retrieving top relevant passages."
+            )
+
+        model_comps = [
+            c for c in components if c in ("mock-model", "mock-model-stronger", "hf-model")
+        ]
+        last_model_id: Optional[str] = None
+        for model_comp in model_comps:
+            m_node = Node(
+                component_type="model",
+                component=model_comp,
+                input={
+                    "prompt": request.query,
+                    "sources": [],
+                    "clarification_needed": analysis.clarification_needed,
+                },
+                depends_on=list(parallel_deps),
                 timeout_ms=10000,
-                max_retries=2,
+                max_retries=1 if len(parallel_deps) > 0 else 2,
                 validators=["schema_check"],
             )
-        )
-        route = [model_component]
+            nodes.append(m_node)
+            last_model_id = m_node.node_id
+            if analysis.clarification_needed:
+                node_reasons[m_node.node_id] = (
+                    "Input ambiguity is high; lightweight model requests clarification instead of guessing."
+                )
+            elif model_comp == "mock-model-stronger":
+                node_reasons[m_node.node_id] = (
+                    f"Stronger tier selected for {mode} assurance (complexity={complexity}, risk={risk})."
+                )
+            else:
+                node_reasons[m_node.node_id] = (
+                    f"Lightweight tier sufficient for complexity={complexity}, risk={risk}, minimizing cost and latency."
+                )
+
+        if "verifier" in components:
+            v_deps = [last_model_id] if last_model_id else list(parallel_deps)
+            v_node = Node(
+                component_type="verifier",
+                component="verifier",
+                input={
+                    "prompt": request.query,
+                    "risk": risk,
+                    "sources": [],
+                },
+                depends_on=v_deps,
+                timeout_ms=6000,
+                max_retries=1,
+                validators=["verification_check"],
+            )
+            nodes.append(v_node)
+            node_reasons[v_node.node_id] = (
+                f"Evidence-gated independent verification required (evidence={analysis.evidence_required}, risk={risk})."
+            )
+
+    effective_timeout = DEFAULT_TIMEOUT_MS
+    if request.latency_target_ms is not None and request.latency_target_ms >= 1000:
+        effective_timeout = min(DEFAULT_TIMEOUT_MS, request.latency_target_ms)
 
     plan = Plan(
         run_id=run_id,
         nodes=nodes,
         max_depth=DEFAULT_MAX_DEPTH,
         max_nodes=DEFAULT_MAX_NODES,
-        timeout_ms=DEFAULT_TIMEOUT_MS,
+        timeout_ms=effective_timeout,
         max_retries=DEFAULT_MAX_RETRIES,
         route=route,
     )
 
-    # Validate plan
     _validator.validate(
         plan,
         allowed_tools=request.allowed_tools,
         max_cost_usd=request.max_cost_usd,
     )
 
-    # Attach analysis metadata (enhanced routing info for UI)
     plan.dependencies = {
         "analysis": {
             "task_type": analysis.task_type,
             "complexity": analysis.complexity,
+            "evidence_required": analysis.evidence_required,
             "risk": analysis.risk,
             "modalities": analysis.modalities,
             "freshness_needed": analysis.freshness_needed,
             "ambiguity": analysis.ambiguity,
-            "suggested_mode": analysis.suggested_mode.value if hasattr(analysis.suggested_mode, 'value') else analysis.suggested_mode,
+            "clarification_needed": analysis.clarification_needed,
+            "suggested_mode": analysis.suggested_mode,
             "components": analysis.components,
             "estimated_cost_usd": analysis.estimated_cost_usd,
             "estimated_latency_ms": analysis.estimated_latency_ms,
             "quality_threshold": analysis.quality_threshold,
             "rationale": analysis.rationale,
+            "constraints_applied": analysis.constraints_applied,
             "risk_separate_from_complexity": analysis.risk_separate_from_complexity,
         },
+        "node_reasons": node_reasons,
         "task_type": task_type,
         "complexity": complexity,
+        "evidence_required": analysis.evidence_required,
         "risk": risk,
         "modalities": modalities,
         "mode": mode,
+        "query": request.query,
+        "max_cost_usd": request.max_cost_usd,
+        "latency_target_ms": request.latency_target_ms,
+        "allowed_tools": request.allowed_tools,
+        "uploaded_docs": extracted_docs,
     }
 
     return plan

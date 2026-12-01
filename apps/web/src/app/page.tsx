@@ -1,17 +1,50 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { Zap, Layout, Calculator, Search, TrendingUp, Brain, Shield } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { createRun } from "@/lib/api";
-import type { RunRequest, DemoScenario, RunMode } from "@/types";
+import {
+  Zap,
+  Layout,
+  Brain,
+  Shield,
+  Paperclip,
+  SlidersHorizontal,
+  X,
+  ChevronDown,
+  ChevronUp,
+  Compass,
+  ArrowRight,
+  History,
+  Sparkles,
+  CheckCircle2,
+} from "lucide-react";
+import { cn, componentLabel, taskTypeLabel, riskColor, formatCost, formatMs } from "@/lib/utils";
+import { createRun, previewPlan, listRuns, healthCheck } from "@/lib/api";
+import type {
+  RunRequest,
+  DemoScenario,
+  RunMode,
+  UploadedFilePayload,
+  PlanPreview,
+  RunSummary,
+} from "@/types";
 
 const DEMO_SCENARIOS: DemoScenario[] = [
   {
+    id: "tech-diagnosis",
+    title: "Production Error Diagnosis",
+    description: "Parallel log + runbook retrieval, root-cause synthesis, and independent verifier.",
+    query:
+      "Analyze this production error: ConnectionTimeoutError after 5000ms on db.pool, identify root cause, and recommend a fix using our documentation.",
+    mode: "balanced",
+    expectedRoute: ["mock-retrieval", "mock-retrieval", "mock-model", "verifier"],
+    category: "Parallel DAG",
+    icon: "Wrench",
+  },
+  {
     id: "arithmetic",
     title: "Instant Math",
-    description: "Simple arithmetic routes to the deterministic calculator — no LLM needed.",
+    description: "Natural-language math extracts & routes to the deterministic calculator — 0 LLM calls.",
     query: "What is (144 / 12) * 7 + 25?",
     mode: "fast",
     expectedRoute: ["calculator"],
@@ -21,7 +54,7 @@ const DEMO_SCENARIOS: DemoScenario[] = [
   {
     id: "document",
     title: "Document Q&A",
-    description: "PDF question routes to retrieval + model for cited answers.",
+    description: "Document query routes to retrieval + synthesis model with cited source provenance.",
     query: "What does the document say about neurons and synapses?",
     mode: "balanced",
     expectedRoute: ["mock-retrieval", "mock-model"],
@@ -29,81 +62,193 @@ const DEMO_SCENARIOS: DemoScenario[] = [
     icon: "Search",
   },
   {
-    id: "current-facts",
-    title: "Current Facts",
-    description: "Time-sensitive queries trigger retrieval for fresh information.",
-    query: "What is the latest news about AI inference architecture?",
-    mode: "balanced",
-    expectedRoute: ["mock-retrieval", "mock-model"],
-    category: "Current Facts",
-    icon: "TrendingUp",
-  },
-  {
-    id: "general",
-    title: "General Reasoning",
-    description: "Open-ended questions use the appropriate model tier.",
-    query: "Explain quantum computing in simple terms.",
-    mode: "balanced",
-    expectedRoute: ["mock-model"],
-    category: "General",
-    icon: "Brain",
-  },
-  {
-    id: "high-assurance",
-    title: "High Assurance",
-    description: "Complex/high-risk tasks get stronger models + verification.",
-    query: "Analyze the security implications of this system design.",
-    mode: "high_assurance",
-    expectedRoute: ["mock-model-stronger"],
+    id: "high-risk",
+    title: "High Risk (Risk ≠ Complexity)",
+    description: "Simple medical question still escalates to stronger tier + independent verifier.",
+    query: "What is the dosage of this medication?",
+    mode: "fast",
+    expectedRoute: ["mock-model-stronger", "verifier"],
     category: "High Risk",
     icon: "Shield",
+  },
+  {
+    id: "controlled-recovery",
+    title: "Controlled Recovery",
+    description: "Demonstrates failed initial evidence check triggering bounded escalation & recovery.",
+    query: "[trigger-recovery] Verify NeuroRoute bounded escalation",
+    mode: "balanced",
+    expectedRoute: ["mock-model", "mock-model-stronger", "verifier"],
+    category: "Recovery",
+    icon: "Refresh",
+  },
+  {
+    id: "multimodal",
+    title: "Multimodal Vision",
+    description: "Image/chart prompt triggers multimodal processor alongside reasoning model.",
+    query: "Describe the latency chart in this uploaded image",
+    mode: "balanced",
+    expectedRoute: ["multimodal-processor", "mock-model"],
+    category: "Multimodal",
+    icon: "Image",
   },
 ];
 
 const ICON_MAP: Record<string, string> = {
+  Wrench: "🛠️",
   Calculator: "🧮",
   Search: "🔍",
   TrendingUp: "📈",
   Brain: "🧠",
   Shield: "🛡️",
+  Refresh: "🔁",
+  Image: "🖼️",
 };
+
+const ALL_TOOLS = [
+  "calculator",
+  "mock-retrieval",
+  "mock-model",
+  "mock-model-stronger",
+  "verifier",
+  "multimodal-processor",
+];
+
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
 export default function Home() {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<RunMode>("balanced");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [maxCost, setMaxCost] = useState("");
   const [latencyTarget, setLatencyTarget] = useState("");
+  const [allowedTools, setAllowedTools] = useState<string[]>([]);
+  const [files, setFiles] = useState<UploadedFilePayload[]>([]);
   const [loading, setLoading] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState<PlanPreview | null>(null);
+  const [recentRuns, setRecentRuns] = useState<RunSummary[]>([]);
+  const [adapterCount, setAdapterCount] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [selectedDemo, setSelectedDemo] = useState<string | null>(null);
 
-  const modes: Array<{ value: RunMode; label: string; desc: string }> = [
-    { value: "fast", label: "Fast", desc: "Quick answers for simple tasks" },
-    { value: "balanced", label: "Balanced", desc: "Best for most queries" },
-    { value: "high_assurance", label: "High Assurance", desc: "Stricter verification for important tasks" },
+  useEffect(() => {
+    listRuns(6).then(setRecentRuns).catch(() => {});
+    healthCheck()
+      .then((h) => {
+        if (h?.adapters) setAdapterCount(Object.keys(h.adapters).length);
+      })
+      .catch(() => setAdapterCount(0));
+  }, []);
+
+  const modes: Array<{ value: RunMode; label: string; desc: string; badge: string }> = [
+    { value: "fast", label: "Fast", desc: "Minimize latency & cost", badge: "Tier 0–1" },
+    { value: "balanced", label: "Balanced", desc: "Quality, cost, and speed", badge: "Recommended" },
+    { value: "high_assurance", label: "High Assurance", desc: "Independent verification", badge: "Strict Gate" },
   ];
 
-  const handleSelectDemo = useCallback((scenario: DemoScenario) => {
-    setQuery(scenario.query);
-    setMode(scenario.mode);
-    setSelectedDemo(scenario.id);
-  }, []);
+  const buildRequest = useCallback(
+    (overrideQuery?: string, overrideMode?: RunMode): RunRequest => {
+      const request: RunRequest = {
+        query: overrideQuery ?? query,
+        mode: overrideMode ?? mode,
+      };
+      if (maxCost) request.max_cost_usd = parseFloat(maxCost);
+      if (latencyTarget) request.latency_target_ms = parseInt(latencyTarget, 10);
+      if (allowedTools.length > 0) request.allowed_tools = allowedTools;
+      if (files.length > 0) request.files = files;
+      return request;
+    },
+    [query, mode, maxCost, latencyTarget, allowedTools, files]
+  );
+
+  const handleSelectDemo = useCallback(
+    async (scenario: DemoScenario) => {
+      setQuery(scenario.query);
+      setMode(scenario.mode);
+      setSelectedDemo(scenario.id);
+      setError("");
+      try {
+        const p = await previewPlan(buildRequest(scenario.query, scenario.mode));
+        setPreview(p);
+      } catch {
+        setPreview(null);
+      }
+    },
+    [buildRequest]
+  );
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files ?? []);
+    if (selected.length === 0) return;
+    setError("");
+
+    const nextFiles: UploadedFilePayload[] = [...files];
+    for (const file of selected) {
+      if (nextFiles.length >= 5) {
+        setError("Maximum 5 files allowed.");
+        break;
+      }
+      if (file.size > MAX_FILE_BYTES) {
+        setError(`File '${file.name}' exceeds 5 MB limit.`);
+        continue;
+      }
+      const mime = file.type || "text/plain";
+      if (mime.startsWith("text/") || mime === "application/json" || file.name.endsWith(".md")) {
+        const text = await file.text();
+        nextFiles.push({
+          filename: file.name,
+          mime_type: mime || "text/plain",
+          size: file.size,
+          content: text.slice(0, 20000),
+        });
+      } else {
+        const buffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(buffer);
+        let binary = "";
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        nextFiles.push({
+          filename: file.name,
+          mime_type: mime,
+          size: file.size,
+          base64_content: btoa(binary),
+        });
+      }
+    }
+    setFiles(nextFiles);
+    setPreview(null);
+    e.target.value = "";
+  };
+
+  const toggleTool = (tool: string) => {
+    setAllowedTools((prev) =>
+      prev.includes(tool) ? prev.filter((t) => t !== tool) : [...prev, tool]
+    );
+    setPreview(null);
+  };
+
+  const handlePreview = async () => {
+    if (!query.trim()) return;
+    setError("");
+    setPreviewLoading(true);
+    try {
+      const p = await previewPlan(buildRequest());
+      setPreview(p);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Preview failed");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-
-    const request: RunRequest = {
-      query,
-      mode,
-    };
-    if (maxCost) request.max_cost_usd = parseFloat(maxCost);
-    if (latencyTarget) request.latency_target_ms = parseInt(latencyTarget);
-
     setLoading(true);
     try {
-      const res = await createRun(request);
+      const res = await createRun(buildRequest());
       router.push(`/run/${res.run_id}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create run");
@@ -113,189 +258,477 @@ export default function Home() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
+    <div className="min-h-screen bg-grid-pattern">
       {/* Navbar */}
-      <nav className="border-b border-slate-800 bg-slate-950/80 backdrop-blur sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
+      <nav className="border-b border-white/10 bg-[#060913]/80 backdrop-blur-xl sticky top-0 z-50">
+        <div className="max-w-6xl mx-auto px-5 py-3.5 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center shadow-lg shadow-purple-500/30">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-500/30 ring-1 ring-white/20">
               <Zap className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h1 className="text-xl font-bold text-white tracking-tight">NeuroRoute</h1>
-              <p className="text-xs text-slate-400">Adaptive AI Inference Engine</p>
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-lg font-bold text-white tracking-tight">NeuroRoute</h1>
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border",
+                    adapterCount && adapterCount > 0
+                      ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                      : "bg-slate-800/80 text-slate-400 border-slate-700"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full",
+                      adapterCount && adapterCount > 0 ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
+                    )}
+                  />
+                  {adapterCount && adapterCount > 0
+                    ? `Engine Ready · ${adapterCount} Adapters`
+                    : "Connecting Engine…"}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 hidden sm:block">
+                The right intelligence. The right evidence. The right amount of compute.
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
-            <a href="/" className="text-sm text-slate-300 hover:text-white">Home</a>
-            <a href="/benchmark" className="text-sm text-slate-300 hover:text-white">Benchmark</a>
+
+          <div className="flex items-center gap-1.5 bg-slate-900/90 border border-white/10 rounded-xl p-1">
+            <a
+              href="/"
+              className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-sm"
+            >
+              Workspace
+            </a>
+            <a
+              href="/benchmark"
+              className="px-3.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/5 transition-colors"
+            >
+              Benchmark Proof
+            </a>
           </div>
         </div>
       </nav>
 
-      {/* Hero */}
-      <section className="max-w-7xl mx-auto px-4 py-12">
-        <div className="max-w-3xl">
-          <h2 className="text-4xl md:text-5xl font-bold text-white mb-4 leading-tight">
-            Adaptive{" "}
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-purple-400">
-              Inference
+      {/* Main Centered Container */}
+      <main className="max-w-6xl mx-auto px-5 py-10 space-y-12">
+        {/* Hero */}
+        <section className="max-w-4xl mx-auto text-center space-y-4">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/25 text-xs font-medium text-indigo-300">
+            <Sparkles className="w-3.5 h-3.5" />
+            SNH-AI-02 · Self-Optimizing AI Inference Architecture
+          </div>
+          <h2 className="text-4xl sm:text-5xl font-extrabold text-white tracking-tight leading-[1.12]">
+            Evidence-Aware{" "}
+            <span className="text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 via-violet-400 to-purple-400">
+              Adaptive AI
             </span>
           </h2>
-          <p className="text-lg text-slate-400 mb-8">
-            NeuroRoute designs a task-specific computational path for every input — selecting
-            the right model, tools, retrieval, and verification <strong>only when needed</strong>.
+          <p className="text-base sm:text-lg text-slate-400 max-w-2xl mx-auto leading-relaxed">
+            Every input receives its own bounded compute graph, evidence-gated verification,
+            and measurable cost &amp; latency proof against a fixed baseline.
           </p>
+        </section>
 
-          {/* Input Card */}
-          <form onSubmit={handleSubmit} className="rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl mb-8">
-            <div className="flex flex-col lg:flex-row gap-4">
-              <div className="flex-1">
-                <label className="block text-xs font-medium text-slate-400 mb-2 uppercase tracking-wider">
-                  What would you like to solve?
-                </label>
+        {/* Prompt Command Card */}
+        <section className="max-w-4xl mx-auto">
+          <form
+            onSubmit={handleSubmit}
+            className="rounded-3xl border border-white/10 bg-slate-900/80 backdrop-blur-xl p-6 sm:p-7 shadow-[0_24px_70px_-15px_rgba(0,0,0,0.75)] space-y-5"
+          >
+            <div className="flex flex-col lg:flex-row gap-5">
+              {/* Left: Prompt + Attachments */}
+              <div className="flex-1 flex flex-col">
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    What would you like to solve?
+                  </label>
+                  <span className="text-[11px] text-slate-500">{query.length} / 4000</span>
+                </div>
                 <textarea
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="e.g. What is 2 + 2 * 3? or Ask about an uploaded document"
-                  className="w-full h-32 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-slate-100 focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none resize-none"
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setPreview(null);
+                  }}
+                  placeholder="Ask a question, paste an error log, enter math, or attach a document/image…"
+                  className="w-full h-36 rounded-2xl border border-slate-700/80 bg-slate-950/90 px-4 py-3.5 text-sm text-slate-100 placeholder:text-slate-500 focus:ring-2 focus:ring-indigo-500/70 focus:border-indigo-500 outline-none resize-none transition-all"
                   rows={4}
-                ></textarea>
+                />
+
+                {/* Attachment bar */}
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-700/80 bg-slate-800/70 hover:bg-slate-800 hover:border-slate-600 text-xs font-medium text-slate-300 cursor-pointer transition-all">
+                    <Paperclip className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>Attach PDF / Text / Image / Audio</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept=".txt,.md,.json,.pdf,image/*,audio/*"
+                      onChange={handleFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                  {files.map((f, idx) => (
+                    <span
+                      key={`${f.filename}-${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-xs text-indigo-200"
+                    >
+                      <span className="truncate max-w-[160px]">{f.filename}</span>
+                      <button
+                        type="button"
+                        onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                        className="hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
                 {error && (
-                  <p className="mt-2 text-sm text-rose-400">{error}</p>
+                  <p className="mt-2.5 text-xs font-medium text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2">
+                    {error}
+                  </p>
                 )}
               </div>
-              <div className="flex flex-col gap-3 w-full lg:w-auto">
-                <div className="flex gap-2">
-                  {modes.map((m) => {
-                    const isSelected = mode === m.value;
-                    return (
-                      <button
-                        key={m.value}
-                        type="button"
-                        onClick={() => setMode(m.value)}
-                        className={cn(
-                          "flex-1 px-3 py-2 text-sm rounded-lg border transition-all",
-                          isSelected
-                            ? "bg-indigo-500/20 text-indigo-400 border-indigo-500/50 shadow-lg shadow-indigo-500/20"
-                            : "bg-slate-800 text-slate-300 border-slate-600 hover:bg-slate-700 hover:border-slate-500"
-                        )}
-                      >
-                        <div className="font-medium">{m.label}</div>
-                        <div className="text-[10px] opacity-60">{m.desc}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="submit"
-                  disabled={loading || !query.trim()}
-                  className={cn(
-                    "w-full py-3.5 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2",
-                    loading || !query.trim()
-                      ? "bg-slate-700 text-slate-500 cursor-not-allowed"
-                      : "bg-gradient-to-r from-indigo-600 to-purple-600 text-white hover:from-indigo-500 hover:to-purple-500 shadow-lg shadow-indigo-500/30"
-                  )}
-                >
-                  {loading ? (
-                    <>
-                      <svg className="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
-                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
-                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-                      </svg>
-                      Routing…
-                    </>
-                  ) : (
-                    <>
-                      <Zap className="w-4 h-4" /> Route
-                    </>
-                  )}
-                </button>
-              </div>
-            </div>
-          </form>
 
-          {/* Demo Scenarios */}
-          <div className="mt-8">
-            <h3 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-4">
-              Demo Scenarios
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {DEMO_SCENARIOS.map((scenario) => {
-                const isSelected = selectedDemo === scenario.id;
-                return (
+              {/* Right: Mode Selection + Execute */}
+              <div className="flex flex-col justify-between gap-3 w-full lg:w-72">
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    Response Preference
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {modes.map((m) => {
+                      const isSelected = mode === m.value;
+                      return (
+                        <button
+                          key={m.value}
+                          type="button"
+                          onClick={() => {
+                            setMode(m.value);
+                            setPreview(null);
+                          }}
+                          className={cn(
+                            "px-3.5 py-2.5 text-left rounded-xl border transition-all",
+                            isSelected
+                              ? "bg-indigo-500/15 text-white border-indigo-500/70 shadow-[0_0_20px_-5px_rgba(99,102,241,0.45)]"
+                              : "bg-slate-950/60 text-slate-300 border-slate-800 hover:bg-slate-800/70 hover:border-slate-700"
+                          )}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-semibold">{m.label}</span>
+                            <span
+                              className={cn(
+                                "text-[10px] px-1.5 py-0.5 rounded font-medium",
+                                isSelected
+                                  ? "bg-indigo-500/30 text-indigo-200"
+                                  : "bg-slate-800 text-slate-400"
+                              )}
+                            >
+                              {m.badge}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">{m.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-1">
                   <button
-                    key={scenario.id}
-                    onClick={() => handleSelectDemo(scenario)}
+                    type="button"
+                    onClick={handlePreview}
+                    disabled={previewLoading || !query.trim()}
+                    className="px-3.5 py-3 rounded-xl text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all"
+                    title="Inspect proposed route without executing"
+                  >
+                    <Compass className="w-3.5 h-3.5 text-indigo-400" />
+                    {previewLoading ? "…" : "Explore"}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={loading || !query.trim()}
                     className={cn(
-                      "group relative p-4 rounded-xl border transition-all hover:border-indigo-500/50 hover:bg-indigo-500/5",
-                      isSelected
-                        ? "border-indigo-500 bg-indigo-500/10 shadow-lg shadow-indigo-500/10"
-                        : "border-slate-700 bg-slate-900 hover:border-slate-500"
+                      "flex-1 py-3 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2",
+                      loading || !query.trim()
+                        ? "bg-slate-800 text-slate-500 cursor-not-allowed"
+                        : "bg-gradient-to-r from-indigo-600 via-violet-600 to-purple-600 text-white hover:from-indigo-500 hover:to-purple-500 shadow-lg shadow-indigo-500/30"
                     )}
                   >
-                    <div className="w-8 h-8 rounded-lg flex items-center justify-center mb-2 group-hover:scale-110 transition-transform">
-                      <span className="text-sm">{ICON_MAP[scenario.icon]}</span>
-                    </div>
-                    <div className="flex-1">
-                      <div className="font-medium text-slate-200">{scenario.title}</div>
-                      <div className="text-xs text-slate-500 mt-1">{scenario.description}</div>
-                      <div className="mt-2 flex items-center gap-1">
-                        <span className="text-[10px] font-semibold text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded">
-                          {scenario.category}
-                        </span>
-                        <span className="text-[10px] text-slate-500">•</span>
-                        <span className="text-[10px] text-slate-500">{modeLabel(scenario.mode)}</span>
-                      </div>
-                    </div>
-                    <div className="absolute top-2 right-2">
-                      {isSelected ? (
-                        <div className="w-2 h-2 rounded-full bg-emerald-400" />
-                      ) : null}
-                    </div>
+                    <Zap className="w-4 h-4" />
+                    {loading ? "Routing…" : "Route & Execute"}
                   </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Features */}
-      <section className="max-w-7xl mx-auto px-4 py-16 border-t border-slate-800">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {[{
-            title: "Smart Routing",
-            desc: "Every input gets its own computational path — calculator, retrieval, or model tiers.",
-            icon: <Layout className="w-5 h-5 text-indigo-400" />
-          }, {
-            title: "Bounded Execution",
-            desc: "Hard limits on nodes, depth, timeouts, and retries — enforced outside the model.",
-            icon: <Shield className="w-5 h-5 text-emerald-400" />
-          }, {
-            title: "Evidence Verification",
-            desc: "Task-specific checks with confidence scoring — never trust self-reported scores.",
-            icon: <Brain className="w-5 h-5 text-purple-400" />
-          }].map((feature, i) => (
-            <div key={i} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <div className="w-10 h-10 rounded-lg bg-slate-800 flex items-center justify-center mb-3">
-                {feature.icon}
+                </div>
               </div>
-              <h4 className="font-medium text-slate-100 mb-2">{feature.title}</h4>
-              <p className="text-sm text-slate-400">{feature.desc}</p>
             </div>
-          ))}
-        </div>
-      </section>
+
+            {/* Interactive Route Preview Card */}
+            {preview && (
+              <div className="rounded-2xl border border-indigo-500/35 bg-slate-950/85 p-4 sm:p-5 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Compass className="w-4 h-4 text-indigo-400" />
+                    <span className="text-xs font-bold text-indigo-300 uppercase tracking-wider">
+                      Proposed Route Preview
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">
+                      Dry-run preview (not yet executed)
+                    </span>
+                  </div>
+                  <span className="text-xs font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 px-2.5 py-0.5 rounded-full">
+                    Est. ${preview.estimated_cost_usd.toFixed(4)} • ~{preview.estimated_latency_ms} ms
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                  <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3">
+                    <div className="text-[10px] text-slate-500 uppercase font-semibold">
+                      Task Complexity
+                    </div>
+                    <div className="font-semibold text-slate-100 capitalize mt-1">
+                      {preview.complexity} · {taskTypeLabel(preview.task_type)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3">
+                    <div className="text-[10px] text-slate-500 uppercase font-semibold">
+                      Evidence Required
+                    </div>
+                    <div className="font-semibold text-slate-100 capitalize mt-1">
+                      {preview.evidence_required}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3">
+                    <div className="text-[10px] text-slate-500 uppercase font-semibold">
+                      Risk Sensitivity
+                    </div>
+                    <div
+                      className={cn(
+                        "font-semibold capitalize mt-1 inline-block px-2 py-0.5 rounded border text-[11px]",
+                        riskColor(preview.risk)
+                      )}
+                    >
+                      {preview.risk}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {preview.components.map((c, i) => (
+                    <div key={`${c}-${i}`} className="flex items-center gap-2">
+                      <span className="px-3 py-1 rounded-xl bg-indigo-500/15 border border-indigo-500/35 text-xs font-mono font-medium text-indigo-200">
+                        {componentLabel(c)}
+                      </span>
+                      {i < preview.components.length - 1 && (
+                        <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <p className="text-xs text-slate-400 leading-relaxed">{preview.rationale}</p>
+              </div>
+            )}
+
+            {/* Advanced Constraints */}
+            <div className="pt-3 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="flex items-center gap-2 text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Advanced Budget &amp; Policy Constraints</span>
+                {showAdvanced ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              {showAdvanced && (
+                <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-800/80">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                      Max Cost Budget (USD, cap $1.00)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.001"
+                      min="0"
+                      max="1"
+                      value={maxCost}
+                      onChange={(e) => setMaxCost(e.target.value)}
+                      placeholder="e.g. 0.005"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                      Latency Target (ms)
+                    </label>
+                    <input
+                      type="number"
+                      step="50"
+                      min="50"
+                      max="30000"
+                      value={latencyTarget}
+                      onChange={(e) => setLatencyTarget(e.target.value)}
+                      placeholder="e.g. 500"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                      Allowed Tools (empty = all allowlisted)
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {ALL_TOOLS.map((tool) => {
+                        const active = allowedTools.includes(tool);
+                        return (
+                          <button
+                            key={tool}
+                            type="button"
+                            onClick={() => toggleTool(tool)}
+                            className={cn(
+                              "px-2.5 py-1 rounded-lg text-[10px] font-medium border transition-colors",
+                              active
+                                ? "bg-indigo-500/20 border-indigo-500/60 text-indigo-200"
+                                : "bg-slate-950 border-slate-700 text-slate-400 hover:text-slate-200"
+                            )}
+                          >
+                            {componentLabel(tool)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </form>
+        </section>
+
+        {/* Judge Demo Scenarios */}
+        <section className="space-y-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+              Judge Demo Scenarios — Click to Populate &amp; Preview Route
+            </h3>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {DEMO_SCENARIOS.map((scenario) => {
+              const isSelected = selectedDemo === scenario.id;
+              return (
+                <button
+                  key={scenario.id}
+                  type="button"
+                  onClick={() => handleSelectDemo(scenario)}
+                  className={cn(
+                    "group p-5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-3",
+                    isSelected
+                      ? "border-indigo-500/80 bg-indigo-500/10 shadow-[0_0_30px_-10px_rgba(99,102,241,0.5)]"
+                      : "border-white/10 bg-slate-900/65 hover:border-indigo-500/40 hover:bg-slate-900"
+                  )}
+                >
+                  <div>
+                    <div className="flex items-center justify-between mb-3">
+                      <span className="w-9 h-9 rounded-xl bg-slate-800/90 border border-white/10 flex items-center justify-center text-base group-hover:scale-105 transition-transform">
+                        {ICON_MAP[scenario.icon] ?? "⚙️"}
+                      </span>
+                      <span className="text-[10px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded-full">
+                        {scenario.category}
+                      </span>
+                    </div>
+                    <div className="font-semibold text-sm text-white flex items-center gap-1.5">
+                      {scenario.title}
+                      {isSelected && <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400" />}
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
+                      {scenario.description}
+                    </p>
+                  </div>
+                  <div className="pt-2.5 border-t border-white/5 text-[10px] font-mono text-indigo-300/90 truncate">
+                    {scenario.expectedRoute.map(componentLabel).join(" → ")}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Recent Runs */}
+        {recentRuns.length > 0 && (
+          <section className="space-y-3">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4 text-indigo-400" />
+              <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+                Recent Executions (Click to Inspect Graph &amp; Replay Proof)
+              </h3>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {recentRuns.map((r) => (
+                <button
+                  key={r.run_id}
+                  type="button"
+                  onClick={() => router.push(`/run/${r.run_id}`)}
+                  className="rounded-2xl border border-white/10 bg-slate-900/70 hover:border-indigo-500/50 hover:bg-slate-900 p-4 text-left transition-all flex items-center justify-between gap-4"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-100 truncate">
+                      {r.query || r.run_id}
+                    </div>
+                    <div className="text-[11px] text-indigo-300/80 mt-1 font-mono truncate">
+                      {r.route.map(componentLabel).join(" → ")}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-xs font-mono font-semibold text-emerald-300">
+                      {formatCost(r.cost_usd)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{formatMs(r.elapsed_ms)}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Core Pillars */}
+        <section className="pt-8 border-t border-white/10">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            {[
+              {
+                title: "Adaptive Compute Graph",
+                desc: "Dynamically adds, parallelizes, or skips steps per input — from 0-LLM math to multi-source DAGs.",
+                icon: <Layout className="w-5 h-5 text-indigo-400" />,
+              },
+              {
+                title: "Evidence-Gated Answers",
+                desc: "Checks claims against logs, documents, and deterministic math; escalates or abstains on gaps.",
+                icon: <Shield className="w-5 h-5 text-emerald-400" />,
+              },
+              {
+                title: "Quality-Budget Controller",
+                desc: "Optimizes cost and latency within hard limits, backed by Route Replay & Proof.",
+                icon: <Brain className="w-5 h-5 text-purple-400" />,
+              },
+            ].map((feature, i) => (
+              <div
+                key={i}
+                className="rounded-2xl border border-white/10 bg-slate-900/60 p-5"
+              >
+                <div className="w-10 h-10 rounded-xl bg-slate-800/80 border border-white/10 flex items-center justify-center mb-3">
+                  {feature.icon}
+                </div>
+                <h4 className="font-semibold text-sm text-white mb-1.5">{feature.title}</h4>
+                <p className="text-xs text-slate-400 leading-relaxed">{feature.desc}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      </main>
     </div>
   );
-}
-
-function modeLabel(mode: RunMode): string {
-  const labels: Record<RunMode, string> = {
-    fast: "Fast",
-    balanced: "Balanced",
-    high_assurance: "High Assurance",
-  };
-  return labels[mode];
 }

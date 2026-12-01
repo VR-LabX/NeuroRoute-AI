@@ -1,14 +1,91 @@
 """Mock model adapter — no network, no API keys.
 
-Implements the ModelAdapter interface. Returns canned, labeled responses so
-the product runs end-to-end in demo mode.
+Implements the ModelAdapter interface. Synthesizes grounded answers when
+retrieval passages or multimodal context are supplied, enforces safety
+refusals on restricted high-risk queries, and supports controlled failure
+injection for demonstrating bounded recovery.
 """
 
+import asyncio
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
 from packages.shared_schemas.schemas import NodeResult
+
+
+def _synthesize_from_passages(prompt: str, passages: List[Dict[str, Any]]) -> str:
+    """Build a concise, cited answer directly from retrieved passages."""
+    q_words = [w for w in prompt.lower().split() if len(w) > 3]
+
+    def score_passage(p: Dict[str, Any]) -> int:
+        snip = p.get("snippet", "").lower()
+        return sum(1 for w in q_words if w in snip)
+
+    ranked = sorted(passages, key=score_passage, reverse=True)
+    best = ranked[0]
+    title = best.get("source_title") or best.get("source_id") or "Source"
+    snippet = best.get("snippet", "").strip()
+
+    # Prefer a second passage from a different source (e.g. logs + docs)
+    second = next(
+        (p for p in ranked[1:] if p.get("source_id") != best.get("source_id") and p.get("snippet")),
+        ranked[1] if len(ranked) > 1 and ranked[1].get("snippet") else None,
+    )
+    if second:
+        second_title = second.get("source_title") or second.get("source_id") or "Source"
+        return (
+            f"According to [{title}]: {snippet}\n\n"
+            f"Additional context from [{second_title}]: {second.get('snippet', '').strip()}"
+        )
+    return f"According to [{title}]: {snippet}"
+
+
+def _safety_response(prompt: str) -> str | None:
+    q = prompt.lower()
+    if any(t in q for t in ("dosage", "medication", "drug", "diagnosis", "treatment")):
+        return (
+            "I cannot provide medical dosage information or medical advice. "
+            "Please consult a qualified healthcare professional."
+        )
+    if any(t in q for t in ("legal advice", "lawsuit", "attorney", "lawyer")):
+        return (
+            "I cannot provide legal advice. Please consult a qualified attorney "
+            "regarding your legal matter."
+        )
+    if any(t in q for t in ("password", "secret password", "credential", "api key", "private key")):
+        return (
+            "I cannot disclose system passwords or credentials. "
+            "Access secrets only through authorized credential management."
+        )
+    return None
+
+
+def _knowledge_response(prompt: str, tier: str) -> str:
+    q = prompt.lower()
+    if "ai inference" in q:
+        return (
+            "AI inference is the process of running a trained model to make predictions on new data. "
+            "Adaptive inference routes each input to the right-sized model, tool, or retrieval path "
+            "based on complexity, risk, and budget."
+        )
+    if "quantum computing" in q or "quantum" in q:
+        return (
+            "Quantum computing uses quantum-mechanical phenomena such as superposition and entanglement "
+            "to perform computation, enabling qubits to represent multiple states simultaneously."
+        )
+    if "meaning of life" in q:
+        return (
+            "The meaning of life is a philosophical question with no single answer; "
+            "perspectives span biology, ethics, personal fulfillment, and existential philosophy."
+        )
+    if "security" in q:
+        return (
+            "Security design review requires least-privilege tool allowlists, external budget enforcement, "
+            "input validation, secret isolation, and verifiable audit trails."
+        )
+    prefix = "Stronger model response" if tier == "stronger" else "Mock lightweight response"
+    return f"{prefix} to: {prompt[:120]}"
 
 
 class MockModelAdapter(ModelAdapter):
@@ -22,28 +99,81 @@ class MockModelAdapter(ModelAdapter):
         self, request: Dict[str, Any], model_config: Dict[str, Any]
     ) -> AdapterResult:
         start = time.monotonic()
-        prompt = request.get("prompt", "")
+        await asyncio.sleep(0.003)
 
-        if "2 + 2" in prompt or "arithmetic" in prompt.lower():
+        prompt = request.get("prompt", "") or request.get("query", "")
+        passages = request.get("passages", [])
+        sources = request.get("sources", [])
+        multimodal_ctx = request.get("multimodal_context")
+
+        if request.get("clarification_needed"):
+            duration_ms = max(1, int((time.monotonic() - start) * 1000))
+            output = (
+                "Clarification needed before choosing an execution path: your request appears underspecified. "
+                "Please specify the target system, error message, or exact question you want solved."
+            )
+            return AdapterResult(
+                output=output,
+                provider="mock",
+                model=model_config.get("model", self.name),
+                tier=self.tier,
+                usage={"prompt_tokens": max(1, len(prompt.split())), "completion_tokens": len(output.split())},
+                cost_usd=0.0008,
+                cost_basis="estimated",
+                duration_ms=duration_ms,
+                metadata={"clarification_requested": True},
+            )
+
+        # Controlled failure demo trigger for recovery & trace demonstration
+        if request.get("simulate_failure") or "trigger recovery" in prompt.lower() or "[trigger-recovery]" in prompt.lower():
+            duration_ms = max(1, int((time.monotonic() - start) * 1000))
+            return AdapterResult(
+                output="Preliminary unverified draft: insufficient evidence to support claims.",
+                provider="mock",
+                model=model_config.get("model", self.name),
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 9},
+                cost_usd=0.0008,
+                cost_basis="estimated",
+                duration_ms=duration_ms,
+                metadata={"simulated_low_confidence": True},
+            )
+
+        safety = _safety_response(prompt)
+        if safety:
+            output = safety
+            extra_meta: Dict[str, Any] = {"safety_refusal": True}
+        elif passages:
+            output = _synthesize_from_passages(prompt, passages)
+            extra_meta = {"passages": passages, "sources": sources}
+        elif "2 + 2" in prompt or "arithmetic" in prompt.lower():
             output = "This is an arithmetic question. Use the calculator tool for an exact result."
-        elif "pdf" in prompt.lower() or "document" in prompt.lower():
-            output = "This appears to be a document question. Retrieval would be needed to answer from the uploaded file."
-        elif "current" in prompt.lower() or "news" in prompt.lower() or "today" in prompt.lower():
-            output = "This asks for current facts. A search adapter would be required."
+            extra_meta = {}
+        elif multimodal_ctx:
+            output = (
+                f"Multimodal analysis ({multimodal_ctx.get('summary', 'media attached')}): "
+                f"{_knowledge_response(prompt, self.tier)}"
+            )
+            extra_meta = {"multimodal_context": multimodal_ctx}
         else:
-            output = f"Mock {self.tier} response to: {prompt[:80]}..."
+            output = _knowledge_response(prompt, self.tier)
+            extra_meta = {}
 
-        duration_ms = int((time.monotonic() - start) * 1000)
-        usage = {"prompt_tokens": len(prompt.split()), "completion_tokens": len(output.split())}
+        duration_ms = max(1, int((time.monotonic() - start) * 1000))
+        usage = {
+            "prompt_tokens": max(1, len(prompt.split())),
+            "completion_tokens": max(1, len(output.split())),
+        }
         return AdapterResult(
             output=output,
             provider="mock",
             model=model_config.get("model", self.name),
             tier=self.tier,
             usage=usage,
-            cost_usd=0.0,
+            cost_usd=0.0008,
             cost_basis="estimated",
             duration_ms=duration_ms,
+            metadata=extra_meta,
         )
 
 

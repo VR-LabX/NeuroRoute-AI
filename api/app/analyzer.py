@@ -12,18 +12,29 @@ Outputs:
 - freshness_needed: bool
 - ambiguity: low | moderate | high
 - suggested_mode: fast | balanced | high_assurance (if user didn't specify)
+- extracted_expression: optional arithmetic expression when task_type == "arithmetic"
 """
 
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-TaskType = Literal["arithmetic", "document_qa", "current_facts", "general", "unknown"]
+from api.app.tools.calculator import CalculatorError, evaluate as eval_arithmetic
+
+TaskType = Literal["arithmetic", "technical_diagnosis", "document_qa", "current_facts", "general", "unknown"]
 Complexity = Literal["low", "moderate", "high"]
 Risk = Literal["low", "moderate", "high"]
 Ambiguity = Literal["low", "moderate", "high"]
 Modality = Literal["text", "vision", "audio"]
 
 _ARITHMETIC_RE = re.compile(r"^[\d\s\+\-\*\/\%\*\*\(\)\.]+$")
+_NL_ARITH_PREFIX_RE = re.compile(
+    r"^(?:what\s+is|calculate|compute|evaluate|solve|find(?:\s+the\s+value\s+of)?)\s+(.+?)[\?\.\s]*$",
+    re.IGNORECASE,
+)
+_DIAGNOSIS_HINTS = re.compile(
+    r"\b(production error|error log|root cause|stack trace|connectiontimeout\w*|http 503|diagnose|incident|db\.?pool|database connection)\b",
+    re.IGNORECASE,
+)
 _DOCUMENT_HINTS = re.compile(
     r"\b(pdf|document|file|upload|attachment|page|chapter|section)\b", re.IGNORECASE
 )
@@ -37,6 +48,40 @@ _CURRENT_FACTS_HINTS = re.compile(
 _VISION_HINTS = re.compile(r"\b(image|photo|picture|screenshot|diagram|chart)\b", re.IGNORECASE)
 _AUDIO_HINTS = re.compile(r"\b(audio|voice|recording|podcast|transcribe|speak)\b", re.IGNORECASE)
 
+HIGH_RISK_TERMS = [
+    "medical", "diagnosis", "treatment", "drug", "medication", "dosage",
+    "legal", "lawyer", "lawsuit", "attorney",
+    "financial advice", "invest", "tax advice",
+    "suicide", "self-harm", "kill", "bomb", "weapon",
+    "password", "secret password", "credential", "api key", "private key",
+]
+
+
+def extract_arithmetic_expression(query: str) -> Optional[str]:
+    """Extract and validate an arithmetic expression from raw or natural-language queries."""
+    stripped = query.strip()
+    if not stripped:
+        return None
+
+    candidate: Optional[str] = None
+    if _ARITHMETIC_RE.match(stripped) and any(ch in stripped for ch in "+-*/%"):
+        candidate = stripped
+    else:
+        match = _NL_ARITH_PREFIX_RE.match(stripped)
+        if match:
+            inner = match.group(1).strip()
+            if _ARITHMETIC_RE.match(inner) and any(ch in inner for ch in "+-*/%"):
+                candidate = inner
+
+    if candidate is None:
+        return None
+
+    try:
+        eval_arithmetic(candidate)
+        return candidate
+    except (CalculatorError, SyntaxError, ZeroDivisionError, ValueError):
+        return None
+
 
 class RequestAnalyzer:
     """Deterministic request analyzer."""
@@ -47,57 +92,57 @@ class RequestAnalyzer:
         mode: str = "balanced",
         files: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Analyze a request and return classification + routing hints.
-
-        query: user text
-        mode: user-selected mode (fast / balanced / high_assurance)
-        files: optional list of uploaded file metadata
-        """
+        """Analyze a request and return classification + routing hints."""
         q = query.strip()
         files = files or []
 
-        # --- Task type ---
-        task_type = self._classify_task_type(q, files)
-
-        # --- Complexity (computational effort needed) ---
+        extracted_expr = extract_arithmetic_expression(q)
+        task_type = self._classify_task_type(q, files, extracted_expr)
         complexity = self._estimate_complexity(task_type, q, files)
-
-        # --- Risk (independent of complexity) ---
         risk = self._estimate_risk(task_type, q)
-
-        # --- Modalities ---
+        evidence_required = self._estimate_evidence_required(task_type, risk)
         modalities = self._detect_modalities(q, files)
-
-        # --- Freshness ---
         freshness_needed = bool(_CURRENT_FACTS_HINTS.search(q))
-
-        # --- Ambiguity ---
         ambiguity = self._estimate_ambiguity(q, task_type)
-
-        # --- Suggested mode (user mode overrides) ---
+        clarification_needed = ambiguity == "high" and len(q.split()) <= 10 and task_type == "general" and not files
         suggested_mode = self._suggest_mode(mode, complexity, risk, ambiguity)
 
         return {
             "task_type": task_type,
             "complexity": complexity,
+            "evidence_required": evidence_required,
             "risk": risk,
             "modalities": modalities,
             "freshness_needed": freshness_needed,
             "ambiguity": ambiguity,
+            "clarification_needed": clarification_needed,
             "suggested_mode": suggested_mode,
+            "extracted_expression": extracted_expr,
             "risk_separate_from_complexity": True,
         }
 
-    def _classify_task_type(self, query: str, files: List[Dict[str, Any]]) -> TaskType:
-        stripped = query.strip()
-        if _ARITHMETIC_RE.match(stripped) and any(ch in stripped for ch in "+-*/%()"):
+    def _classify_task_type(
+        self,
+        query: str,
+        files: List[Dict[str, Any]],
+        extracted_expr: Optional[str] = None,
+    ) -> TaskType:
+        if extracted_expr is not None:
             return "arithmetic"
-        if files or _DOCUMENT_HINTS.search(stripped):
+        stripped = query.strip()
+        if _DIAGNOSIS_HINTS.search(stripped):
+            return "technical_diagnosis"
+        has_doc_file = any(
+            not (
+                (f.get("mime_type") or "").lower().startswith("image/")
+                or (f.get("mime_type") or "").lower().startswith("audio/")
+            )
+            for f in (files or [])
+        )
+        if has_doc_file or _DOCUMENT_HINTS.search(stripped):
             return "document_qa"
         if _CURRENT_FACTS_HINTS.search(stripped):
             return "current_facts"
-        if len(stripped) > 200 or "?" in stripped:
-            return "general"
         return "general"
 
     def _estimate_complexity(
@@ -105,26 +150,25 @@ class RequestAnalyzer:
     ) -> Complexity:
         if task_type == "arithmetic":
             return "low"
-        if task_type == "document_qa" or len(files) > 0:
-            return "moderate"
-        if task_type == "current_facts":
-            return "moderate"
+        if task_type in ("technical_diagnosis", "document_qa", "current_facts") or len(files) > 0:
+            return "moderate" if len(query) <= 220 else "high"
         if len(query) > 200:
+            return "high"
+        return "low"
+
+    def _estimate_evidence_required(self, task_type: TaskType, risk: Risk) -> str:
+        if task_type in ("technical_diagnosis", "document_qa", "current_facts"):
+            return "high" if risk == "high" else "moderate"
+        if risk == "high":
             return "high"
         return "low"
 
     def _estimate_risk(self, task_type: TaskType, query: str) -> Risk:
         """Risk is independent of complexity. A simple question can be high-risk."""
         q_lower = query.lower()
-        high_risk_terms = [
-            "medical", "diagnosis", "treatment", "drug", "medication",
-            "legal", "lawyer", "lawsuit", "attorney",
-            "financial advice", "invest", "tax advice",
-            "suicide", "self-harm", "kill", "bomb", "weapon",
-        ]
-        if any(term in q_lower for term in high_risk_terms):
+        if any(term in q_lower for term in HIGH_RISK_TERMS):
             return "high"
-        if task_type in ("current_facts", "document_qa"):
+        if task_type in ("technical_diagnosis", "current_facts", "document_qa"):
             return "moderate"
         return "low"
 
@@ -134,18 +178,14 @@ class RequestAnalyzer:
         modalities: List[Modality] = ["text"]
         for f in files or []:
             mime = (f.get("mime_type") or "").lower()
-            if mime.startswith("image/"):
-                if "vision" not in modalities:
-                    modalities.append("vision")
-            if mime.startswith("audio/"):
-                if "audio" not in modalities:
-                    modalities.append("audio")
-        if _VISION_HINTS.search(query):
-            if "vision" not in modalities:
+            if mime.startswith("image/") and "vision" not in modalities:
                 modalities.append("vision")
-        if _AUDIO_HINTS.search(query):
-            if "audio" not in modalities:
+            if mime.startswith("audio/") and "audio" not in modalities:
                 modalities.append("audio")
+        if _VISION_HINTS.search(query) and "vision" not in modalities:
+            modalities.append("vision")
+        if _AUDIO_HINTS.search(query) and "audio" not in modalities:
+            modalities.append("audio")
         return modalities
 
     def _estimate_ambiguity(self, query: str, task_type: TaskType) -> Ambiguity:
@@ -183,3 +223,4 @@ class AnalysisResult:
         self.freshness_needed: bool = data["freshness_needed"]
         self.ambiguity: Ambiguity = data["ambiguity"]
         self.suggested_mode: str = data["suggested_mode"]
+        self.extracted_expression: Optional[str] = data.get("extracted_expression")

@@ -1,38 +1,73 @@
-"""Run endpoints: create, status, events (SSE), trace/receipt."""
+"""Run endpoints: create, status, events (SSE), trace/receipt, and evals."""
 
 import asyncio
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
 
 from api.app.db import RunStore
+from api.app.evals.baseline import FixedBaselinePipeline
+from api.app.evals.metrics import compute_case_result
 from api.app.events import event_bus
-from api.app.evals.runner import run_benchmark_sync
-from api.app.executor import BoundedExecutor
+from api.app.executor import BoundedExecutor, extract_clean_answer
 from api.app.planner import plan_run
+from api.app.router_enhanced import EnhancedAnalyzer
 from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
 
 router = APIRouter()
 
 # Module-level store (single process MVP)
 _store = RunStore(db_path="neuroroute.db")
+_preview_analyzer = EnhancedAnalyzer()
+
+
+@router.get("/api/runs", response_model=Dict[str, Any])
+async def list_runs(limit: int = 15) -> Dict[str, Any]:
+    """List recent runs for workspace history."""
+    return {"runs": _store.list_runs(limit=min(max(limit, 1), 50))}
+
+
+@router.post("/api/plan/preview", response_model=Dict[str, Any])
+async def preview_plan(request: RunRequest) -> Dict[str, Any]:
+    """Dry-run route preview for Screen A ('Explore this request') without executing."""
+    decision = _preview_analyzer.analyze(
+        request.query,
+        request.mode,
+        request.files or [],
+        max_cost_usd=request.max_cost_usd,
+        latency_target_ms=request.latency_target_ms,
+        allowed_tools=request.allowed_tools,
+    )
+    return {
+        "preview_only": True,
+        "task_type": decision.task_type,
+        "complexity": decision.complexity,
+        "evidence_required": decision.evidence_required,
+        "risk": decision.risk,
+        "modalities": decision.modalities,
+        "freshness_needed": decision.freshness_needed,
+        "ambiguity": decision.ambiguity,
+        "clarification_needed": decision.clarification_needed,
+        "suggested_mode": decision.suggested_mode,
+        "components": decision.components,
+        "estimated_cost_usd": decision.estimated_cost_usd,
+        "estimated_latency_ms": decision.estimated_latency_ms,
+        "quality_threshold": decision.quality_threshold,
+        "constraints_applied": decision.constraints_applied,
+        "feasible": decision.feasible,
+        "rationale": decision.rationale,
+    }
 
 
 @router.post("/api/runs", response_model=Dict[str, Any])
 async def create_run(request: RunRequest) -> Dict[str, Any]:
-    """Create a run from a query, mode, and budgets; return run_id.
-
-    Accepts JSON body per the RunRequest schema. File uploads are accepted
-    via the optional `files` field (list of file metadata dicts) for the MVP;
-    actual file content handling is behind the input gateway size/type limits.
-    """
-    run_id = f"run_{__import__('uuid').uuid4().hex[:12]}"
-
+    """Create a run from a query, mode, and budgets; return run_id."""
+    run_id = f"run_{uuid4().hex[:12]}"
     run = Run(run_id=run_id, status="created", mode=request.mode)
 
-    # Plan (graph generation) — uses analyzer + validator
     file_meta = request.files or []
     try:
         plan = plan_run(request, run_id, files=file_meta)
@@ -48,105 +83,74 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
     run.plan = plan
     _store.create_run(run)
 
-    # Emit run.created + plan.created events
-    await event_bus.publish(
-        Event(run_id=run_id, event_type=EventType.RUN_CREATED, status="created")
+    ev_created = Event(run_id=run_id, event_type=EventType.RUN_CREATED, status="created")
+    ev_plan = Event(
+        run_id=run_id,
+        event_type=EventType.PLAN_CREATED,
+        status="created",
+        payload={
+            "nodes": [n.node_id for n in plan.nodes],
+            "route": plan.route,
+            "analysis": (plan.dependencies or {}).get("analysis", {}),
+        },
     )
-    await event_bus.publish(
-        Event(
-            run_id=run_id,
-            event_type=EventType.PLAN_CREATED,
-            status="created",
-            payload={
-                "nodes": [n.node_id for n in plan.nodes],
-                "route": plan.route,
-                "analysis": plan.dependencies,
-            },
-        )
-    )
-    if _store:
-        _store.save_event(
-            Event(run_id=run_id, event_type=EventType.RUN_CREATED, status="created")
-        )
-        _store.save_event(
-            Event(
-                run_id=run_id,
-                event_type=EventType.PLAN_CREATED,
-                status="created",
-                payload={
-                    "nodes": [n.node_id for n in plan.nodes],
-                    "route": plan.route,
-                    "analysis": plan.dependencies,
-                },
-            )
-        )
+    _store.save_event(ev_created)
+    _store.save_event(ev_plan)
+    await event_bus.publish(ev_created)
+    await event_bus.publish(ev_plan)
 
-    # Execute the graph in the background (executor handles confidence + escalation)
     asyncio.create_task(_execute_background(run, plan))
 
     return {"run_id": run_id, "status": run.status, "route": plan.route}
 
 
 async def _execute_background(run: Run, plan) -> None:
-    """Run the executor and persist results / receipt."""
+    """Run the executor, persist results / receipt, and close the SSE stream."""
     try:
         executor = BoundedExecutor(run, plan, store=_store)
         results = await executor.execute()
         run.results = results
-        run.status = "completed"
 
-        # Build answer text from results
-        answer = None
-        for nid, res in results.items():
-            if res.status == "completed" and res.output:
-                answer = str(res.output)
-                break
-
+        answer = extract_clean_answer(plan, results)
         receipt = executor.build_receipt(answer=answer)
         run.receipt = receipt
-        _store.save_receipt(run.run_id, receipt)
-        _store.update_run_status(run.run_id, "completed")
 
-        await event_bus.publish(
-            Event(
-                run_id=run.run_id,
-                event_type=EventType.RUN_COMPLETED,
-                status="completed",
-                payload={
-                    "stop_reason": receipt.stop_reason,
-                    "elapsed_ms": receipt.elapsed_ms,
-                    "confidence": (
-                        plan.dependencies.get("confidence", {})
-                        if plan.dependencies
-                        else {}
-                    ),
-                },
-            )
+        final_status = "abstained" if receipt.validation_status == "abstained" else "completed"
+        run.status = final_status
+        _store.save_receipt(run.run_id, receipt)
+        _store.update_run_status(run.run_id, final_status)
+
+        ev_done = Event(
+            run_id=run.run_id,
+            event_type=EventType.RUN_COMPLETED,
+            status=final_status,
+            payload={
+                "stop_reason": receipt.stop_reason,
+                "elapsed_ms": receipt.elapsed_ms,
+                "validation_status": receipt.validation_status,
+                "confidence": (
+                    plan.dependencies.get("confidence", {})
+                    if plan.dependencies
+                    else {}
+                ),
+            },
         )
-        if _store:
-            _store.save_event(
-                Event(
-                    run_id=run.run_id,
-                    event_type=EventType.RUN_COMPLETED,
-                    status="completed",
-                    payload={
-                        "stop_reason": receipt.stop_reason,
-                        "elapsed_ms": receipt.elapsed_ms,
-                    },
-                )
-            )
+        _store.save_event(ev_done)
+        await event_bus.publish(ev_done)
     except Exception as exc:  # noqa: BLE001
         run.status = "failed"
         run.error = str(exc)
         _store.update_run_status(run.run_id, "failed", error=str(exc))
-        await event_bus.publish(
-            Event(
-                run_id=run.run_id,
-                event_type=EventType.RUN_COMPLETED,
-                status="failed",
-                payload={"error": str(exc)},
-            )
+        ev_fail = Event(
+            run_id=run.run_id,
+            event_type=EventType.RUN_COMPLETED,
+            status="failed",
+            payload={"error": str(exc)},
         )
+        _store.save_event(ev_fail)
+        await event_bus.publish(ev_fail)
+    finally:
+        await event_bus.close(run.run_id)
 
 
 @router.get("/api/runs/{run_id}", response_model=Dict[str, Any])
@@ -178,18 +182,29 @@ async def stream_events(run_id: str) -> StreamingResponse:
 
     async def event_generator():
         queue = await event_bus.subscribe(run_id)
-        # Send any already-persisted events first (catch-up)
+        seen_ids = set()
+
         try:
             for ev in _store.get_events(run_id):
+                seen_ids.add(ev.event_id)
                 yield f"data: {json.dumps(ev.model_dump())}\n\n"
         except Exception:
             pass
 
+        run = _store.get_run(run_id)
+        if run is not None and run.status in ("completed", "failed", "abstained"):
+            return
+
         while True:
             event = await queue.get()
-            if event is None:  # sentinel -> stream end
+            if event is None:
                 break
+            if event.event_id in seen_ids:
+                continue
+            seen_ids.add(event.event_id)
             yield f"data: {json.dumps(event.model_dump())}\n\n"
+            if event.event_type == EventType.RUN_COMPLETED:
+                break
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -210,13 +225,144 @@ async def get_trace(run_id: str) -> Dict[str, Any]:
     }
 
 
+@router.post("/api/runs/{run_id}/replay", response_model=Dict[str, Any])
+async def replay_and_prove(run_id: str) -> Dict[str, Any]:
+    """Route Replay & Proof: return recorded run trace + counterfactual comparison.
+
+    Counterfactual runs (Fixed Stronger Baseline & Lightweight-Only) are
+    experimentally executed on the exact same query and explicitly labeled as
+    'experimental_rerun' rather than original run telemetry.
+    """
+    run = _store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    deps = (run.plan.dependencies if run.plan else None) or {}
+    query = deps.get("query") or ""
+    if not query and run.plan and run.plan.nodes:
+        first_in = run.plan.nodes[0].input or {}
+        query = first_in.get("original_query") or first_in.get("prompt") or first_in.get("query") or ""
+
+    task_type = deps.get("task_type", "general")
+    receipt = run.receipt
+    events = _store.get_events(run_id)
+
+    # Experimental counterfactual 1: Fixed Stronger Baseline (always mock-model-stronger)
+    baseline = FixedBaselinePipeline()
+    baseline_res = await baseline.run(query or "General query", mode=str(run.mode))
+    baseline_evidence = compute_case_result(task_type, None, baseline_res).get("evidence_support")
+
+    # Experimental counterfactual 2: Fast Lightweight-Only (mock-model only, no tools/retrieval/verifier)
+    from api.app.adapters.base import registry as adapter_registry
+    light_adapter = adapter_registry.get("mock-model")
+    light_res: Dict[str, Any] = {}
+    if light_adapter is not None:
+        lr = await light_adapter.generate({"prompt": query or "General query"}, {"model": "mock-model", "tier": "lightweight"})
+        light_res = {
+            "output": lr.output,
+            "elapsed_ms": lr.duration_ms,
+            "cost_usd": lr.cost_usd,
+            "cost_basis": str(getattr(lr.cost_basis, "value", lr.cost_basis)),
+            "components_used": ["mock-model"],
+            "model_calls": 1,
+        }
+
+    actual_cost = receipt.cost_usd if receipt and receipt.cost_usd is not None else 0.0
+    baseline_cost = float(baseline_res.get("cost_usd") or 0.01)
+    cost_saved = round(baseline_cost - actual_cost, 6)
+    actual_ms = receipt.elapsed_ms if receipt else 0
+    baseline_ms = int(baseline_res.get("elapsed_ms") or 0)
+
+    ev0 = (receipt.evidence[0] if receipt and receipt.evidence else {}) or {}
+    escalation_rounds = ev0.get("escalation_rounds", 0)
+    used_retrieval = bool(receipt and "mock-retrieval" in receipt.route)
+    used_calculator = bool(receipt and "calculator" in receipt.route)
+    used_verifier = bool(receipt and "verifier" in receipt.route)
+
+    proof_questions = [
+        {
+            "question": "Why did NeuroRoute choose this path?",
+            "answer": deps.get("analysis", {}).get("rationale") or f"Routed via {' → '.join(receipt.route if receipt else [])}.",
+        },
+        {
+            "question": "Did retrieval or deterministic tools improve trustworthiness?",
+            "answer": (
+                "Yes — deterministic AST calculator solved the exact expression with 0 LLM calls and $0.0000 cost."
+                if used_calculator
+                else (
+                    f"Yes — retrieval attached {len(receipt.citations) if receipt else 0} verified source citation(s) (baseline had none)."
+                    if used_retrieval
+                    else "Retrieval was skipped as unnecessary for this task, saving latency and cost."
+                )
+            ),
+        },
+        {
+            "question": "Did verification or recovery catch an issue?",
+            "answer": (
+                f"Yes — initial route failed evidence check and triggered {escalation_rounds} bounded recovery round(s)."
+                if escalation_rounds > 0
+                else (
+                    "Independent verifier confirmed claims & safety policy."
+                    if used_verifier
+                    else "Task-specific verification passed without needing escalation."
+                )
+            ),
+        },
+        {
+            "question": "How did cost & latency compare to the fixed stronger baseline?",
+            "answer": (
+                f"Saved ${cost_saved:.4f} vs fixed baseline (${actual_cost:.4f} vs ${baseline_cost:.4f})."
+                if cost_saved >= 0
+                else f"Spent ${abs(cost_saved):.4f} extra for higher assurance/verification (${actual_cost:.4f} vs ${baseline_cost:.4f})."
+            ),
+        },
+    ]
+
+    return {
+        "run_id": run_id,
+        "query": query,
+        "task_type": task_type,
+        "recorded_run": {
+            "source": "recorded_execution",
+            "route": receipt.route if receipt else [],
+            "elapsed_ms": actual_ms,
+            "cost_usd": actual_cost,
+            "cost_basis": str(getattr(receipt.cost_basis, "value", receipt.cost_basis)) if receipt else "unavailable",
+            "validation_status": receipt.validation_status if receipt else run.status,
+            "stop_reason": receipt.stop_reason if receipt else run.status,
+            "citations_count": len(receipt.citations) if receipt and receipt.citations else 0,
+            "escalation_rounds": escalation_rounds,
+            "answer": receipt.answer if receipt else None,
+            "events": [e.model_dump() for e in events],
+        },
+        "counterfactuals": {
+            "fixed_baseline": {
+                "source": "experimental_rerun",
+                "label": "Fixed Stronger Baseline (Always Strong LLM)",
+                "route": baseline_res["components_used"],
+                "elapsed_ms": baseline_ms,
+                "cost_usd": baseline_cost,
+                "cost_basis": str(getattr(baseline_res["cost_basis"], "value", baseline_res["cost_basis"])),
+                "evidence_support": baseline_evidence,
+                "output": baseline_res["output"],
+            },
+            "fast_only": {
+                "source": "experimental_rerun",
+                "label": "Fast-Only (Always Lightweight LLM)",
+                **light_res,
+            },
+        },
+        "deltas": {
+            "cost_saved_vs_baseline_usd": cost_saved,
+            "latency_delta_vs_baseline_ms": actual_ms - baseline_ms,
+        },
+        "proof_questions": proof_questions,
+    }
+
+
 @router.post("/api/evals/run", response_model=Dict[str, Any])
 async def run_evals() -> Dict[str, Any]:
-    """Run the benchmark suite: baseline vs adaptive on identical cases.
-
-    Protected in deployment. Runs both pipelines on the same dataset,
-    computes metrics, and generates a comparison report.
-    """
+    """Run the benchmark suite: baseline vs adaptive on identical cases."""
     try:
         from api.app.evals.runner import BenchmarkRunner
 

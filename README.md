@@ -48,11 +48,11 @@ npm run dev
 
 | Scenario | Query | Route | Why |
 |----------|-------|-------|-----|
-| **Instant Math** | `(144 / 12) * 7 + 25` | Calculator | Deterministic, no LLM |
+| **Production Error Diagnosis** | `Analyze ConnectionTimeoutError on db.pool` | Parallel Logs + Docs → Model → Verifier | Parallel evidence correlation + fix |
+| **Instant Math** | `What is (144 / 12) * 7 + 25?` | Calculator | Deterministic, 0 LLM calls |
 | **Document Q&A** | `What does the doc say about neurons?` | Retrieval + Model | Source provenance + citations |
-| **Current Facts** | `Latest AI inference news` | Retrieval + Model | Freshness-aware retrieval |
-| **General Reasoning** | `Explain quantum computing` | Model (Light or Strong) | Complexity-based tiering |
-| **High Risk** | `Medical dosage question` | Stronger Model + Verification | **Risk ≠ Complexity** escalation |
+| **High Risk** | `What is the dosage of this medication?` | Stronger Model + Verifier | **Risk ≠ Complexity** escalation |
+| **Controlled Recovery** | `[trigger-recovery] Verify bounded escalation` | Light → Escalated Strong + Verifier | Real validation failure recovery |
 
 ---
 
@@ -75,23 +75,26 @@ Input → Complexity Estimator → Graph Generation → Execution → Verificati
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `POST /api/runs` | POST | Create a run from query, mode, budgets |
+| `GET /api/runs` | GET | List recent runs for workspace history |
+| `POST /api/plan/preview` | POST | Dry-run route preview without executing |
+| `POST /api/runs` | POST | Create a run from query, mode, files, and budgets |
 | `GET /api/runs/{run_id}` | GET | Current status and final result |
 | `GET /api/runs/{run_id}/events` | GET | SSE stream of execution events |
 | `GET /api/runs/{run_id}/trace` | GET | Sanitized trace + execution receipt |
-| `POST /api/evals/run` | POST | Baseline vs adaptive benchmark |
+| `POST /api/runs/{run_id}/replay` | POST | Route Replay & Proof vs counterfactual baseline |
+| `POST /api/evals/run` | POST | Baseline vs adaptive 100-case benchmark |
 
 ---
 
 ## 🧪 Benchmark Results
 
-Run `POST /api/evals/run` to execute both pipelines on 16 identical cases:
+Run `POST /api/evals/run` to execute both pipelines on 18 identical cases (`evals/datasets/benchmark_v1.jsonl`):
 
 | Metric | Baseline (Fixed) | Adaptive (NeuroRoute) |
 |--------|-----------------|----------------------|
-| Routes | 1 (always strong model) | 4+ (task-specific) |
-| Components | 1 | 4 (calculator, 2 model tiers, retrieval) |
-| Verification | None | Task-specific + confidence |
+| Routes | 1 (always strong model) | 6+ (calculator, retrieval, multimodal, light/strong model, verifier) |
+| Components | 1 | 6 (calculator, 2 model tiers, retrieval, verifier, multimodal) |
+| Verification | None | Task-specific + independent verifier + confidence |
 | Escalation | None | Bounded repair or transparent abstention |
 | Cost/Latency | Not tracked | Measured + labeled estimate/unavailable |
 
@@ -138,7 +141,7 @@ packages/shared_schemas/  # Pydantic models
 evals/datasets/      # Versioned benchmark JSONL (16 cases)
 evals/reports/       # Generated benchmark reports (JSON + markdown)
 apps/web/            # Next.js frontend
-tests/               # 113 pytest tests
+tests/               # 121 pytest tests
 .env.example         # Placeholder env vars
 ```
 
@@ -147,7 +150,7 @@ tests/               # 113 pytest tests
 ## 🧪 Test Suite
 
 ```bash
-# Backend (113 tests)
+# Backend (121 tests)
 pytest -q
 
 # Frontend (type check + build)

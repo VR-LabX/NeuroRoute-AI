@@ -11,7 +11,7 @@ export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:80
 export function formatMs(ms: number | null | undefined): string {
   if (ms == null) return "—";
   if (ms < 1000) return `${ms} ms`;
-  return `${(ms / 1000).toFixed(1)} s`;
+  return `${(ms / 1000).toFixed(2)} s`;
 }
 
 export function formatCost(usd: number | null | undefined): string {
@@ -37,6 +37,9 @@ export function componentLabel(component: string): string {
     "mock-model": "Model (Light)",
     "mock-model-stronger": "Model (Strong)",
     "mock-retrieval": "Retrieval",
+    verifier: "Verifier",
+    "multimodal-processor": "Multimodal",
+    "hf-model": "HF Model",
   };
   return labels[component] || component;
 }
@@ -47,6 +50,9 @@ export function componentIcon(component: string): string {
     "mock-model": "Cpu",
     "mock-model-stronger": "Brain",
     "mock-retrieval": "Search",
+    verifier: "ShieldCheck",
+    "multimodal-processor": "Image",
+    "hf-model": "Sparkles",
   };
   return icons[component] || "Hexagon";
 }
@@ -54,6 +60,7 @@ export function componentIcon(component: string): string {
 export function taskTypeLabel(taskType: string): string {
   const labels: Record<string, string> = {
     arithmetic: "Arithmetic",
+    technical_diagnosis: "Technical Diagnosis",
     document_qa: "Document QA",
     current_facts: "Current Facts",
     general: "General",
@@ -97,9 +104,4 @@ export function confidenceColor(level: string): string {
     insufficient: "text-slate-400",
   };
   return colors[level] || colors.insufficient;
-}
-
-export function formatNumber(n: number | null | undefined): string {
-  if (n == null) return "—";
-  return n.toString();
 }
