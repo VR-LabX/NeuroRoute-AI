@@ -19,9 +19,9 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
   return (
     <div className="space-y-4">
       {/* Confidence & Risk */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 shadow-lg">
+      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs">
         <div className="flex items-center justify-between mb-3">
-          <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider">
+          <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
             Evidence Confidence & Risk
           </h3>
           <div className="flex items-center gap-1.5">
@@ -33,14 +33,14 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
         <div className="space-y-3">
           <div>
             <div className="flex justify-between text-xs mb-1">
-              <span className="text-slate-400">Evidence Score (non-probabilistic)</span>
-              <span className="text-slate-100 font-mono">
+              <span className="text-zinc-500">Evidence Score (non-probabilistic)</span>
+              <span className="text-zinc-950 font-mono">
                 {receipt ? confidenceScore.toFixed(2) : "—"}
               </span>
             </div>
-            <div className="w-full bg-slate-800 h-2 rounded-full overflow-hidden">
+            <div className="w-full bg-zinc-200 h-2 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-indigo-500 to-purple-500 transition-all duration-700"
+                className="h-full bg-zinc-900 transition-all duration-700"
                 style={{ width: `${Math.max(0, Math.min(100, confidenceScore * 100))}%` }}
               />
             </div>
@@ -55,13 +55,13 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
                 {(analysis?.risk ?? "L").charAt(0).toUpperCase()}
               </div>
               <div className="text-xs">
-                <div className="text-slate-400">Risk (≠ Complexity)</div>
-                <div className="font-semibold text-slate-200 capitalize">
+                <div className="text-zinc-500">Risk (≠ Complexity)</div>
+                <div className="font-semibold text-zinc-900 capitalize">
                   {analysis?.risk ?? "—"} / {analysis?.complexity ?? "—"}
                 </div>
               </div>
             </div>
-            <div className="px-2 py-1 rounded bg-slate-800 text-[11px] text-slate-300 border border-slate-700">
+            <div className="px-2 py-1 rounded bg-zinc-100 text-[11px] text-zinc-700 border border-zinc-200">
               Escalations: {escalationRounds}
             </div>
           </div>
@@ -71,13 +71,13 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
       {/* Cost & Latency */}
       <div className="grid grid-cols-2 gap-3">
         <MetricTile
-          icon={<DollarSign className="w-4 h-4 text-emerald-400" />}
+          icon={<DollarSign className="w-4 h-4 text-emerald-600" />}
           title="Cost"
           value={formatCost(receipt?.cost_usd)}
           sub={receipt?.cost_basis ? `${receipt.cost_basis}` : "pending"}
         />
         <MetricTile
-          icon={<Clock className="w-4 h-4 text-blue-400" />}
+          icon={<Clock className="w-4 h-4 text-zinc-700" />}
           title="Latency"
           value={formatMs(receipt?.elapsed_ms)}
           sub="end-to-end"
@@ -85,8 +85,8 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
       </div>
 
       {/* Verification */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 shadow-lg">
-        <h3 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">
+      <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
+        <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider mb-3">
           Verification Checks
         </h3>
         <div className="space-y-2">
@@ -96,17 +96,17 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      v.passed ? "bg-emerald-400" : "bg-rose-400"
+                      v.passed ? "bg-emerald-500" : "bg-rose-500"
                     }`}
                   />
-                  <span className="text-slate-300 truncate">{v.checks.join(", ")}</span>
+                  <span className="text-zinc-700 truncate">{v.checks.join(", ")}</span>
                 </div>
                 <span
                   className={cn(
                     "px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0",
                     v.passed
-                      ? "bg-emerald-500/20 text-emerald-400"
-                      : "bg-rose-500/20 text-rose-400"
+                      ? "bg-emerald-50 text-emerald-700"
+                      : "bg-rose-50 text-rose-700"
                   )}
                 >
                   {v.passed ? "PASS" : "FAIL"}
@@ -114,7 +114,7 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
               </div>
             ))
           ) : (
-            <div className="text-center py-3 text-xs text-slate-500">
+            <div className="text-center py-3 text-xs text-zinc-500">
               No verification checks recorded yet
             </div>
           )}
@@ -122,14 +122,14 @@ export default function MetricsDashboard({ receipt, analysis }: MetricsDashboard
       </div>
 
       {/* Stop Reason */}
-      <div className="rounded-xl border border-slate-800 bg-slate-800/50 p-4">
+      <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-4">
         <div className="flex items-start gap-3">
-          <AlertTriangle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+          <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
           <div>
-            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+            <div className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">
               Stop Reason
             </div>
-            <div className="text-xs font-medium text-slate-200 capitalize mt-0.5">
+            <div className="text-xs font-medium text-zinc-900 capitalize mt-0.5">
               {receipt?.stop_reason?.replace(/_/g, " ") ?? "in progress"}
             </div>
           </div>
@@ -151,15 +151,15 @@ function MetricTile({
   sub: string;
 }) {
   return (
-    <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 shadow-lg">
+    <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs">
       <div className="flex items-center justify-between mb-2">
-        <div className="w-7 h-7 rounded-lg bg-slate-800 flex items-center justify-center">
+        <div className="w-7 h-7 rounded-lg bg-zinc-100 flex items-center justify-center">
           {icon}
         </div>
-        <span className="text-[10px] font-bold text-slate-500 uppercase">{title}</span>
+        <span className="text-[10px] font-bold text-zinc-500 uppercase">{title}</span>
       </div>
-      <div className="text-xl font-bold text-white">{value}</div>
-      <div className="text-[11px] text-slate-400 mt-0.5 capitalize">{sub}</div>
+      <div className="text-xl font-bold text-zinc-950">{value}</div>
+      <div className="text-[11px] text-zinc-500 mt-0.5 capitalize">{sub}</div>
     </div>
   );
 }

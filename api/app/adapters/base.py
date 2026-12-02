@@ -8,7 +8,8 @@ identity, availability, timeout/retry limits, and estimated resource cost).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+import os
+from typing import Any, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +29,7 @@ class ComponentSpec(BaseModel):
     tier: str = "lightweight"
     available: bool = True
     is_mock: bool = False
+    dependencies: List[str] = Field(default_factory=list)
     timeout_ms: int = 10000
     max_retries: int = 2
     estimated_cost_usd: Optional[float] = None
@@ -171,8 +173,44 @@ class AdapterRegistry:
             result.append(self._adapters[name].describe())
         return result
 
+    def get_spec(self, component_id: str) -> Optional[ComponentSpec]:
+        """Return typed ComponentSpec for a component ID if registered."""
+        if component_id == "calculator":
+            return CALCULATOR_SPEC
+        adapter = self._adapters.get(component_id)
+        return adapter.describe() if adapter is not None else None
+
+    def real_model_specs(self) -> List[ComponentSpec]:
+        """Return only non-mock LLM model specs (never count mock adapters as real models)."""
+        return [
+            s
+            for s in self.specs()
+            if s.component_type == "model" and not s.is_mock
+        ]
+
     def __contains__(self, component_name: str) -> bool:
         return component_name in self._adapters
 
 
 registry = AdapterRegistry()
+
+
+def resolve_configured_token_rate(env_keys: Tuple[str, ...]) -> Optional[float]:
+    """Read optional USD-per-1M-tokens price from backend environment variables."""
+    for key in env_keys:
+        raw = os.environ.get(key)
+        if raw:
+            try:
+                val = float(raw)
+                if val >= 0:
+                    return val
+            except ValueError:
+                continue
+    return None
+
+
+def redact_secret(text: str, secret: Optional[str]) -> str:
+    """Scrub a backend credential from any outward-facing error or metadata text."""
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text

@@ -13,6 +13,26 @@ _STOPWORDS = {
     "please", "about", "from", "into", "called",
 }
 
+# Two-sided Student-t critical values for alpha = 0.05 (95% CI) by degrees of freedom
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+    6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+    11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    25: 2.060, 30: 2.042, 40: 2.021, 60: 2.000, 120: 1.980,
+}
+
+
+def _t_critical_95(df: int) -> float:
+    if df <= 1:
+        return 12.706
+    if df in _T_CRIT_95:
+        return _T_CRIT_95[df]
+    for k in sorted(_T_CRIT_95.keys()):
+        if df < k:
+            return _T_CRIT_95[k]
+    return 1.960
+
 
 def percentile(sorted_values: list[float], p: float) -> float | None:
     """Compute the p-th percentile from a sorted list of values."""
@@ -34,41 +54,68 @@ def compute_case_result(
     case_expected: str | None,
     pipeline_output: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compute per-case metrics comparing output to expected answer."""
+    """Compute per-case metrics comparing output to expected answer honestly."""
     output = pipeline_output.get("output")
-    correctness = _check_correctness(case_category, case_expected, output)
+    status = pipeline_output.get("status", "completed")
+    if status == "failed" and case_expected is not None:
+        correctness: str | None = "incorrect"
+        correctness_method = "execution_failed"
+    else:
+        correctness, correctness_method = _check_correctness_with_method(
+            case_category, case_expected, output
+        )
     evidence_support = _check_evidence_support(case_category, pipeline_output)
 
     basis = pipeline_output.get("cost_basis", "unavailable")
     basis_str = str(getattr(basis, "value", basis))
     stop_reason = pipeline_output.get("stop_reason")
     budget_violation = stop_reason in ("budget_exhausted", "max_escalations_reached")
+    provider = pipeline_output.get("provider", "mock")
+    exec_mode = pipeline_output.get("execution_mode")
+    if not exec_mode:
+        if status == "failed":
+            exec_mode = "failed"
+        elif provider == "mock":
+            exec_mode = "mock"
+        elif provider == "deterministic":
+            exec_mode = "deterministic"
+        else:
+            exec_mode = "live"
 
     return {
         "correctness": correctness,
+        "correctness_method": correctness_method,
         "evidence_support": evidence_support,
         "elapsed_ms": pipeline_output.get("elapsed_ms"),
         "cost_usd": pipeline_output.get("cost_usd"),
         "cost_basis": basis_str,
         "model_calls": pipeline_output.get("model_calls", 0),
+        "live_model_calls": pipeline_output.get("live_model_calls", 0),
+        "simulated_model_calls": pipeline_output.get("simulated_model_calls", 0),
+        "tool_executions": pipeline_output.get("tool_executions", 0),
+        "retries": pipeline_output.get("retries", 0),
         "escalated": pipeline_output.get("escalated", False),
         "abstained": pipeline_output.get("abstained", False),
         "verification_passed": pipeline_output.get("verification_passed"),
         "stop_reason": stop_reason,
-        "status": pipeline_output.get("status"),
+        "status": status,
+        "error": pipeline_output.get("error"),
         "confidence_level": pipeline_output.get("confidence_level"),
         "confidence_score": pipeline_output.get("confidence_score"),
-        "provider": pipeline_output.get("provider", "mock"),
+        "provider": provider,
+        "execution_mode": exec_mode,
         "budget_violation": budget_violation,
     }
 
 
-def _check_correctness(
+def _check_correctness_with_method(
     category: str, expected: str | None, output: str | None
-) -> str | None:
-    """Deterministic correctness check applied identically to baseline & adaptive."""
-    if expected is None or output is None:
-        return None
+) -> tuple[str | None, str]:
+    """Deterministic correctness check + recorded evaluation method."""
+    if expected is None:
+        return None, "not_applicable"
+    if output is None:
+        return "incorrect", "missing_output"
 
     expected_clean = expected.strip().lower()
     output_clean = output.strip().lower()
@@ -77,12 +124,12 @@ def _check_correctness(
         try:
             expected_val = float(expected_clean)
             output_val = float(output_clean)
-            return "correct" if expected_val == output_val else "incorrect"
+            return ("correct" if math.isclose(expected_val, output_val, rel_tol=1e-9, abs_tol=1e-9) else "incorrect"), "exact_numeric"
         except (ValueError, TypeError):
-            return "correct" if expected_clean == output_clean else "incorrect"
+            return ("correct" if expected_clean == output_clean else "incorrect"), "exact_string"
 
     if expected_clean in output_clean:
-        return "correct"
+        return "correct", "normalized_substring"
 
     exp_tokens = [
         t for t in re.findall(r"\b\w+\b", expected_clean)
@@ -92,30 +139,49 @@ def _check_correctness(
     if exp_tokens:
         overlap = sum(1 for t in exp_tokens if t in out_tokens) / len(exp_tokens)
         if overlap >= 0.65:
-            return "correct"
+            return "correct", "token_overlap_heuristic"
 
-    return "incorrect"
+    return "incorrect", "token_overlap_heuristic"
+
+
+def _check_correctness(
+    category: str, expected: str | None, output: str | None
+) -> str | None:
+    """Backwards-compatible wrapper returning correctness label only."""
+    label, _ = _check_correctness_with_method(category, expected, output)
+    return label
 
 
 def _check_evidence_support(category: str, output: dict[str, Any]) -> str | None:
-    """Check whether sources were cited for evidence-requiring tasks."""
+    """Check whether retrieved/cited sources actually supported evidence-requiring tasks."""
     if category not in ("document_qa", "current_facts", "technical_diagnosis"):
         return None
 
-    components = output.get("components_used", [])
-    if "mock-retrieval" in components:
+    if output.get("verification_passed") is False or output.get("status") == "failed":
+        return "unsupported"
+
+    has_sources = bool(output.get("sources") or output.get("citations"))
+    if has_sources:
         return "supported"
-    return "unsupported"
+
+    # When sources/citations keys were explicitly supplied as empty, retrieval produced no grounding
+    if "sources" in output or "citations" in output:
+        return "unsupported"
+
+    components = output.get("components_used", [])
+    has_retrieval = any("retrieval" in str(c).lower() for c in components)
+    return "supported" if has_retrieval else "unsupported"
 
 
 def _paired_ci95(diffs: list[float]) -> list[float] | None:
-    """Compute 95% normal confidence interval [low, high] for paired differences."""
+    """Compute paired 95% Student-t confidence interval [low, high] for paired differences."""
     n = len(diffs)
     if n < 2:
         return None
     mean_d = statistics.mean(diffs)
     stdev_d = statistics.stdev(diffs)
-    margin = 1.96 * (stdev_d / math.sqrt(n))
+    t_crit = _t_critical_95(n - 1)
+    margin = t_crit * (stdev_d / math.sqrt(n))
     return [round(mean_d - margin, 6), round(mean_d + margin, 6)]
 
 
@@ -123,16 +189,24 @@ def compute_paired_comparison(
     baseline_results: list[dict[str, Any]],
     adaptive_results: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute paired win/tie/loss counts and 95% confidence intervals."""
+    """Compute paired win/tie/loss counts and Student-t 95% confidence intervals."""
     acc_diffs: list[float] = []
     cost_diffs: list[float] = []
+    latency_diffs: list[float] = []
     wins = 0
     ties = 0
     losses = 0
+    missing_or_failed = 0
 
     for b, a in zip(baseline_results, adaptive_results):
-        b_ok = 1.0 if b.get("correctness") == "correct" else 0.0
-        a_ok = 1.0 if a.get("correctness") == "correct" else 0.0
+        b_corr = b.get("correctness")
+        a_corr = a.get("correctness")
+        if b_corr not in ("correct", "incorrect") or a_corr not in ("correct", "incorrect"):
+            missing_or_failed += 1
+            continue
+
+        b_ok = 1.0 if b_corr == "correct" else 0.0
+        a_ok = 1.0 if a_corr == "correct" else 0.0
         diff = a_ok - b_ok
         acc_diffs.append(diff)
         if diff > 0:
@@ -144,19 +218,69 @@ def compute_paired_comparison(
 
         if b.get("cost_usd") is not None and a.get("cost_usd") is not None:
             cost_diffs.append(float(a["cost_usd"]) - float(b["cost_usd"]))
+        if b.get("elapsed_ms") is not None and a.get("elapsed_ms") is not None:
+            latency_diffs.append(float(a["elapsed_ms"]) - float(b["elapsed_ms"]))
+
+    acc_ci = _paired_ci95(acc_diffs)
+    evaluated_pairs = len(acc_diffs)
+    statistically_significant = bool(
+        acc_ci is not None
+        and evaluated_pairs >= 10
+        and (acc_ci[0] > 0 or acc_ci[1] < 0)
+    )
 
     return {
-        "sample_size": len(acc_diffs),
+        "sample_size": len(baseline_results),
+        "evaluated_pairs": evaluated_pairs,
+        "missing_or_failed_pairs": missing_or_failed,
         "adaptive_wins": wins,
         "ties": ties,
         "losses": losses,
-        "accuracy_delta_ci95": _paired_ci95(acc_diffs),
+        "accuracy_delta_ci95": acc_ci,
         "cost_delta_ci95": _paired_ci95(cost_diffs),
+        "latency_delta_ci95_ms": _paired_ci95(latency_diffs),
+        "ci_method": "paired_student_t_95",
+        "statistically_significant": statistically_significant,
+        "assumptions": (
+            "Paired Student-t 95% confidence interval assumes independent benchmark items; "
+            "statistical significance is only flagged when evaluated_pairs >= 10 and the 95% CI excludes 0."
+        ),
+    }
+
+
+def _mode_bucket_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    count = len(rows)
+    if count == 0:
+        return {
+            "count": 0,
+            "accuracy": None,
+            "mean_latency_ms": None,
+            "metered_mean_cost_usd": None,
+            "estimated_mean_cost_usd": None,
+        }
+    corr = [r["correctness"] for r in rows if r.get("correctness") in ("correct", "incorrect")]
+    lats = [r["elapsed_ms"] for r in rows if r.get("elapsed_ms") is not None]
+    metered_costs = [
+        float(r["cost_usd"])
+        for r in rows
+        if r.get("cost_usd") is not None and r.get("cost_basis") == "metered"
+    ]
+    estimated_costs = [
+        float(r["cost_usd"])
+        for r in rows
+        if r.get("cost_usd") is not None and r.get("cost_basis") != "metered"
+    ]
+    return {
+        "count": count,
+        "accuracy": (sum(1 for c in corr if c == "correct") / len(corr)) if corr else None,
+        "mean_latency_ms": round(statistics.mean(lats), 2) if lats else None,
+        "metered_mean_cost_usd": round(statistics.mean(metered_costs), 6) if metered_costs else None,
+        "estimated_mean_cost_usd": round(statistics.mean(estimated_costs), 6) if estimated_costs else None,
     }
 
 
 def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate per-case results into summary metrics with mock vs live separation."""
+    """Aggregate per-case results into summary metrics with strict live vs mock separation."""
     if not results:
         return {}
 
@@ -165,6 +289,8 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
     )
     costs = [r["cost_usd"] for r in results if r["cost_usd"] is not None]
     model_calls = [r["model_calls"] for r in results if r["model_calls"] is not None]
+    retries = [int(r.get("retries") or 0) for r in results]
+    tool_execs = [int(r.get("tool_executions") or 0) for r in results]
 
     correctness_vals = [r["correctness"] for r in results if r["correctness"] is not None]
     evidence_vals = [r["evidence_support"] for r in results if r["evidence_support"] is not None]
@@ -172,20 +298,31 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(results)
     correct_count = sum(1 for v in correctness_vals if v == "correct")
     incorrect_count = sum(1 for v in correctness_vals if v == "incorrect")
-    abstained_count = sum(1 for r in results if r["abstained"])
-    escalated_count = sum(1 for r in results if r["escalated"])
-    failed_count = sum(1 for r in results if r["status"] == "failed")
+    missing_correctness = total - len(correctness_vals)
+    abstained_count = sum(1 for r in results if r.get("abstained"))
+    escalated_count = sum(1 for r in results if r.get("escalated"))
+    failed_count = sum(1 for r in results if r.get("status") == "failed")
     timeout_count = sum(1 for r in results if r.get("stop_reason") == "global_timeout")
     budget_violations = sum(1 for r in results if r.get("budget_violation"))
     verification_passed_count = sum(
-        1 for r in results if r["verification_passed"] is True
+        1 for r in results if r.get("verification_passed") is True
     )
     verification_total = sum(
-        1 for r in results if r["verification_passed"] is not None
+        1 for r in results if r.get("verification_passed") is not None
     )
 
-    mock_cases = sum(1 for r in results if r.get("provider", "mock") == "mock")
-    live_cases = total - mock_cases
+    live_rows = [r for r in results if r.get("execution_mode") in ("live", "mixed")]
+    det_rows = [r for r in results if r.get("execution_mode") == "deterministic"]
+    mock_rows = [
+        r
+        for r in results
+        if r.get("execution_mode") not in ("live", "mixed", "deterministic", "failed")
+        and r.get("provider", "mock") == "mock"
+    ]
+    # Also include mock-provider deterministic/fallback rows cleanly if execution_mode missing
+    mock_cases = len(mock_rows)
+    live_cases = len(live_rows)
+    det_cases = len(det_rows)
 
     conf_correct = [
         r["confidence_score"]
@@ -202,12 +339,17 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "total_cases": total,
         "correct_count": correct_count,
         "incorrect_count": incorrect_count,
-        "accuracy": correct_count / total if total else 0.0,
+        "missing_correctness_count": missing_correctness,
+        "failure_count": failed_count,
+        "accuracy": correct_count / len(correctness_vals) if correctness_vals else 0.0,
         "abstention_rate": abstained_count / total if total else 0.0,
         "escalation_rate": escalated_count / total if total else 0.0,
         "failure_rate": failed_count / total if total else 0.0,
         "timeout_rate": timeout_count / total if total else 0.0,
         "budget_violation_count": budget_violations,
+        "total_retries": sum(retries),
+        "mean_retries": round(statistics.mean(retries), 3) if retries else 0.0,
+        "total_tool_executions": sum(tool_execs),
         "verification_pass_rate": (
             verification_passed_count / verification_total
             if verification_total
@@ -221,8 +363,15 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_basis_distribution": _distribution(
             [str(getattr(r["cost_basis"], "value", r["cost_basis"])) for r in results]
         ),
+        "execution_mode_distribution": _distribution(
+            [str(r.get("execution_mode", "unknown")) for r in results]
+        ),
         "mock_case_count": mock_cases,
         "live_case_count": live_cases,
+        "deterministic_case_count": det_cases,
+        "live_summary": _mode_bucket_summary(live_rows),
+        "mock_summary": _mode_bucket_summary(mock_rows),
+        "deterministic_summary": _mode_bucket_summary(det_rows),
         "mean_confidence_correct": round(statistics.mean(conf_correct), 3) if conf_correct else None,
         "mean_confidence_incorrect": round(statistics.mean(conf_incorrect), 3) if conf_incorrect else None,
         "evidence_support_rate": _rate(evidence_vals, "supported"),

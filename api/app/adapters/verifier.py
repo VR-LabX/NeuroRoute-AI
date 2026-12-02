@@ -31,6 +31,7 @@ class VerifierAdapter(ModelAdapter):
             tier=self.tier,
             available=True,
             is_mock=False,
+            dependencies=["model_or_retrieval_output"],
             timeout_ms=6000,
             max_retries=1,
             estimated_cost_usd=0.002,

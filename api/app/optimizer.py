@@ -23,9 +23,10 @@ from api.app.evals.dataset import EvalDataset
 from api.app.evals.metrics import aggregate, compute_case_result, percentile
 from api.app.router_enhanced import EnhancedAnalyzer
 
+_EVAL_DIR = os.environ.get("NEUROROUTE_EVAL_DIR", "").strip()
 DEFAULT_HELDOUT_PATH = os.path.join("evals", "datasets", "heldout_v1.jsonl")
-DEFAULT_POLICIES_DIR = os.path.join("evals", "policies")
-DEFAULT_REPORTS_DIR = os.path.join("evals", "reports")
+DEFAULT_POLICIES_DIR = os.path.join(_EVAL_DIR, "policies") if _EVAL_DIR else os.path.join("evals", "policies")
+DEFAULT_REPORTS_DIR = os.path.join(_EVAL_DIR, "reports") if _EVAL_DIR else os.path.join("evals", "reports")
 ACTIVE_POLICY_FILE = os.path.join(DEFAULT_POLICIES_DIR, "active_policy.json")
 
 
@@ -64,8 +65,8 @@ POLICY_CANDIDATES: dict[str, CandidatePolicy] = {
 }
 
 
-def get_active_policy_id(policies_dir: Optional[str] = None) -> str:
-    """Return the currently active policy ID without mutating state."""
+def get_active_policy_config(policies_dir: Optional[str] = None) -> dict[str, Any]:
+    """Return active policy ID and any persisted promoted telemetry guidance."""
     policy_file = os.path.join(policies_dir or DEFAULT_POLICIES_DIR, "active_policy.json")
     if os.path.exists(policy_file):
         try:
@@ -73,10 +74,122 @@ def get_active_policy_id(policies_dir: Optional[str] = None) -> str:
                 data = json.load(f)
             pid = str(data.get("active_policy_id", "v1_incumbent"))
             if pid in POLICY_CANDIDATES:
-                return pid
+                return {
+                    "active_policy_id": pid,
+                    "telemetry_guidance": data.get("telemetry_guidance"),
+                }
         except (OSError, ValueError):
             pass
-    return "v1_incumbent"
+    return {"active_policy_id": "v1_incumbent", "telemetry_guidance": None}
+
+
+def get_active_policy_id(policies_dir: Optional[str] = None) -> str:
+    """Return the currently active policy ID without mutating state."""
+    return str(get_active_policy_config(policies_dir)["active_policy_id"])
+
+
+def derive_telemetry_guidance(telemetry_summary: list[dict[str, Any]]) -> dict[str, Any]:
+    """Derive per-task-type routing guardrails and downgrade eligibility from telemetry."""
+    if not telemetry_summary:
+        return {
+            "telemetry_available": False,
+            "protected_task_types": [],
+            "downgrade_eligible_task_types": [],
+            "recommendations": [],
+        }
+
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for row in telemetry_summary:
+        task_type = str(row.get("task_type") or "general")
+        by_task.setdefault(task_type, []).append(row)
+
+    protected: list[str] = []
+    eligible: list[str] = []
+    recommendations: list[dict[str, Any]] = []
+
+    for task_type, rows in sorted(by_task.items()):
+        total_samples = sum(int(r.get("sample_count") or 0) for r in rows)
+        weighted_acc_num = sum(
+            float(r["accuracy"]) * int(r.get("sample_count") or 0)
+            for r in rows
+            if r.get("accuracy") is not None
+        )
+        weighted_acc_den = sum(
+            int(r.get("sample_count") or 0)
+            for r in rows
+            if r.get("accuracy") is not None
+        )
+        mean_acc = (weighted_acc_num / weighted_acc_den) if weighted_acc_den > 0 else 1.0
+        mean_fail = (
+            sum(float(r.get("failure_rate") or 0.0) * int(r.get("sample_count") or 0) for r in rows)
+            / total_samples
+            if total_samples > 0
+            else 0.0
+        )
+        best_row = max(rows, key=lambda r: float(r.get("utility_score") or 0.0))
+
+        light_rows = [
+            r
+            for r in rows
+            if "stronger" not in str(r.get("route", "")).lower()
+            and "hf-model" not in str(r.get("route", "")).lower()
+        ]
+        strong_rows = [
+            r
+            for r in rows
+            if "stronger" in str(r.get("route", "")).lower()
+            or "hf-model" in str(r.get("route", "")).lower()
+        ]
+        best_light = (
+            max(light_rows, key=lambda r: float(r.get("utility_score") or 0.0))
+            if light_rows
+            else None
+        )
+        best_strong_util = (
+            max(float(r.get("utility_score") or 0.0) for r in strong_rows)
+            if strong_rows
+            else float("-inf")
+        )
+
+        # Protect task types with high empirical failures, low weighted accuracy, or diagnosis sensitivity.
+        if mean_acc < 0.80 or mean_fail > 0.05 or task_type == "technical_diagnosis":
+            protected.append(task_type)
+            action = "protect_full_assurance"
+            reason = (
+                f"Protected based on empirical telemetry (weighted_accuracy={mean_acc:.2f}, failure_rate={mean_fail:.2f})."
+            )
+        elif (
+            total_samples >= 2
+            and best_light is not None
+            and (best_light.get("accuracy") is None or float(best_light["accuracy"]) >= 0.80)
+            and float(best_light.get("utility_score") or 0.0) >= best_strong_util
+        ):
+            eligible.append(task_type)
+            action = "allow_lightweight_downgrade"
+            reason = (
+                f"Lightweight route '{best_light.get('route')}' achieved highest utility ({best_light.get('utility_score')}) across {total_samples} samples."
+            )
+        else:
+            action = "hold_incumbent"
+            reason = f"Retaining incumbent policy for '{task_type}' ({total_samples} samples)."
+
+        recommendations.append(
+            {
+                "task_type": task_type,
+                "action": action,
+                "sample_count": total_samples,
+                "best_route": best_row.get("route"),
+                "best_utility": best_row.get("utility_score"),
+                "reason": reason,
+            }
+        )
+
+    return {
+        "telemetry_available": True,
+        "protected_task_types": protected,
+        "downgrade_eligible_task_types": eligible,
+        "recommendations": recommendations,
+    }
 
 
 def resolve_mode_for_policy(
@@ -85,6 +198,7 @@ def resolve_mode_for_policy(
     requested_mode: str,
     files: Optional[list[dict[str, Any]]] = None,
     analyzer: Optional[EnhancedAnalyzer] = None,
+    telemetry_guidance: Optional[dict[str, Any]] = None,
 ) -> str:
     """Resolve effective execution mode under a candidate or active policy."""
     if not (policy.downgrade_low_risk_high_assurance or policy.prefer_fast_for_low_complexity_general):
@@ -99,6 +213,14 @@ def resolve_mode_for_policy(
     analysis = eng.analyze(query, requested_mode, file_list)
     if analysis.risk != "low" or analysis.clarification_needed or analysis.task_type == "technical_diagnosis":
         return requested_mode
+
+    if telemetry_guidance and telemetry_guidance.get("telemetry_available"):
+        protected = set(telemetry_guidance.get("protected_task_types") or [])
+        eligible = set(telemetry_guidance.get("downgrade_eligible_task_types") or [])
+        if analysis.task_type in protected:
+            return requested_mode
+        if eligible and analysis.task_type not in eligible:
+            return requested_mode
 
     if policy.downgrade_low_risk_high_assurance and requested_mode == "high_assurance":
         return "balanced"
@@ -122,9 +244,16 @@ def resolve_active_policy_mode(
     analyzer: Optional[EnhancedAnalyzer] = None,
 ) -> tuple[str, str]:
     """Return (effective_mode, active_policy_id) using the currently promoted policy."""
-    pid = get_active_policy_id()
+    cfg = get_active_policy_config()
+    pid = str(cfg["active_policy_id"])
     policy = POLICY_CANDIDATES[pid]
-    return resolve_mode_for_policy(policy, query, requested_mode, files, analyzer), pid
+    guidance = cfg.get("telemetry_guidance")
+    return (
+        resolve_mode_for_policy(
+            policy, query, requested_mode, files, analyzer, telemetry_guidance=guidance
+        ),
+        pid,
+    )
 
 
 def get_latest_policy_eval(policies_dir: Optional[str] = None) -> dict[str, Any]:
@@ -272,14 +401,23 @@ class PolicyOptimizer:
         query: str,
         requested_mode: str,
         files: list[dict[str, Any]],
+        telemetry_guidance: Optional[dict[str, Any]] = None,
     ) -> str:
         """Determine the candidate policy's effective execution mode for a case."""
-        return resolve_mode_for_policy(policy, query, requested_mode, files, self._analyzer)
+        return resolve_mode_for_policy(
+            policy,
+            query,
+            requested_mode,
+            files,
+            self._analyzer,
+            telemetry_guidance=telemetry_guidance,
+        )
 
     async def _evaluate_policy_on_dataset(
         self,
         policy: CandidatePolicy,
         dataset: EvalDataset,
+        telemetry_guidance: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Run every case in the held-out dataset under the specified policy."""
         runner = AdaptivePipelineRunner()
@@ -287,7 +425,13 @@ class PolicyOptimizer:
         per_case_records: list[dict[str, Any]] = []
 
         for case in dataset:
-            effective_mode = self._effective_mode(policy, case.query, case.mode, case.files)
+            effective_mode = self._effective_mode(
+                policy,
+                case.query,
+                case.mode,
+                case.files,
+                telemetry_guidance=telemetry_guidance,
+            )
             raw_out = await runner.run(
                 case.query,
                 mode=effective_mode,
@@ -418,12 +562,17 @@ class PolicyOptimizer:
 
         dataset = EvalDataset(self.heldout_path)
         telemetry_summary = self.aggregate_telemetry()
+        telemetry_guidance = derive_telemetry_guidance(telemetry_summary)
 
         incumbent_policy = POLICY_CANDIDATES[incumbent_id]
         candidate_policy = POLICY_CANDIDATES[candidate_id]
 
-        incumbent_eval = await self._evaluate_policy_on_dataset(incumbent_policy, dataset)
-        candidate_eval = await self._evaluate_policy_on_dataset(candidate_policy, dataset)
+        incumbent_eval = await self._evaluate_policy_on_dataset(
+            incumbent_policy, dataset, telemetry_guidance=telemetry_guidance
+        )
+        candidate_eval = await self._evaluate_policy_on_dataset(
+            candidate_policy, dataset, telemetry_guidance=telemetry_guidance
+        )
 
         gates = self.check_promotion_gates(
             incumbent_eval["summary"], candidate_eval["summary"]
@@ -445,6 +594,7 @@ class PolicyOptimizer:
                         "active_policy_id": candidate_id,
                         "policy_version": candidate_policy.version,
                         "promoted_at": datetime.now(timezone.utc).isoformat(),
+                        "telemetry_guidance": telemetry_guidance,
                     },
                     f,
                     indent=2,
@@ -460,6 +610,7 @@ class PolicyOptimizer:
             "incumbent": asdict(incumbent_policy),
             "candidate": asdict(candidate_policy),
             "telemetry_by_task_route": telemetry_summary,
+            "telemetry_guidance": telemetry_guidance,
             "incumbent_summary": incumbent_eval["summary"],
             "candidate_summary": candidate_eval["summary"],
             "promotion_gates": gates,

@@ -9,7 +9,7 @@ from api.app.executor import BoundedExecutor, run_plan
 from api.app.gateway import GatewayError, validate_and_process_files
 from api.app.main import app
 from api.app.planner import plan_run
-from packages.shared_schemas.schemas import Run, RunRequest
+from packages.shared_schemas.schemas import Node, Plan, Run, RunRequest
 
 client = TestClient(app)
 
@@ -531,6 +531,389 @@ def test_paired_benchmark_metrics_and_ci95(tmp_path):
     assert rep["policy_version"]
     assert rep["comparison"]["adaptive_wins"] == 2
     assert "accuracy_delta_ci95" in rep["comparison"]
+
+
+@pytest.mark.asyncio
+async def test_live_hf_with_retrieval_does_not_taint_receipt_as_demo(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from api.app.adapters.hf import HuggingFaceAdapter
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+    monkeypatch.setenv("HF_STRONGER_MODEL", "Qwen/Qwen3.8-27B")
+    hf = HuggingFaceAdapter(name="hf-model", tier="stronger")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "model": "Qwen/Qwen3.8-27B",
+        "choices": [
+            {
+                "message": {
+                    "content": "Neurons transmit action potentials across synapses using neurotransmitters."
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 25, "completion_tokens": 12},
+    }
+
+    plan = Plan(
+        run_id="r_live_ret",
+        nodes=[
+            Node(
+                node_id="ret_1",
+                component_type="retrieval",
+                component="mock-retrieval",
+                input={"query": "neurons synapses"},
+                depends_on=[],
+            ),
+            Node(
+                node_id="hf_1",
+                component_type="model",
+                component="hf-model",
+                input={"prompt": "How do neurons communicate?"},
+                depends_on=["ret_1"],
+            ),
+        ],
+        route=["mock-retrieval", "hf-model"],
+        dependencies={"task_type": "document_qa", "mode": "balanced"},
+    )
+    run = Run(run_id="r_live_ret", mode="balanced")
+
+    with patch("api.app.adapters.hf.httpx.AsyncClient") as mock_client:
+        mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=mock_resp)
+        ex = BoundedExecutor(run, plan)
+        await ex.execute()
+        receipt = ex.build_receipt()
+
+    assert hf.health_check() is True
+    assert receipt.live_model_calls == 1
+    assert receipt.simulated_model_calls == 0
+    assert receipt.execution_mode == "live_hf"
+    assert receipt.verification_outcome == "verified"
+    assert all("DEMO/MOCK" not in lim for lim in receipt.limitations)
+
+
+def test_enhanced_analyzer_downgrades_hf_model_tier_under_constraints(monkeypatch):
+    from api.app.router_enhanced import EnhancedAnalyzer
+
+    analyzer = EnhancedAnalyzer()
+    monkeypatch.setattr(analyzer, "_model_tiers", lambda: ("hf-model-light", "hf-model"))
+
+    # Cost constraint downgrades hf-model ($0.008) -> hf-model-light ($0.001)
+    cost_decision = analyzer.analyze(
+        "What is the dosage of this medication?",
+        mode="high_assurance",
+        max_cost_usd=0.005,
+    )
+    assert cost_decision.feasible is True
+    assert "hf-model-light" in cost_decision.components
+    assert "hf-model" not in cost_decision.components
+
+    # Latency constraint downgrades hf-model (1100ms) -> hf-model-light (350ms)
+    lat_decision = analyzer.analyze(
+        "Explain distributed consensus protocols cleanly.",
+        mode="high_assurance",
+        latency_target_ms=700,
+    )
+    assert lat_decision.feasible is True
+    assert "hf-model-light" in lat_decision.components
+    assert "hf-model" not in lat_decision.components
+
+
+def test_escalation_and_consistency_check_support_huggingface():
+    from api.app.escalation import EscalationController
+    from api.app.verification import Verifier
+    from packages.shared_schemas.schemas import NodeResult
+
+    controller = EscalationController(max_retries=2, max_cost_usd=1.0, current_cost_usd=0.001)
+    plan = Plan(
+        run_id="r_esc_hf",
+        nodes=[
+            Node(
+                node_id="hf_light_1",
+                component_type="model",
+                component="hf-model-light",
+                input={"prompt": "Compare consensus algorithms"},
+                depends_on=[],
+            )
+        ],
+        route=["hf-model-light"],
+        dependencies={"query": "Compare consensus algorithms"},
+    )
+    decision = controller.decide(
+        confidence={"passes_threshold": False, "level": "low"},
+        results={
+            "hf_light_1": {
+                "status": "completed",
+                "provider": "huggingface",
+                "output": {"text": "Preliminary draft"},
+            }
+        },
+        plan=plan,
+        task_type="general",
+    )
+    assert decision["action"] == "escalate"
+    assert any(n.component == "hf-model" for n in decision["additional_nodes"])
+
+    verifier = Verifier()
+    vr_list = verifier.verify(
+        "general",
+        {
+            "hf_1": NodeResult(
+                node_id="hf_1",
+                status="completed",
+                provider="huggingface",
+                output={"text": "Answer A clearly states option one is required."},
+            ),
+            "hf_2": NodeResult(
+                node_id="hf_2",
+                status="completed",
+                provider="huggingface",
+                output={"text": "Answer B completely disagrees with prior output."},
+            ),
+        },
+    )
+    assert any(
+        any(c.name == "consistency" and not c.passed for c in vr.checks)
+        for vr in vr_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_hf_token_pricing_rate_and_health_probe(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from api.app.adapters.hf import HuggingFaceAdapter
+
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+    monkeypatch.setenv("HF_LIGHTWEIGHT_MODEL", "meta-llama/Llama-3.2-3B-Instruct")
+    monkeypatch.setenv("HF_LIGHTWEIGHT_COST_PER_1M_TOKENS", "0.5")
+    adapter = HuggingFaceAdapter(name="hf-model-light", tier="lightweight")
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.json.return_value = {
+        "model": "meta-llama/Llama-3.2-3B-Instruct",
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 1000},
+    }
+    with patch("api.app.adapters.hf.httpx.AsyncClient") as mock_client:
+        mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=ok_resp)
+        res = await adapter.generate({"prompt": "hi"}, {})
+    assert res.cost_usd == 0.001
+    assert res.cost_basis == "estimated"
+    assert res.metadata["pricing_source"] == "configured_env_rate"
+
+    # Health probe with 402 reports provider_error honestly when USE_LIVE_HF=true
+    monkeypatch.setenv("USE_LIVE_HF", "true")
+    monkeypatch.setenv("HF_STRONGER_MODEL", "Qwen/Qwen3.8-27B")
+    HuggingFaceAdapter(name="hf-model", tier="stronger")
+
+    err_resp = MagicMock()
+    err_resp.status_code = 402
+    err_resp.text = "Credits exhausted"
+    with patch("api.app.adapters.hf.httpx.AsyncClient") as mock_client:
+        mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=err_resp)
+        health_resp = client.get("/health?probe=true")
+    assert health_resp.status_code == 200
+    body = health_resp.json()
+    assert body["execution_mode"] == "demo_mock"
+    assert body["adapters"]["hf-model-light"]["mode"] == "provider_error"
+    assert body["adapters"]["hf-model-light"]["probe"]["http_status"] == 402
+
+
+def test_telemetry_guidance_drives_policy_mode_and_generic_evidence_support():
+    from api.app.evals.metrics import _check_evidence_support
+    from api.app.optimizer import (
+        POLICY_CANDIDATES,
+        PolicyOptimizer,
+        derive_telemetry_guidance,
+        resolve_mode_for_policy,
+    )
+
+    optimizer = PolicyOptimizer()
+    telemetry = optimizer.aggregate_telemetry()
+    guidance = derive_telemetry_guidance(telemetry)
+    assert guidance["telemetry_available"] is True
+    assert "general" in guidance["downgrade_eligible_task_types"]
+    assert "technical_diagnosis" in guidance["protected_task_types"]
+
+    # High-failure telemetry explicitly protects task_type from downgrade
+    risky_guidance = derive_telemetry_guidance(
+        [
+            {
+                "task_type": "general",
+                "route": "mock-model",
+                "sample_count": 5,
+                "accuracy": 0.4,
+                "failure_rate": 0.2,
+                "utility_score": 0.1,
+            }
+        ]
+    )
+    assert "general" in risky_guidance["protected_task_types"]
+    cand = POLICY_CANDIDATES["v2_cost_quality_balanced"]
+    assert (
+        resolve_mode_for_policy(
+            cand,
+            "Explain distributed systems",
+            "high_assurance",
+            telemetry_guidance=risky_guidance,
+        )
+        == "high_assurance"
+    )
+    assert (
+        resolve_mode_for_policy(
+            cand,
+            "Explain distributed systems",
+            "high_assurance",
+            telemetry_guidance=guidance,
+        )
+        == "balanced"
+    )
+
+    # Generic retrieval/citation check without hardcoding 'mock-retrieval'
+    assert _check_evidence_support("document_qa", {"components_used": ["pgvector-retrieval", "hf-model"]}) == "supported"
+    assert _check_evidence_support("current_facts", {"components_used": ["hf-model"], "sources": [{"source_id": "s1"}]}) == "supported"
+    assert _check_evidence_support("document_qa", {"components_used": ["hf-model"]}) == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_runs_sqlite_wal_safety(tmp_path):
+    import asyncio
+    from api.app.db import RunStore
+    from packages.shared_schemas.schemas import NodeResult
+
+    db_file = str(tmp_path / "concurrent_test.db")
+    store = RunStore(db_path=db_file)
+
+    async def worker(idx: int) -> None:
+        rid = f"r_conc_{idx}"
+        run = Run(run_id=rid, status="created", mode="fast")
+        await asyncio.to_thread(store.create_run, run)
+        await asyncio.to_thread(
+            store.save_node_result,
+            rid,
+            NodeResult(node_id=f"n_{idx}", status="completed", output={"result": idx}),
+        )
+        await asyncio.to_thread(store.update_run_status, rid, "completed")
+        fetched = await asyncio.to_thread(store.get_run, rid)
+        assert fetched is not None and fetched.status == "completed"
+
+    await asyncio.gather(*(worker(i) for i in range(10)))
+    runs = store.list_runs(limit=20)
+    assert len(runs) == 10
+    store.close()
+
+
+def test_distinct_requests_produce_distinct_valid_graphs_and_fallback():
+    simple_plan = plan_run(RunRequest(query="What is the meaning of life?", mode="fast"), run_id="r_p_simple")
+    arith_plan = plan_run(RunRequest(query="What is 2 + 2 * 3?", mode="fast"), run_id="r_p_arith")
+    arith_no_calc = plan_run(
+        RunRequest(query="What is 2 + 2 * 3?", mode="fast", allowed_tools=["mock-model"]),
+        run_id="r_p_arith_fb",
+    )
+    doc_plan = plan_run(RunRequest(query="What does the document say about neurons?", mode="balanced"), run_id="r_p_doc")
+    risk_plan = plan_run(RunRequest(query="What is the dosage of this medication?", mode="fast"), run_id="r_p_risk")
+
+    assert simple_plan.route == ["mock-model"]
+    assert arith_plan.route == ["calculator"]
+    assert arith_no_calc.route == ["mock-model"]
+    assert doc_plan.route == ["mock-retrieval", "mock-model"]
+    assert risk_plan.route == ["mock-model-stronger", "verifier"]
+
+
+def test_registry_real_vs_mock_and_validator_enforces_availability_and_schema(monkeypatch):
+    from api.app.adapters.base import registry as adapter_registry
+    from api.app.adapters.hf import HuggingFaceAdapter
+    from api.app.validator import GraphValidator, ValidationError
+
+    # Mock adapters must never count as real models
+    assert all(not s.is_mock for s in adapter_registry.real_model_specs())
+    comp_resp = client.get("/api/components")
+    assert comp_resp.status_code == 200
+    assert comp_resp.json()["mock_model_count"] >= 2
+    by_id = {c["component_id"]: c for c in comp_resp.json()["components"]}
+    assert by_id["verifier"]["dependencies"] == ["model_or_retrieval_output"]
+
+    # Unconfigured/unavailable HF adapter is rejected by GraphValidator
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    unavail_hf = HuggingFaceAdapter.__new__(HuggingFaceAdapter)
+    from api.app.adapters.base import ModelAdapter
+    ModelAdapter.__init__(unavail_hf, name="hf-model", tier="stronger")
+    unavail_hf.endpoint = None
+    unavail_hf.model = None
+    unavail_hf.token = None
+    unavail_hf._available = False
+    monkeypatch.setitem(adapter_registry._adapters, "hf-model", unavail_hf)
+    v = GraphValidator()
+    unavailable_plan = Plan(
+        run_id="r_unavail",
+        nodes=[Node(node_id="n1", component_type="model", component="hf-model", input={"prompt": "hi"})],
+        route=["hf-model"],
+    )
+    with pytest.raises(ValidationError, match="unavailable"):
+        v.validate(unavailable_plan)
+
+    # Mismatched component_type and bad input schema rejected
+    bad_type = Plan(
+        run_id="r_bad_type",
+        nodes=[Node(node_id="n1", component_type="model", component="calculator", input={"expression": "1+1"})],
+        route=["calculator"],
+    )
+    with pytest.raises(ValidationError, match="requires component_type"):
+        v.validate(bad_type)
+
+    bad_input = Plan(
+        run_id="r_bad_input",
+        nodes=[Node(node_id="n1", component_type="calculator", component="calculator", input={"expression": 123})],
+        route=["calculator"],
+    )
+    with pytest.raises(ValidationError, match="must be a string"):
+        v.validate(bad_input)
+
+
+@pytest.mark.asyncio
+async def test_budget_exhaustion_abstention_and_confidence_definition():
+    # max_model_calls=1 blocks escalation after simulated low-confidence draft -> abstained / budget_exhausted
+    req = RunRequest(
+        query="[trigger-recovery] Verify NeuroRoute budget bound",
+        mode="balanced",
+        max_model_calls=1,
+    )
+    plan = plan_run(req, run_id="r_b_exhaust")
+    run = Run(run_id="r_b_exhaust", mode="balanced")
+    ex = BoundedExecutor(run, plan)
+    await ex.execute()
+    receipt = ex.build_receipt()
+    assert receipt.stop_reason == "budget_exhausted"
+    assert receipt.validation_status == "abstained"
+    assert receipt.verification_outcome == "abstained"
+    assert receipt.evidence[0]["confidence_score_definition"]
+
+    # 0-node plan abstains cleanly with abstained_no_route
+    empty_plan = Plan(run_id="r_no_route", nodes=[], route=[], dependencies={"task_type": "general", "mode": "balanced"})
+    ex2 = BoundedExecutor(Run(run_id="r_no_route", mode="balanced"), empty_plan)
+    await ex2.execute()
+    r2 = ex2.build_receipt()
+    assert r2.stop_reason == "abstained_no_route"
+    assert r2.validation_status == "abstained"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_modality_sets_unsupported_verification_outcome():
+    req = RunRequest(
+        query="Transcribe this audio recording",
+        mode="balanced",
+        files=[{"filename": "note.mp3", "mime_type": "audio/mpeg", "size": 4096}],
+    )
+    plan = plan_run(req, run_id="r_unsup_mm")
+    run = Run(run_id="r_unsup_mm", mode="balanced")
+    ex = BoundedExecutor(run, plan)
+    await ex.execute()
+    receipt = ex.build_receipt()
+    assert "multimodal-processor" in receipt.route
+    assert receipt.verification_outcome == "unsupported"
+    assert any("vision/speech-to-text" in lim.lower() for lim in receipt.limitations)
 
 
 

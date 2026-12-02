@@ -134,10 +134,24 @@ class BoundedExecutor:
                     if isinstance(src, dict) and src.get("source_id") not in existing_ids:
                         sources.append(src)
                         existing_ids.add(src.get("source_id"))
-            if "multimodal_context" in dep_out:
-                multimodal_ctx = dep_out["multimodal_context"]
+            if "multimodal_context" in dep_out and isinstance(dep_out["multimodal_context"], dict):
+                incoming_mm = dep_out["multimodal_context"]
+                if not isinstance(multimodal_ctx, dict):
+                    multimodal_ctx = dict(incoming_mm)
+                else:
+                    merged_files = list(multimodal_ctx.get("inspected_files") or []) + list(
+                        incoming_mm.get("inspected_files") or []
+                    )
+                    summaries = [s for s in (multimodal_ctx.get("summary"), incoming_mm.get("summary")) if s]
+                    multimodal_ctx = {
+                        **multimodal_ctx,
+                        **incoming_mm,
+                        "inspected_files": merged_files,
+                        "media_count": len(merged_files),
+                        "summary": "; ".join(summaries),
+                    }
             if (
-                dep_res.provider in ("mock", "huggingface")
+                dep_res.provider in ("mock", "huggingface", "gemini")
                 and "text" in dep_out
                 and "passages_retrieved" not in dep_out
             ):
@@ -239,8 +253,12 @@ class BoundedExecutor:
                     node.node_id,
                     {
                         "component": node.component,
+                        "component_type": node.component_type,
+                        "model": result.output.get("model") if isinstance(result.output, dict) else None,
+                        "depends_on": node.depends_on,
                         "duration_ms": result.duration_ms,
                         "attempt": attempt + 1,
+                        "retries": attempt,
                         "cost_usd": result.cost_usd,
                         "provider": result.provider,
                     },
@@ -609,6 +627,18 @@ class BoundedExecutor:
             )
 
             new_nodes = decision["additional_nodes"]
+            has_replacement_model = any(n.component_type == "model" for n in new_nodes)
+            superseded_model_ids = (
+                {
+                    n.node_id
+                    for n in self.plan.nodes
+                    if n.component_type == "model"
+                    and self.results.get(n.node_id)
+                    and self.results[n.node_id].status == "completed"
+                }
+                if has_replacement_model
+                else set()
+            )
             self.plan.nodes.extend(new_nodes)
             self.plan.route.extend([n.component for n in new_nodes])
             self.plan.max_nodes = min(
@@ -625,7 +655,8 @@ class BoundedExecutor:
                 node_results={
                     nid: res
                     for nid, res in self.results.items()
-                    if not (isinstance(res.output, dict) and res.output.get("simulated_low_confidence"))
+                    if nid not in superseded_model_ids
+                    and not (isinstance(res.output, dict) and res.output.get("simulated_low_confidence"))
                 },
                 plan_dependencies=plan_deps,
             )
@@ -757,6 +788,7 @@ class BoundedExecutor:
             validation_status = "abstained"
         elif self._stop_reason in (
             "provider_credits_exhausted",
+            "provider_rate_limited",
             "provider_auth_failed",
             "provider_unavailable",
         ):
@@ -772,12 +804,6 @@ class BoundedExecutor:
         ]
         model_calls = sum(
             1
-            for n in plan.nodes
-            if n.component_type == "model"
-            and self.results.get(n.node_id)
-            and self.results[n.node_id].status == "completed"
-        ) if False else sum(
-            1
             for n in self.plan.nodes
             if n.component_type == "model"
             and self.results.get(n.node_id)
@@ -792,13 +818,31 @@ class BoundedExecutor:
             and self.results[n.node_id].provider != "mock"
         )
         simulated_model_calls = model_calls - live_model_calls
-        uses_mock = any(
-            r.provider == "mock"
-            for r in self.results.values()
-            if r.status == "completed"
+        tool_executions = sum(
+            1
+            for n in self.plan.nodes
+            if n.component_type in ("calculator", "retrieval", "multimodal", "verifier")
+            and self.results.get(n.node_id)
+            and self.results[n.node_id].status == "completed"
+        )
+        uses_mock = simulated_model_calls > 0 or (
+            live_model_calls == 0
+            and any(
+                r.provider == "mock"
+                for r in self.results.values()
+                if r.status == "completed"
+            )
         )
         verification = self.plan.dependencies.get("verification", [])
         citations = self._extract_sources(self.results)
+
+        has_unsupported_multimodal = any(
+            isinstance(r.output, dict)
+            and isinstance(r.output.get("multimodal_context"), dict)
+            and r.output["multimodal_context"].get("semantic_vision_audio_supported") is False
+            for r in self.results.values()
+            if r.status == "completed"
+        )
 
         # Distinct verification outcome classification (§5)
         task_type = self.plan.dependencies.get("task_type", "general")
@@ -810,6 +854,8 @@ class BoundedExecutor:
             verification_outcome = "abstained"
         elif any_failed or (verification and any(not v.get("passed", True) for v in verification)):
             verification_outcome = "failed"
+        elif has_unsupported_multimodal and not citations:
+            verification_outcome = "unsupported"
         elif uses_mock and task_type != "arithmetic":
             # Mock execution never claims real model inference or independent verification
             verification_outcome = "demo"
@@ -879,13 +925,21 @@ class BoundedExecutor:
             r.provider == "huggingface" and r.status == "completed"
             for r in self.results.values()
         )
-        has_mock = any(r.provider == "mock" for r in self.results.values())
+        has_live_gemini = any(
+            r.provider == "gemini" and r.status == "completed"
+            for r in self.results.values()
+        )
+        has_mock_llm = simulated_model_calls > 0
         has_det = any(r.provider == "deterministic" for r in self.results.values())
-        if has_live_hf and not has_mock:
+        if has_live_gemini and not has_mock_llm:
+            execution_mode = "live_gemini"
+        elif has_live_hf and not has_mock_llm:
             execution_mode = "live_hf"
+        elif any(r.provider == "gemini" and r.status == "failed" for r in self.results.values()):
+            execution_mode = "live_gemini_error"
         elif any(r.provider == "huggingface" and r.status == "failed" for r in self.results.values()):
             execution_mode = "live_hf_error"
-        elif has_mock:
+        elif has_mock_llm or any(r.provider == "mock" for r in self.results.values()):
             execution_mode = "demo_mock"
         elif has_det:
             execution_mode = "deterministic"
@@ -926,6 +980,7 @@ class BoundedExecutor:
             model_calls=model_calls,
             live_model_calls=live_model_calls,
             simulated_model_calls=simulated_model_calls,
+            tool_executions=tool_executions,
             retry_count=self._retry_count,
             validation_status=validation_status,
             verification_outcome=verification_outcome,
@@ -941,6 +996,7 @@ class BoundedExecutor:
                 {
                     "confidence_level": confidence.get("level"),
                     "confidence_score": confidence.get("score"),
+                    "confidence_score_definition": confidence.get("score_definition"),
                     "confidence_evidence": confidence.get("evidence", []),
                     "escalation_action": escalation.get("action"),
                     "escalation_reason": escalation.get("reason"),

@@ -5,6 +5,7 @@ import {
   ReactFlowProvider,
   Controls,
   Background,
+  BackgroundVariant,
   Handle,
   Position,
   useReactFlow,
@@ -44,6 +45,8 @@ const COMP_EMOJI: Record<string, string> = {
   calculator: "🧮",
   "mock-model": "⚡",
   "mock-model-stronger": "🧠",
+  "gemini-model-light": "✦",
+  "gemini-model": "✦",
   "mock-retrieval": "🔍",
   verifier: "🛡️",
   "multimodal-processor": "🖼️",
@@ -70,61 +73,63 @@ function ExecutionNode({
   };
 }) {
   const statusStyles: Record<string, string> = {
-    completed: "bg-emerald-950/75 text-emerald-200 border-emerald-500/50 shadow-[0_0_16px_rgba(16,185,129,0.2)]",
-    failed: "bg-rose-950/75 text-rose-200 border-rose-500/50",
-    running: "bg-blue-950/75 text-blue-200 border-blue-500/60 animate-pulse shadow-[0_0_16px_rgba(59,130,246,0.3)]",
-    pending: "bg-slate-900 text-slate-200 border-slate-600/70",
-    skipped: "bg-amber-950/75 text-amber-200 border-amber-500/50",
-    retrying: "bg-orange-950/75 text-orange-200 border-orange-500/50 animate-pulse",
-    cancelled: "bg-slate-900 text-slate-400 border-slate-600/70",
+    completed: "bg-white text-zinc-950 border-emerald-300 shadow-xs",
+    failed: "bg-rose-50 text-rose-900 border-rose-300",
+    running: "bg-white text-zinc-950 border-zinc-900 animate-pulse motion-reduce:animate-none shadow-sm",
+    pending: "bg-zinc-50 text-zinc-700 border-zinc-200",
+    skipped: "bg-amber-50 text-amber-900 border-amber-300",
+    retrying: "bg-amber-50 text-amber-900 border-amber-400 animate-pulse motion-reduce:animate-none",
+    cancelled: "bg-zinc-100 text-zinc-500 border-zinc-300",
+    unsupported: "bg-zinc-100 text-zinc-700 border-zinc-300",
   };
 
   const dotStyles: Record<string, string> = {
-    completed: "bg-emerald-400",
-    running: "bg-blue-400",
-    failed: "bg-rose-400",
-    retrying: "bg-orange-400",
-    skipped: "bg-amber-400",
-    cancelled: "bg-slate-400",
-    pending: "bg-slate-500",
+    completed: "bg-emerald-500",
+    running: "bg-zinc-900",
+    failed: "bg-rose-500",
+    retrying: "bg-amber-500",
+    skipped: "bg-amber-500",
+    cancelled: "bg-zinc-400",
+    unsupported: "bg-zinc-500",
+    pending: "bg-zinc-300",
   };
 
   return (
     <div
       className={cn(
-        "w-[220px] min-h-[96px] rounded-2xl border p-3.5 shadow-xl flex flex-col justify-between gap-1.5 transition-all duration-200 cursor-pointer select-none",
+        "w-[220px] min-h-[96px] rounded-2xl border p-3.5 shadow-xs flex flex-col justify-between gap-1.5 transition-all duration-200 cursor-pointer select-none",
         statusStyles[data.status] ?? statusStyles.pending,
-        data.selected && "ring-2 ring-indigo-400 ring-offset-2 ring-offset-slate-950"
+        data.selected && "ring-2 ring-zinc-900 ring-offset-2 ring-offset-zinc-50"
       )}
     >
-      <Handle type="target" position={Position.Left} className="!bg-slate-400 !w-2 !h-2" />
+      <Handle type="target" position={Position.Left} className="!bg-zinc-400 !w-2 !h-2" />
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-sm shrink-0">{COMP_EMOJI[data.component] ?? "⚙️"}</span>
-          <span className="text-xs font-bold text-slate-100 truncate">{data.label}</span>
+          <span className="text-xs font-bold text-zinc-950 truncate">{data.label}</span>
         </div>
         <span
           className={cn(
             "w-2 h-2 rounded-full shrink-0",
-            dotStyles[data.status] ?? "bg-slate-500"
+            dotStyles[data.status] ?? "bg-zinc-400"
           )}
         />
       </div>
-      <div className="text-[10px] text-slate-400 capitalize flex items-center justify-between gap-1">
+      <div className="text-[10px] text-zinc-500 capitalize flex items-center justify-between gap-1">
         <span className="truncate">{data.sublabel}</span>
-        <span className="font-mono text-[9px] text-slate-500 shrink-0">{data.provider}</span>
+        <span className="font-mono text-[9px] text-zinc-500 shrink-0">{data.provider}</span>
       </div>
       <div className="mt-1 flex items-center justify-between">
-        <span className="px-2 py-0.5 rounded bg-black/35 text-[10px] font-semibold capitalize">
+        <span className="px-2 py-0.5 rounded bg-zinc-100 border border-zinc-200 text-zinc-800 text-[10px] font-semibold capitalize">
           {data.status}
         </span>
-        <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-300">
+        <div className="flex items-center gap-1.5 text-[10px] font-mono text-zinc-600">
           <span>{data.duration}</span>
-          <span className="text-slate-500">•</span>
+          <span className="text-zinc-400">•</span>
           <span>{data.cost}</span>
         </div>
       </div>
-      <Handle type="source" position={Position.Right} className="!bg-indigo-400 !w-2 !h-2" />
+      <Handle type="source" position={Position.Right} className="!bg-zinc-900 !w-2 !h-2" />
     </div>
   );
 }
@@ -193,25 +198,32 @@ function ExecutionGraphInner({
       };
     });
 
-    const nodeIds = new Set(nodes.map((n) => n.id));
+    const nodeById = new Map(nodes.map((n) => [n.id, n]));
     const computedEdges: Edge[] = edges
-      .filter((e) => nodeIds.has(e.source) && nodeIds.has(e.target))
-      .map((e) => ({
-        id: `e-${e.source}-${e.target}`,
-        source: e.source,
-        target: e.target,
-        type: "smoothstep",
-        animated: true,
-        markerEnd: { type: MarkerType.ArrowClosed, height: 14, width: 14, color: "#818cf8" },
-        style: { stroke: "#818cf8", strokeWidth: 2 },
-      }));
+      .filter((e) => nodeById.has(e.source) && nodeById.has(e.target))
+      .map((e) => {
+        const tgtStatus = nodeById.get(e.target)?.status;
+        const srcStatus = nodeById.get(e.source)?.status;
+        const isActive = tgtStatus === "running" || tgtStatus === "retrying" || srcStatus === "running";
+        const isDone = tgtStatus === "completed" && srcStatus === "completed";
+        const stroke = isActive ? "#18181b" : isDone ? "#059669" : "#71717a";
+        return {
+          id: `e-${e.source}-${e.target}`,
+          source: e.source,
+          target: e.target,
+          type: "smoothstep",
+          animated: isActive,
+          markerEnd: { type: MarkerType.ArrowClosed, height: 14, width: 14, color: stroke },
+          style: { stroke, strokeWidth: isActive ? 2 : 1.5 },
+        };
+      });
 
     return { flowNodes: computedNodes, flowEdges: computedEdges };
   }, [nodes, edges, selectedNodeId]);
 
   if (nodes.length === 0) {
     return (
-      <div className="h-[360px] w-full flex items-center justify-center bg-slate-950/60 text-xs text-slate-400">
+      <div className="h-[360px] w-full flex items-center justify-center bg-zinc-50 text-xs text-zinc-500">
         No execution graph events recorded yet.
       </div>
     );
@@ -219,7 +231,7 @@ function ExecutionGraphInner({
 
   return (
     <div className="flex flex-col">
-      <div style={{ width: "100%", height: 400 }} className="relative bg-slate-950/60">
+      <div style={{ width: "100%", height: 400 }} className="relative bg-zinc-50">
         <ReactFlow
           nodes={flowNodes}
           edges={flowEdges}
@@ -234,12 +246,12 @@ function ExecutionGraphInner({
         >
           <FitViewHelper nodeCount={flowNodes.length} />
           <Controls position="top-right" />
-          <Background gap={18} color="#1e293b" />
+          <Background variant={BackgroundVariant.Dots} gap={18} size={1.25} color="#a1a1aa" />
         </ReactFlow>
       </div>
 
       {/* Synchronized Stage Summary Strip */}
-      <div className="px-4 py-2.5 border-t border-slate-800 bg-slate-950/80 flex flex-wrap items-center gap-2">
+      <div className="px-4 py-2.5 border-t border-zinc-200 bg-white flex flex-wrap items-center gap-2">
         {nodes.map((n, idx) => (
           <button
             key={n.id}
@@ -248,22 +260,22 @@ function ExecutionGraphInner({
             className={cn(
               "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-colors",
               selectedNodeId === n.id
-                ? "border-indigo-400 bg-indigo-500/20 text-white"
-                : "border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700"
+                ? "border-zinc-900 bg-zinc-900 text-white"
+                : "border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-zinc-300"
             )}
           >
             <span
               className={cn(
                 "w-1.5 h-1.5 rounded-full",
                 n.status === "completed"
-                  ? "bg-emerald-400"
+                  ? "bg-emerald-500"
                   : n.status === "failed"
-                  ? "bg-rose-400"
+                  ? "bg-rose-500"
                   : n.status === "running"
-                  ? "bg-blue-400 animate-pulse"
+                  ? "bg-zinc-900 animate-pulse motion-reduce:animate-none"
                   : n.status === "skipped"
-                  ? "bg-amber-400"
-                  : "bg-slate-500"
+                  ? "bg-amber-500"
+                  : "bg-zinc-400"
               )}
             />
             <span className="font-medium">

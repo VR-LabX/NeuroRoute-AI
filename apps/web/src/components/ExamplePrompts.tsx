@@ -36,11 +36,11 @@ export default function ExamplePrompts({ onSelect }: ExamplePromptsProps) {
         <button
           key={ex.label}
           onClick={() => handleSelect(ex.text)}
-          className="flex items-center gap-2 px-3 py-2 text-sm rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 transition-colors"
+          className="flex items-center gap-2 px-3 py-2 text-sm rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 hover:border-zinc-300 transition-colors"
         >
           <div>
-            <div className="font-medium text-slate-700">{ex.label}</div>
-            <div className="text-[10px] text-slate-500">{ex.hint}</div>
+            <div className="font-medium text-zinc-800">{ex.label}</div>
+            <div className="text-[10px] text-zinc-500">{ex.hint}</div>
           </div>
         </button>
       ))}

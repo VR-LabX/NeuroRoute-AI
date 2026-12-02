@@ -40,7 +40,8 @@ Input + Optional Files + Mode/Budgets
 | `mock-model` | Lightweight LLM | Fast reasoning & passage-grounded synthesis | Estimated (`$0.0008`) |
 | `mock-model-stronger` | Stronger LLM | High-risk, complex, and escalated synthesis | Estimated (`$0.0100`) |
 | `verifier` | Independent Verifier | Grounding, safety policy, and consistency gate | Estimated (`$0.0020`) |
-| `hf-model` | Optional HF Provider | Swappable Hugging Face Inference adapter (`HF_TOKEN` backend-only) | Unavailable until metered |
+| `hf-model` / `hf-model-light` | Optional HF Provider | Swappable Hugging Face Inference adapters (`HF_TOKEN` backend-only) | Unavailable until metered/rated |
+| `gemini-model` / `gemini-model-light` | Optional Gemini Provider | Swappable Google Gemini REST API adapters (`GEMINI_API_KEY` backend-only) | Unavailable until rated |
 
 ## Component Registry & Self-Optimization Workflow
 

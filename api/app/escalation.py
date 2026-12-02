@@ -68,7 +68,7 @@ class EscalationController:
             (
                 r
                 for r in results.values()
-                if r.get("provider") == "huggingface"
+                if r.get("provider") in ("huggingface", "gemini")
                 and r.get("status") == "failed"
                 and isinstance(r.get("output"), dict)
                 and r.get("output", {}).get("retryable") is False
@@ -80,7 +80,11 @@ class EscalationController:
             stop = (
                 "provider_credits_exhausted"
                 if http_status == 402
-                else ("provider_auth_failed" if http_status in (401, 403) else "provider_unavailable")
+                else (
+                    "provider_rate_limited"
+                    if http_status == 429
+                    else ("provider_auth_failed" if http_status in (401, 403) else "provider_unavailable")
+                )
             )
             return {
                 "action": "abstain",
@@ -90,7 +94,7 @@ class EscalationController:
             }
 
         has_model = any(
-            r.get("provider") in ("mock", "huggingface")
+            r.get("provider") in ("mock", "huggingface", "gemini")
             and r.get("status") == "completed"
             and isinstance(r.get("output"), dict)
             and r.get("output", {}).get("text")
@@ -105,6 +109,7 @@ class EscalationController:
         query = deps.get("query", "")
         uploaded_docs = deps.get("uploaded_docs", [])
         allowed_tools = deps.get("allowed_tools")
+        strong_comp = self._strong_model_component(plan)
 
         if any_failed and task_type == "arithmetic":
             return {
@@ -115,19 +120,18 @@ class EscalationController:
             }
 
         if task_type == "document_qa" and not has_retrieval:
-            if not allowed_tools or ("mock-retrieval" in allowed_tools and "mock-model-stronger" in allowed_tools):
+            if not allowed_tools or ("mock-retrieval" in allowed_tools and strong_comp in allowed_tools):
                 self.escalation_count += 1
                 return {
                     "action": "escalate",
-                    "reason": "document question lacks retrieval; adding retrieval + stronger model",
+                    "reason": f"document question lacks retrieval; adding retrieval + {strong_comp}",
                     "additional_nodes": self._build_retrieval_model_nodes(
-                        plan, query=query, uploaded_docs=uploaded_docs
+                        plan, query=query, uploaded_docs=uploaded_docs, strong_component=strong_comp
                     ),
                     "stop_reason": "escalation_retrieval",
                 }
 
         if task_type in ("general", "current_facts") and not has_model:
-            strong_comp = "hf-model" if any(n.component == "hf-model-light" for n in plan.nodes) else "mock-model-stronger"
             if not allowed_tools or strong_comp in allowed_tools:
                 self.escalation_count += 1
                 return {
@@ -140,18 +144,21 @@ class EscalationController:
         if confidence.get("level") in ("low", "insufficient") and has_model:
             # Escalate to stronger model + verifier if stronger hasn't run yet, else verifier
             already_stronger = any(
-                n.component == "mock-model-stronger" for n in plan.nodes
+                n.component in ("mock-model-stronger", "hf-model", "gemini-model") for n in plan.nodes
             )
             already_verifier = any(
                 n.component == "verifier" for n in plan.nodes
             )
-            if not already_stronger and (not allowed_tools or "mock-model-stronger" in allowed_tools):
+            if not already_stronger and (not allowed_tools or strong_comp in allowed_tools):
                 self.escalation_count += 1
                 return {
                     "action": "escalate",
-                    "reason": "low confidence or failed evidence check; escalating to stronger model + verifier",
+                    "reason": f"low confidence or failed evidence check; escalating to {strong_comp} + verifier",
                     "additional_nodes": self._build_stronger_and_verifier_nodes(
-                        plan, query=query, include_verifier=(not allowed_tools or "verifier" in allowed_tools)
+                        plan,
+                        query=query,
+                        include_verifier=(not allowed_tools or "verifier" in allowed_tools),
+                        strong_component=strong_comp,
                     ),
                     "stop_reason": "escalation_stronger_model",
                 }
@@ -172,8 +179,37 @@ class EscalationController:
             "stop_reason": "abstained_insufficient_evidence",
         }
 
+    @staticmethod
+    def _strong_model_component(plan: Plan) -> str:
+        """Use active live stronger model for escalation when HF or Gemini is enabled."""
+        import os
+
+        if any(n.component.startswith("gemini-model") for n in plan.nodes):
+            return "gemini-model"
+        if any(n.component.startswith("hf-model") for n in plan.nodes):
+            return "hf-model"
+        from api.app.config import get_settings
+
+        cfg = get_settings()
+        if cfg.app_env == "production" or not os.environ.get("PYTEST_CURRENT_TEST"):
+            from api.app.adapters.base import registry as adapter_registry
+
+            if cfg.use_live_gemini:
+                g_strong = adapter_registry.get("gemini-model")
+                if g_strong and g_strong.health_check():
+                    return "gemini-model"
+            if cfg.use_live_hf:
+                hf_strong = adapter_registry.get("hf-model")
+                if hf_strong and hf_strong.health_check():
+                    return "hf-model"
+        return "mock-model-stronger"
+
     def _build_retrieval_model_nodes(
-        self, plan: Plan, query: str = "", uploaded_docs: Optional[List[Dict[str, Any]]] = None
+        self,
+        plan: Plan,
+        query: str = "",
+        uploaded_docs: Optional[List[Dict[str, Any]]] = None,
+        strong_component: str = "mock-model-stronger",
     ) -> List[Node]:
         """Build retrieval + stronger model nodes for escalation."""
         existing_ids = {n.node_id for n in plan.nodes}
@@ -202,7 +238,7 @@ class EscalationController:
             Node(
                 node_id=model_id,
                 component_type="model",
-                component="mock-model-stronger",
+                component=strong_component,
                 input={"prompt": query, "sources": [], "node_id": model_id},
                 depends_on=[retrieval_id],
                 timeout_ms=10000,
@@ -233,10 +269,15 @@ class EscalationController:
         ]
 
     def _build_stronger_and_verifier_nodes(
-        self, plan: Plan, query: str = "", include_verifier: bool = True
+        self,
+        plan: Plan,
+        query: str = "",
+        include_verifier: bool = True,
+        strong_component: Optional[str] = None,
     ) -> List[Node]:
         existing_ids = {n.node_id for n in plan.nodes}
         new_nodes: List[Node] = []
+        chosen_strong = strong_component or self._strong_model_component(plan)
 
         # Link to existing retrieval/multimodal nodes if present so evidence is preserved
         upstream_deps = [
@@ -251,7 +292,7 @@ class EscalationController:
             Node(
                 node_id=model_id,
                 component_type="model",
-                component="mock-model-stronger",
+                component=chosen_strong,
                 input={"prompt": query, "sources": [], "node_id": model_id},
                 depends_on=upstream_deps,
                 timeout_ms=10000,

@@ -176,6 +176,7 @@ class Receipt(BaseModel):
     model_calls: int = 0
     live_model_calls: int = 0
     simulated_model_calls: int = 0
+    tool_executions: int = 0
     retry_count: int = 0
     validation_status: str
     verification_outcome: str = "unverified"

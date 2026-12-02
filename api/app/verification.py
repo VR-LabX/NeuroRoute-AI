@@ -138,8 +138,9 @@ class Verifier:
             checks.append(grounding_check)
             evidence.append({"check": "document_grounding", "passed": grounding_check.passed})
 
-        # Consistency check across nodes (if multiple model outputs exist)
-        if provider == "mock":
+        # Consistency check across model outputs (never treat raw retrieval passages as conflicting answers)
+        is_retrieval_node = isinstance(output, dict) and "passages_retrieved" in output
+        if provider in ("mock", "huggingface", "gemini") and not is_retrieval_node:
             consistency_check = self._consistency_check(node_id, output, all_results)
             checks.append(consistency_check)
             evidence.append({"check": "consistency", "passed": consistency_check.passed})
@@ -163,7 +164,7 @@ class Verifier:
         if provider == "deterministic":
             passed = "result" in output and "expression" in output
             reason = None if passed else "missing 'result' or 'expression' in calculator output"
-        elif provider in ("mock", "verifier", "multimodal", "huggingface"):
+        elif provider in ("mock", "verifier", "multimodal", "huggingface", "gemini"):
             passed = isinstance(output, dict) and "text" in output
             reason = None if passed else "missing 'text' in model output"
         else:
@@ -252,8 +253,12 @@ class Verifier:
         grounded = False
         for p in passages:
             snippet = p.get("snippet", "").lower()
-            keywords = [w for w in re.findall(r"\b\w+\b", snippet) if len(w) > 3]
-            if keywords and any(k in answer_lower for k in keywords[:5]):
+            keywords = [
+                w
+                for w in re.findall(r"\b\w+\b", snippet)
+                if len(w) > 3 and w not in {"that", "this", "with", "from", "have", "were", "what", "when", "into"}
+            ]
+            if keywords and any(k in answer_lower for k in keywords):
                 grounded = True
                 break
 
@@ -270,25 +275,13 @@ class Verifier:
         model_outputs = [
             (nid, r.output)
             for nid, r in all_results.items()
-            if r.provider == "mock"
+            if r.provider in ("mock", "huggingface", "gemini")
             and r.output
             and nid != node_id
-            and not isinstance(r.output, dict) or (
-                isinstance(r.output, dict)
-                and "passages" not in r.output
-                and not r.output.get("simulated_low_confidence")
-                and not r.output.get("recovered")
-            )
-            if r.provider == "mock" and r.output and nid != node_id
-        ]
-        # Filter out raw retrieval nodes (which have passages_retrieved) and escalated recovery nodes
-        model_outputs = [
-            (nid, out)
-            for nid, out in model_outputs
-            if isinstance(out, dict)
-            and "passages_retrieved" not in out
-            and not out.get("simulated_low_confidence")
-            and not out.get("recovered")
+            and isinstance(r.output, dict)
+            and "passages_retrieved" not in r.output
+            and not r.output.get("simulated_low_confidence")
+            and not r.output.get("recovered")
         ]
 
         if not model_outputs:

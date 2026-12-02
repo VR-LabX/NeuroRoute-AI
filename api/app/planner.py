@@ -173,7 +173,17 @@ def plan_run(
             )
 
         model_comps = [
-            c for c in components if c in ("mock-model", "mock-model-stronger", "hf-model", "hf-model-light")
+            c
+            for c in components
+            if c
+            in (
+                "mock-model",
+                "mock-model-stronger",
+                "hf-model",
+                "hf-model-light",
+                "gemini-model",
+                "gemini-model-light",
+            )
         ]
         last_model_id: Optional[str] = None
         for model_comp in model_comps:
@@ -196,7 +206,7 @@ def plan_run(
                 node_reasons[m_node.node_id] = (
                     "Input ambiguity is high; lightweight model requests clarification instead of guessing."
                 )
-            elif model_comp in ("mock-model-stronger", "hf-model"):
+            elif model_comp in ("mock-model-stronger", "hf-model", "gemini-model"):
                 node_reasons[m_node.node_id] = (
                     f"Stronger tier ({model_comp}) selected for {mode} assurance (complexity={complexity}, risk={risk})."
                 )

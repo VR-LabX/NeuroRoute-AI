@@ -108,6 +108,11 @@ class ConfidenceChecker:
         return {
             "level": level,
             "score": round(score, 2),
+            "score_definition": (
+                "Deterministic evidence rubric in [0.0, 1.0] combining task prior, "
+                "source provenance, independent verifier verdict, and validation outcome "
+                "(not a calibrated probability)."
+            ),
             "evidence": evidence,
             "passes_threshold": passes_threshold,
             "mode": self.mode,

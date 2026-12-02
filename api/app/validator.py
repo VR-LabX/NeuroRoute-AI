@@ -7,6 +7,7 @@ outside the LLM and cannot be overridden by model output.
 
 from typing import Any, Dict, List, Optional
 
+from api.app.adapters.base import registry as adapter_registry
 from packages.shared_schemas.schemas import Plan
 
 
@@ -27,6 +28,8 @@ class GraphValidator:
         "multimodal-processor": "multimodal",
         "hf-model": "model",
         "hf-model-light": "model",
+        "gemini-model": "model",
+        "gemini-model-light": "model",
     }
 
     # Component -> required validators
@@ -39,6 +42,8 @@ class GraphValidator:
         "multimodal-processor": ["multimodal_check", "schema_check"],
         "hf-model": ["schema_check"],
         "hf-model-light": ["schema_check"],
+        "gemini-model": ["schema_check"],
+        "gemini-model-light": ["schema_check"],
     }
 
     # Hard bounds (enforced outside the model)
@@ -88,10 +93,38 @@ class GraphValidator:
                 raise ValidationError(
                     f"Component '{node.component}' is not allowlisted"
                 )
+            expected_type = self.ALLOWLISTED_COMPONENTS[node.component]
+            if node.component_type != expected_type:
+                raise ValidationError(
+                    f"Component '{node.component}' requires component_type '{expected_type}', got '{node.component_type}'"
+                )
             if node.component not in effective_tools:
                 raise ValidationError(
                     f"Component '{node.component}' not in allowed_tools"
                 )
+
+            spec = adapter_registry.get_spec(node.component)
+            if spec is not None and not spec.available:
+                raise ValidationError(
+                    f"Component '{node.component}' is currently unavailable"
+                )
+
+            if not isinstance(node.input, dict):
+                raise ValidationError(
+                    f"Node {node.node_id} input must match dict schema"
+                )
+            if (
+                node.component == "calculator"
+                and "expression" in node.input
+                and not isinstance(node.input["expression"], str)
+            ):
+                raise ValidationError("calculator input['expression'] must be a string")
+            if (
+                node.component_type == "retrieval"
+                and "uploaded_docs" in node.input
+                and not isinstance(node.input["uploaded_docs"], list)
+            ):
+                raise ValidationError("retrieval input['uploaded_docs'] must be a list")
 
             # 3. Per-node validator check
             for v in node.validators:
@@ -101,9 +134,9 @@ class GraphValidator:
                     )
 
             # 4. Per-node bounds
-            if node.timeout_ms > self.MAX_TIMEOUT_MS:
+            if node.timeout_ms < 50 or node.timeout_ms > self.MAX_TIMEOUT_MS:
                 raise ValidationError(
-                    f"Node {node.node_id} timeout exceeds global limit"
+                    f"Node {node.node_id} timeout ({node.timeout_ms}ms) outside allowed bounds [50, {self.MAX_TIMEOUT_MS}]"
                 )
             if node.max_retries > self.MAX_RETRIES:
                 raise ValidationError(

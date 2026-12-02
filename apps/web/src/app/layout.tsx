@@ -1,4 +1,5 @@
 import "./globals.css";
+import DotWaveBackground from "@/components/DotWaveBackground";
 
 export const metadata = {
   title: "NeuroRoute — Self-Optimizing AI Inference Engine",
@@ -12,9 +13,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#060913] text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-200">
-        {children}
+    <html lang="en">
+      <body className="min-h-screen bg-[#f4f4f5] text-zinc-950 antialiased selection:bg-zinc-900 selection:text-white">
+        <DotWaveBackground />
+        <div className="relative z-10">{children}</div>
       </body>
     </html>
   );

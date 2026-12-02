@@ -17,12 +17,29 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
+from api.app.adapters.base import (
+    AdapterResult,
+    ComponentSpec,
+    ModelAdapter,
+    redact_secret,
+    registry as _registry,
+    resolve_configured_token_rate,
+)
 from packages.shared_schemas.schemas import NodeResult
 
 
 def _is_url(value: Optional[str]) -> bool:
     return bool(value and (value.startswith("http://") or value.startswith("https://")))
+
+
+def _configured_rate_per_1m(tier: str) -> Optional[float]:
+    """Read optional configured USD price per 1M tokens for the HF model tier."""
+    env_names = (
+        ("HF_LIGHTWEIGHT_COST_PER_1M_TOKENS", "HF_COST_PER_1M_TOKENS")
+        if tier == "lightweight"
+        else ("HF_STRONGER_COST_PER_1M_TOKENS", "HF_COST_PER_1M_TOKENS")
+    )
+    return resolve_configured_token_rate(env_names)
 
 
 def _classify_http_error(status_code: int, body_text: str, model_name: str) -> tuple[str, str, bool]:
@@ -237,7 +254,7 @@ class HuggingFaceAdapter(ModelAdapter):
             duration_ms = int((time.monotonic() - start) * 1000)
             msg, action, retryable = _classify_http_error(resp.status_code, resp.text, model_id)
             return AdapterResult(
-                output=msg,
+                output=redact_secret(msg, self.token),
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
@@ -315,11 +332,19 @@ class HuggingFaceAdapter(ModelAdapter):
         }
         duration_ms = int((time.monotonic() - start) * 1000)
 
+        rate = _configured_rate_per_1m(self.tier)
+        cost_usd: Optional[float] = None
+        cost_basis = "unavailable"
         meta: Dict[str, Any] = {
             "configured": True,
             "model": data.get("model") or model_id,
             "usage_metered": bool(raw_usage),
         }
+        if raw_usage and rate is not None:
+            total_tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+            cost_usd = round((total_tokens / 1_000_000.0) * rate, 6)
+            cost_basis = "estimated"
+            meta["pricing_source"] = "configured_env_rate"
         if request.get("passages"):
             meta["passages"] = request["passages"]
         if request.get("sources"):
@@ -331,11 +356,39 @@ class HuggingFaceAdapter(ModelAdapter):
             model=data.get("model") or model_id,
             tier=self.tier,
             usage=usage,
-            cost_usd=None,
-            cost_basis="unavailable",
+            cost_usd=cost_usd,
+            cost_basis=cost_basis,
             duration_ms=duration_ms,
             metadata=meta,
         )
+
+    async def probe_provider(self) -> Dict[str, Any]:
+        """Run a minimal live check to verify auth, model reachability, and billing credits."""
+        if not self._available or not self.model:
+            return {
+                "configured": self._available,
+                "reachable": False,
+                "ok": False,
+                "error": "HF_TOKEN or model ID missing",
+            }
+        res = await self.generate({"prompt": "ping"}, {"max_tokens": 1})
+        meta = res.metadata or {}
+        if meta.get("provider_error"):
+            return {
+                "configured": True,
+                "reachable": bool(meta.get("reachable", False)),
+                "ok": False,
+                "http_status": meta.get("http_status"),
+                "error": str(res.output),
+                "corrective_action": meta.get("corrective_action"),
+            }
+        return {
+            "configured": True,
+            "reachable": True,
+            "ok": True,
+            "http_status": 200,
+            "model": res.model,
+        }
 
     def _build_messages(self, request: Dict[str, Any], prompt: str) -> List[Dict[str, str]]:
         passages = request.get("passages") or []

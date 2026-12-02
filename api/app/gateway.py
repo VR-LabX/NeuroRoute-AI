@@ -11,22 +11,50 @@ Validates incoming requests and uploaded file attachments:
 from __future__ import annotations
 
 import base64
+import os
 import re
 from typing import Any, Dict, List
 
 MAX_FILES = 5
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB per file
+MAX_TOTAL_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB cumulative per request
 MAX_EXTRACTED_CHARS = 20000
 
-ALLOWED_MIME_PREFIXES = (
-    "text/",
-    "image/",
-    "audio/",
-)
 ALLOWED_EXACT_MIMES = {
+    "text/plain",
+    "text/markdown",
+    "text/csv",
     "application/pdf",
     "application/json",
-    "application/octet-stream",
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/svg+xml",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/mpeg",
+    "audio/mp3",
+    "audio/mp4",
+    "audio/m4a",
+}
+
+ALLOWED_EXTENSIONS = {
+    ".txt",
+    ".md",
+    ".json",
+    ".csv",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".wav",
+    ".mp3",
+    ".m4a",
 }
 
 
@@ -50,13 +78,18 @@ def validate_and_process_files(
 
     sanitized_meta: List[Dict[str, Any]] = []
     extracted_docs: List[Dict[str, Any]] = []
+    cumulative_bytes = 0
 
     for idx, f in enumerate(files):
         if not isinstance(f, dict):
             raise GatewayError("Invalid file metadata entry")
 
-        filename = str(f.get("filename") or f"attachment_{idx + 1}").strip()[:255]
-        mime_type = str(f.get("mime_type") or "text/plain").lower().strip()
+        raw_name = str(f.get("filename") or f"attachment_{idx + 1}").replace("\x00", "").strip()
+        filename = os.path.basename(raw_name)[:255] or f"attachment_{idx + 1}"
+        if ".." in raw_name.split("/") or ".." in raw_name.split("\\"):
+            raise GatewayError(f"Invalid filename '{filename}'")
+
+        mime_type = str(f.get("mime_type") or "text/plain").lower().split(";")[0].strip()
         size = int(f.get("size") or 0)
 
         if size < 0 or size > MAX_FILE_SIZE_BYTES:
@@ -64,12 +97,22 @@ def validate_and_process_files(
                 f"File '{filename}' size ({size} bytes) exceeds limit ({MAX_FILE_SIZE_BYTES} bytes)"
             )
 
-        mime_ok = (
-            mime_type in ALLOWED_EXACT_MIMES
-            or any(mime_type.startswith(p) for p in ALLOWED_MIME_PREFIXES)
+        ext = os.path.splitext(filename)[1].lower()
+        mime_ok = mime_type in ALLOWED_EXACT_MIMES or (
+            mime_type == "application/octet-stream" and ext in ALLOWED_EXTENSIONS
         )
-        if not mime_ok:
-            raise GatewayError(f"Unsupported MIME type '{mime_type}' for '{filename}'")
+        if not mime_ok or (ext and ext not in ALLOWED_EXTENSIONS):
+            raise GatewayError(f"Unsupported file type '{mime_type}' for '{filename}'")
+
+        inline_content = f.get("content")
+        if isinstance(inline_content, str) and len(inline_content.encode("utf-8")) > MAX_FILE_SIZE_BYTES:
+            raise GatewayError(f"File '{filename}' inline content exceeds size limit")
+
+        cumulative_bytes += size
+        if cumulative_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            raise GatewayError(
+                f"Cumulative upload size exceeds limit ({MAX_TOTAL_UPLOAD_BYTES} bytes)"
+            )
 
         text_content = _extract_text(f, filename, mime_type)
 

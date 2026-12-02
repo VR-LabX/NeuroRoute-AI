@@ -6,7 +6,8 @@ export function useEventSource(
   runId: string | null,
   onEvent: (event: RunEvent) => void,
   onClose?: () => void,
-  onOpen?: () => void
+  onOpen?: () => void,
+  reconnectKey = 0
 ) {
   const onEventRef = useRef(onEvent);
   const onCloseRef = useRef(onClose);
@@ -28,5 +29,5 @@ export function useEventSource(
       () => onOpenRef.current?.()
     );
     return cleanup;
-  }, [runId]);
+  }, [runId, reconnectKey]);
 }

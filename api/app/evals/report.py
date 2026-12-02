@@ -21,25 +21,42 @@ def generate_report(
     output_dir: str = "evals/reports",
     case_comparisons: list[dict[str, Any]] | None = None,
     policy_version: str = "routing-policy-v1.2",
+    baseline_version: str = "fixed-stronger-v1",
 ) -> dict[str, Any]:
     """Generate a comparison report between baseline and adaptive results."""
     baseline_agg = aggregate(baseline_results)
     adaptive_agg = aggregate(adaptive_results)
     paired = compute_paired_comparison(baseline_results, adaptive_results)
 
+    adaptive_live = adaptive_agg.get("live_case_count", 0)
+    adaptive_mock = adaptive_agg.get("mock_case_count", 0)
+    adaptive_det = adaptive_agg.get("deterministic_case_count", 0)
+
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "dataset_version": dataset_version,
+        "baseline_version": baseline_version,
         "policy_version": policy_version,
         "model_config": {
-            "baseline": "mock-model-stronger (fixed)",
-            "adaptive": "calculator + mock-retrieval + multimodal-processor + mock-model + mock-model-stronger + verifier",
+            "baseline": f"{baseline_version} ({baseline_results[0].get('model', 'mock-model-stronger') if baseline_results else 'none'})",
+            "adaptive": "calculator + mock-retrieval + multimodal-processor + active model tiers + verifier",
+        },
+        "execution_mode_summary": {
+            "live_cases": adaptive_live,
+            "mock_cases": adaptive_mock,
+            "deterministic_cases": adaptive_det,
+            "live_inference_available": adaptive_live > 0,
+            "limitation_note": (
+                "Live LLM inference ran for live cases; mock/deterministic costs remain estimated."
+                if adaptive_live > 0
+                else "No live external LLM inference ran in this benchmark execution; model answers and costs reflect local mock/deterministic execution only."
+            ),
         },
         "evaluation_methodology": (
-            "Paired evaluation on identical benchmark cases under identical adapter conditions. "
-            "Fixed Baseline always calls mock-model-stronger once without tools or retrieval. "
-            "Adaptive NeuroRoute plans a bounded DAG per input with verification and bounded recovery. "
-            "Mock measurements are explicitly separated from live provider measurements; costs are estimated."
+            "Paired evaluation on identical cases with identical permitted attachments and zero ground-truth leakage. "
+            "Arithmetic uses exact numeric comparison; open-ended/document answers use normalized substring/token-overlap checks "
+            "(a heuristic substitute for human/LLM grading, whose limitations are preserved in the report). "
+            "Confidence intervals use paired Student-t (95%); live, mock, and deterministic executions are reported separately."
         ),
         "baseline": baseline_agg,
         "adaptive": adaptive_agg,

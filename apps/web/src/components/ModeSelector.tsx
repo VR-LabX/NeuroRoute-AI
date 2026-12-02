@@ -1,6 +1,5 @@
 "use client";
 
-import { useState } from "react";
 import { cn } from "@/lib/utils";
 import type { RunMode } from "@/types";
 
@@ -22,7 +21,7 @@ interface ModeSelectorProps {
 export default function ModeSelector({ value, onChange }: ModeSelectorProps) {
   return (
     <div className="flex items-center gap-4">
-      <span className="text-sm font-medium text-slate-600">Mode</span>
+      <span className="text-sm font-medium text-zinc-600">Mode</span>
       <div className="flex gap-1">
         {MODES.map((m) => {
           const isSelected = value === m.value;
@@ -33,8 +32,8 @@ export default function ModeSelector({ value, onChange }: ModeSelectorProps) {
               className={cn(
                 "px-4 py-2 text-sm rounded-lg border transition-all",
                 isSelected
-                  ? "bg-indigo-600 text-white border-indigo-600 shadow-sm"
-                  : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:border-slate-300"
+                  ? "bg-zinc-950 text-white border-zinc-950 shadow-sm"
+                  : "bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50 hover:border-zinc-300"
               )}
             >
               <div className="font-medium">{m.label}</div>

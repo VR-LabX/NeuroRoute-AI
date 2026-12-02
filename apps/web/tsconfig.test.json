@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "skipLibCheck": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "jsx": "react-jsx",
+    "rootDir": ".",
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    },
+    "outDir": "/tmp/neuroroute_web_test"
+  },
+  "include": [
+    "src/lib/presentation.ts",
+    "src/lib/utils.ts",
+    "src/components/ResultPanel.tsx",
+    "src/components/MarkdownRenderer.tsx",
+    "src/components/TracePanel.tsx",
+    "src/types/index.ts"
+  ]
+}

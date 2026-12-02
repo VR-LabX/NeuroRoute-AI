@@ -16,7 +16,7 @@ function renderInline(text: string): React.ReactNode[] {
     const token = match[0];
     if (token.startsWith("**") && token.endsWith("**")) {
       parts.push(
-        <strong key={key++} className="font-semibold text-white">
+        <strong key={key++} className="font-semibold text-zinc-950">
           {token.slice(2, -2)}
         </strong>
       );
@@ -24,7 +24,7 @@ function renderInline(text: string): React.ReactNode[] {
       parts.push(
         <code
           key={key++}
-          className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[13px] text-indigo-300"
+          className="px-1.5 py-0.5 rounded bg-zinc-100 border border-zinc-200 font-mono text-[13px] text-zinc-900"
         >
           {token.slice(1, -1)}
         </code>
@@ -59,7 +59,7 @@ export default function MarkdownRenderer({ content }: { content: string }) {
       blocks.push(
         <pre
           key={key++}
-          className="my-2 rounded-xl bg-slate-950 border border-slate-800 p-3.5 text-xs font-mono text-slate-200 overflow-x-auto"
+          className="my-2 rounded-xl bg-zinc-950 border border-zinc-200 p-3.5 text-xs font-mono text-zinc-100 overflow-x-auto"
         >
           <code>{codeLines.join("\n")}</code>
         </pre>
@@ -73,10 +73,10 @@ export default function MarkdownRenderer({ content }: { content: string }) {
       const level = headingMatch[1].length;
       const cls =
         level === 1
-          ? "text-lg font-bold text-white mt-3 mb-1"
+          ? "text-lg font-bold text-zinc-950 mt-3 mb-1"
           : level === 2
-          ? "text-base font-bold text-white mt-2.5 mb-1"
-          : "text-sm font-semibold text-indigo-200 mt-2 mb-1";
+          ? "text-base font-bold text-zinc-900 mt-2.5 mb-1"
+          : "text-sm font-semibold text-zinc-800 mt-2 mb-1";
       blocks.push(
         <div key={key++} className={cls}>
           {renderInline(headingMatch[2])}
@@ -94,7 +94,7 @@ export default function MarkdownRenderer({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ul key={key++} className="list-disc pl-5 space-y-1.5 my-2 text-slate-100">
+        <ul key={key++} className="list-disc pl-5 space-y-1.5 my-2 text-zinc-800">
           {items.map((item, idx) => (
             <li key={idx} className="leading-relaxed">
               {renderInline(item)}
@@ -113,7 +113,7 @@ export default function MarkdownRenderer({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ol key={key++} className="list-decimal pl-5 space-y-1.5 my-2 text-slate-100">
+        <ol key={key++} className="list-decimal pl-5 space-y-1.5 my-2 text-zinc-800">
           {items.map((item, idx) => (
             <li key={idx} className="leading-relaxed">
               {renderInline(item)}
@@ -130,7 +130,7 @@ export default function MarkdownRenderer({ content }: { content: string }) {
     }
 
     blocks.push(
-      <p key={key++} className="leading-relaxed text-slate-100 my-1.5">
+      <p key={key++} className="leading-relaxed text-zinc-800 my-1.5">
         {renderInline(line)}
       </p>
     );

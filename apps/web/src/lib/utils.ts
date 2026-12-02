@@ -6,7 +6,11 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsxFn(inputs));
 }
 
-export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+export const API_BASE = (
+  typeof window === "undefined"
+    ? process.env.INTERNAL_API_BASE || process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000"
+    : process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000"
+).replace(/\/+$/, "");
 
 export function formatMs(ms: number | null | undefined): string {
   if (ms == null) return "—";
@@ -21,14 +25,14 @@ export function formatCost(usd: number | null | undefined): string {
 
 export function statusColor(status: NodeStatus): string {
   switch (status) {
-    case "completed": return "bg-emerald-500/20 text-emerald-400 border-emerald-500/30";
-    case "failed": return "bg-rose-500/20 text-rose-400 border-rose-500/30";
-    case "running": return "bg-blue-500/20 text-blue-400 border-blue-500/30 animate-pulse";
-    case "pending": return "bg-slate-500/20 text-slate-400 border-slate-500/30";
-    case "skipped": return "bg-amber-500/20 text-amber-400 border-amber-500/30";
-    case "retrying": return "bg-orange-500/20 text-orange-400 border-orange-500/30 animate-pulse";
-    case "cancelled": return "bg-slate-700/40 text-slate-300 border-slate-600/50";
-    default: return "bg-slate-500/20 text-slate-400 border-slate-500/30";
+    case "completed": return "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "failed": return "bg-rose-50 text-rose-700 border-rose-200";
+    case "running": return "bg-zinc-900 text-white border-zinc-900 animate-pulse motion-reduce:animate-none";
+    case "pending": return "bg-zinc-100 text-zinc-600 border-zinc-200";
+    case "skipped": return "bg-amber-50 text-amber-700 border-amber-200";
+    case "retrying": return "bg-amber-50 text-amber-800 border-amber-300 animate-pulse motion-reduce:animate-none";
+    case "cancelled": return "bg-zinc-100 text-zinc-500 border-zinc-300";
+    default: return "bg-zinc-100 text-zinc-600 border-zinc-200";
   }
 }
 
@@ -42,6 +46,8 @@ export function componentLabel(component: string): string {
     "multimodal-processor": "Multimodal",
     "hf-model": "HF Strong (Qwen-27B)",
     "hf-model-light": "HF Light (Llama-3B)",
+    "gemini-model": "Gemini Strong",
+    "gemini-model-light": "Gemini Light",
     "request-analyzer": "Request Analyzer",
     "routing-planner": "Routing Planner",
     "verification-gate": "Verification Gate",
@@ -86,28 +92,28 @@ export function modeLabel(mode: RunMode): string {
 
 export function modeColor(mode: RunMode): string {
   const colors: Record<RunMode, string> = {
-    fast: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
-    balanced: "bg-blue-500/20 text-blue-400 border-blue-500/30",
-    high_assurance: "bg-purple-500/20 text-purple-400 border-purple-500/30",
+    fast: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    balanced: "bg-zinc-100 text-zinc-800 border-zinc-200",
+    high_assurance: "bg-zinc-900 text-white border-zinc-900",
   };
   return colors[mode];
 }
 
 export function riskColor(risk: string): string {
   const colors: Record<string, string> = {
-    low: "text-emerald-400 border-emerald-500/30 bg-emerald-500/10",
-    moderate: "text-amber-400 border-amber-500/30 bg-amber-500/10",
-    high: "text-rose-400 border-rose-500/30 bg-rose-500/10",
+    low: "text-emerald-700 border-emerald-200 bg-emerald-50",
+    moderate: "text-amber-700 border-amber-200 bg-amber-50",
+    high: "text-rose-700 border-rose-200 bg-rose-50",
   };
   return colors[risk] || colors.low;
 }
 
 export function confidenceColor(level: string): string {
   const colors: Record<string, string> = {
-    high: "text-emerald-400",
-    medium: "text-amber-400",
-    low: "text-rose-400",
-    insufficient: "text-slate-400",
+    high: "text-emerald-700",
+    medium: "text-amber-700",
+    low: "text-rose-700",
+    insufficient: "text-zinc-500",
   };
   return colors[level] || colors.insufficient;
 }

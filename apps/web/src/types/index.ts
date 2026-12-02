@@ -42,6 +42,7 @@ export interface RunSummary {
 
 export interface PlanPreview {
   preview_only: boolean;
+  active_policy_id?: string;
   task_type: string;
   complexity: string;
   evidence_required: string;
@@ -126,6 +127,7 @@ export interface Receipt {
   model_calls?: number;
   live_model_calls?: number;
   simulated_model_calls?: number;
+  tool_executions?: number;
   retry_count?: number;
   validation_status: string;
   verification_outcome?: string;

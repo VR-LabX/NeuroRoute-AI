@@ -5,10 +5,11 @@ import json
 from typing import Any, Dict
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from api.app.adapters.base import registry as adapter_registry
+from api.app.config import get_settings, redact_secrets
 from api.app.db import RunStore
 from api.app.evals.baseline import FixedBaselinePipeline
 from api.app.evals.metrics import compute_case_result
@@ -16,20 +17,55 @@ from api.app.events import event_bus
 from api.app.executor import BoundedExecutor, extract_clean_answer
 from api.app.planner import plan_run
 from api.app.router_enhanced import EnhancedAnalyzer
+from api.app.security import SlidingWindowRateLimiter, extract_client_ip
 from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
 
 router = APIRouter()
 
 # Module-level store and active executor registry (single process MVP)
-_store = RunStore(db_path="neuroroute.db")
+_settings = get_settings()
+_store = RunStore(db_path=_settings.db_path)
 _preview_analyzer = EnhancedAnalyzer()
 _active_executors: Dict[str, BoundedExecutor] = {}
+_rate_limiter = SlidingWindowRateLimiter(limit_per_minute=_settings.rate_limit_per_minute)
+
+
+def get_store() -> RunStore:
+    return _store
+
+
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    return _rate_limiter
+
+
+def _enforce_rate_limit(request: Request) -> None:
+    """Apply per-IP sliding-window rate limiting using active configuration."""
+    limit = get_settings().rate_limit_per_minute
+    _rate_limiter.limit_per_minute = limit
+    if limit <= 0:
+        return
+    fallback = request.client.host if request.client else "unknown"
+    client_ip = extract_client_ip(dict(request.headers), fallback_host=fallback)
+    allowed, retry_after = _rate_limiter.allow(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Please retry shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 @router.get("/api/components", response_model=Dict[str, Any])
 async def list_components() -> Dict[str, Any]:
     """Return typed ComponentSpecs for all registered tools, retrieval, and model adapters."""
-    return {"components": [s.model_dump() for s in adapter_registry.specs()]}
+    specs = adapter_registry.specs()
+    real_models = adapter_registry.real_model_specs()
+    mock_models = [s for s in specs if s.component_type == "model" and s.is_mock]
+    return {
+        "components": [s.model_dump() for s in specs],
+        "real_model_count": len(real_models),
+        "mock_model_count": len(mock_models),
+    }
 
 
 @router.get("/api/runs", response_model=Dict[str, Any])
@@ -38,7 +74,7 @@ async def list_runs(limit: int = 15) -> Dict[str, Any]:
     return {"runs": _store.list_runs(limit=min(max(limit, 1), 50))}
 
 
-@router.post("/api/plan/preview", response_model=Dict[str, Any])
+@router.post("/api/plan/preview", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def preview_plan(request: RunRequest) -> Dict[str, Any]:
     """Dry-run route preview for Screen A ('Explore this request') without executing."""
     from api.app.optimizer import resolve_active_policy_mode
@@ -79,7 +115,7 @@ async def preview_plan(request: RunRequest) -> Dict[str, Any]:
     }
 
 
-@router.post("/api/runs", response_model=Dict[str, Any])
+@router.post("/api/runs", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def create_run(request: RunRequest) -> Dict[str, Any]:
     """Create a run from a query, mode, and budgets; return run_id."""
     run_id = f"run_{uuid4().hex[:12]}"
@@ -89,12 +125,13 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
     try:
         plan = plan_run(request, run_id, files=file_meta)
     except Exception as exc:
+        safe_err = redact_secrets(str(exc))
         run.status = "rejected"
-        run.error = str(exc)
+        run.error = safe_err
         _store.create_run(run)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Plan rejected: {exc}",
+            detail=f"Plan rejected: {safe_err}",
         )
 
     run.plan = plan
@@ -108,6 +145,16 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
         payload={
             "nodes": [n.node_id for n in plan.nodes],
             "route": plan.route,
+            "model_ids": [n.component for n in plan.nodes if n.component_type == "model"],
+            "dependencies": [
+                {
+                    "node_id": n.node_id,
+                    "component": n.component,
+                    "component_type": n.component_type,
+                    "depends_on": n.depends_on,
+                }
+                for n in plan.nodes
+            ],
             "analysis": (plan.dependencies or {}).get("analysis", {}),
         },
     )
@@ -157,6 +204,12 @@ async def _execute_background(run: Run, plan) -> None:
                 "elapsed_ms": receipt.elapsed_ms,
                 "validation_status": receipt.validation_status,
                 "verification_outcome": receipt.verification_outcome,
+                "executed_components": receipt.executed_components,
+                "models_used": receipt.models_used,
+                "retry_count": receipt.retry_count,
+                "live_model_calls": receipt.live_model_calls,
+                "simulated_model_calls": receipt.simulated_model_calls,
+                "tool_executions": receipt.tool_executions,
                 "confidence": (
                     plan.dependencies.get("confidence", {})
                     if plan.dependencies
@@ -271,7 +324,7 @@ async def get_trace(run_id: str) -> Dict[str, Any]:
     }
 
 
-@router.post("/api/runs/{run_id}/replay", response_model=Dict[str, Any])
+@router.post("/api/runs/{run_id}/replay", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def replay_and_prove(run_id: str) -> Dict[str, Any]:
     """Route Replay & Proof: return recorded run trace + counterfactual comparison.
 
@@ -411,8 +464,9 @@ async def get_latest_eval() -> Dict[str, Any]:
     """Return the latest persisted benchmark report so page refresh preserves state."""
     import glob
     import os
+    from api.app.optimizer import DEFAULT_REPORTS_DIR
 
-    files = sorted(glob.glob(os.path.join("evals", "reports", "eval_*.json")))
+    files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")))
     if not files:
         return {"available": False}
     latest_path = files[-1]
@@ -422,8 +476,10 @@ async def get_latest_eval() -> Dict[str, Any]:
         "available": True,
         "report_id": data.get("report_id"),
         "dataset_version": data.get("dataset_version"),
+        "baseline_version": data.get("baseline_version", "fixed-stronger-v1"),
         "policy_version": data.get("policy_version", "routing-policy-v1.2"),
         "total_cases": data.get("baseline", {}).get("total_cases", 0),
+        "execution_mode_summary": data.get("execution_mode_summary"),
         "baseline_summary": data.get("baseline", {}),
         "adaptive_summary": data.get("adaptive", {}),
         "comparison": data.get("comparison", {}),
@@ -433,7 +489,7 @@ async def get_latest_eval() -> Dict[str, Any]:
     }
 
 
-@router.post("/api/evals/run", response_model=Dict[str, Any])
+@router.post("/api/evals/run", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def run_evals() -> Dict[str, Any]:
     """Run the benchmark suite: baseline vs adaptive on identical cases."""
     try:
@@ -443,7 +499,9 @@ async def run_evals() -> Dict[str, Any]:
         result = await runner.run_dataset()
         return result
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Benchmark failed: {exc}") from exc
+        raise HTTPException(
+            status_code=500, detail=f"Benchmark failed: {redact_secrets(str(exc))}"
+        ) from exc
 
 
 @router.get("/api/optimizer/latest", response_model=Dict[str, Any])
@@ -454,7 +512,7 @@ async def get_optimizer_latest() -> Dict[str, Any]:
     return get_latest_policy_eval()
 
 
-@router.post("/api/optimizer/evaluate", response_model=Dict[str, Any])
+@router.post("/api/optimizer/evaluate", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def evaluate_optimizer(
     incumbent_id: str = "v1_incumbent",
     candidate_id: str = "v2_cost_quality_balanced",
@@ -471,6 +529,8 @@ async def evaluate_optimizer(
             promote=promote,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=f"Policy evaluation failed: {exc}") from exc
+        raise HTTPException(
+            status_code=500, detail=f"Policy evaluation failed: {redact_secrets(str(exc))}"
+        ) from exc

@@ -52,6 +52,8 @@ COST_ESTIMATES = {
     "multimodal-processor": 0.001,
     "hf-model-light": 0.001,
     "hf-model": 0.008,
+    "gemini-model-light": 0.001,
+    "gemini-model": 0.008,
 }
 
 # Latency estimates per component (ms)
@@ -64,6 +66,8 @@ LATENCY_ESTIMATES = {
     "multimodal-processor": 200,
     "hf-model-light": 350,
     "hf-model": 1100,
+    "gemini-model-light": 350,
+    "gemini-model": 1200,
 }
 
 # Quality thresholds per mode
@@ -157,13 +161,37 @@ class EnhancedAnalyzer:
         )
 
     def _model_tiers(self) -> tuple[str, str]:
-        """Return (light_component, strong_component) using live HF when enabled & healthy."""
-        use_live = os.environ.get("USE_LIVE_HF", "").lower() in ("1", "true", "yes")
-        if use_live and not os.environ.get("PYTEST_CURRENT_TEST"):
-            hf_light = adapter_registry.get("hf-model-light")
-            hf_strong = adapter_registry.get("hf-model")
-            if hf_light and hf_light.health_check() and hf_strong and hf_strong.health_check():
-                return "hf-model-light", "hf-model"
+        """Return (light_component, strong_component) using active live provider tiers when enabled."""
+        from api.app.config import get_settings
+
+        cfg = get_settings()
+        if cfg.app_env == "production" or not os.environ.get("PYTEST_CURRENT_TEST"):
+            use_hf = cfg.use_live_hf
+            use_gemini = cfg.use_live_gemini
+            preferred = os.environ.get("LIVE_PROVIDER", "").lower().strip()
+
+            order = (
+                ("gemini", "huggingface")
+                if preferred == "gemini" or (use_gemini and not use_hf)
+                else ("huggingface", "gemini")
+            )
+            for prov in order:
+                if prov == "gemini" and use_gemini:
+                    g_light = adapter_registry.get("gemini-model-light")
+                    g_strong = adapter_registry.get("gemini-model")
+                    if (g_light and g_light.health_check()) or (g_strong and g_strong.health_check()):
+                        return (
+                            "gemini-model-light" if (g_light and g_light.health_check()) else "mock-model",
+                            "gemini-model" if (g_strong and g_strong.health_check()) else "mock-model-stronger",
+                        )
+                if prov == "huggingface" and use_hf:
+                    hf_light = adapter_registry.get("hf-model-light")
+                    hf_strong = adapter_registry.get("hf-model")
+                    if (hf_light and hf_light.health_check()) or (hf_strong and hf_strong.health_check()):
+                        return (
+                            "hf-model-light" if (hf_light and hf_light.health_check()) else "mock-model",
+                            "hf-model" if (hf_strong and hf_strong.health_check()) else "mock-model-stronger",
+                        )
         return "mock-model", "mock-model-stronger"
 
     def _select_components(
@@ -245,6 +273,20 @@ class EnhancedAnalyzer:
 
         return components, parts
 
+    @staticmethod
+    def _downgrade_tier(
+        current: list[str], allowed_tools: Optional[List[str]]
+    ) -> tuple[list[str], bool]:
+        """Downgrade stronger LLM tier to its paired lightweight tier if permitted."""
+        for strong_comp, light_comp in (
+            ("mock-model-stronger", "mock-model"),
+            ("hf-model", "hf-model-light"),
+            ("gemini-model", "gemini-model-light"),
+        ):
+            if strong_comp in current and (not allowed_tools or light_comp in allowed_tools):
+                return [light_comp if c == strong_comp else c for c in current], True
+        return current, False
+
     def _apply_constraints(
         self,
         components: list[str],
@@ -267,6 +309,33 @@ class EnhancedAnalyzer:
                 elif comp == "mock-model-stronger" and "mock-model" in allowed_set:
                     filtered.append("mock-model")
                     applied.append("downgraded stronger model to lightweight per allowed_tools")
+                elif comp == "hf-model" and "hf-model-light" in allowed_set:
+                    filtered.append("hf-model-light")
+                    applied.append("downgraded hf-model to hf-model-light per allowed_tools")
+                elif comp == "gemini-model" and "gemini-model-light" in allowed_set:
+                    filtered.append("gemini-model-light")
+                    applied.append("downgraded gemini-model to gemini-model-light per allowed_tools")
+                elif comp == "calculator":
+                    fallback = next(
+                        (
+                            m
+                            for m in (
+                                "gemini-model-light",
+                                "hf-model-light",
+                                "mock-model",
+                                "gemini-model",
+                                "hf-model",
+                                "mock-model-stronger",
+                            )
+                            if m in allowed_set
+                        ),
+                        None,
+                    )
+                    if fallback:
+                        filtered.append(fallback)
+                        applied.append(f"calculator excluded by allowed_tools; fell back to {fallback}")
+                    else:
+                        applied.append("required component calculator blocked by allowed_tools")
                 elif comp in ("verifier", "multimodal-processor"):
                     applied.append(f"omitted optional {comp} per allowed_tools")
                 else:
@@ -276,12 +345,9 @@ class EnhancedAnalyzer:
         # Check cost constraint
         if max_cost_usd is not None:
             est = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
-            if est > max_cost_usd and "mock-model-stronger" in current:
-                if not allowed_tools or "mock-model" in allowed_tools:
-                    current = [
-                        "mock-model" if c == "mock-model-stronger" else c
-                        for c in current
-                    ]
+            if est > max_cost_usd:
+                current, downgraded = self._downgrade_tier(current, allowed_tools)
+                if downgraded:
                     applied.append(
                         f"downgraded to lightweight model to fit ${max_cost_usd:.4f} max cost"
                     )
@@ -293,12 +359,9 @@ class EnhancedAnalyzer:
         # Check latency constraint
         if latency_target_ms is not None and latency_target_ms > 0:
             est_lat = self._estimate_latency(current)
-            if est_lat > latency_target_ms and "mock-model-stronger" in current:
-                if not allowed_tools or "mock-model" in allowed_tools:
-                    current = [
-                        "mock-model" if c == "mock-model-stronger" else c
-                        for c in current
-                    ]
+            if est_lat > latency_target_ms:
+                current, downgraded = self._downgrade_tier(current, allowed_tools)
+                if downgraded:
                     applied.append(
                         f"selected faster lightweight tier for {latency_target_ms}ms latency target"
                     )
@@ -315,6 +378,16 @@ class EnhancedAnalyzer:
         if allowed_tools:
             allowed_set = set(allowed_tools)
             if any(c not in allowed_set for c in current):
+                feasible = False
+
+        from api.app.config import get_settings
+
+        cfg = get_settings()
+        if cfg.app_env == "production" and not cfg.allow_mock_in_production:
+            if any(c in ("mock-model", "mock-model-stronger") for c in current):
+                applied.append(
+                    "mock model fallback disabled in production without a configured live provider"
+                )
                 feasible = False
 
         return current, applied, feasible
