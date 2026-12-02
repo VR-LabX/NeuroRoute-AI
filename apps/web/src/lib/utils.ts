@@ -27,6 +27,7 @@ export function statusColor(status: NodeStatus): string {
     case "pending": return "bg-slate-500/20 text-slate-400 border-slate-500/30";
     case "skipped": return "bg-amber-500/20 text-amber-400 border-amber-500/30";
     case "retrying": return "bg-orange-500/20 text-orange-400 border-orange-500/30 animate-pulse";
+    case "cancelled": return "bg-slate-700/40 text-slate-300 border-slate-600/50";
     default: return "bg-slate-500/20 text-slate-400 border-slate-500/30";
   }
 }
@@ -39,7 +40,12 @@ export function componentLabel(component: string): string {
     "mock-retrieval": "Retrieval",
     verifier: "Verifier",
     "multimodal-processor": "Multimodal",
-    "hf-model": "HF Model",
+    "hf-model": "HF Strong (Qwen-27B)",
+    "hf-model-light": "HF Light (Llama-3B)",
+    "request-analyzer": "Request Analyzer",
+    "routing-planner": "Routing Planner",
+    "verification-gate": "Verification Gate",
+    "termination-node": "Termination",
   };
   return labels[component] || component;
 }

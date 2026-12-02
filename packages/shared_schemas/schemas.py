@@ -50,6 +50,7 @@ class NodeStatus(str, Enum):
     FAILED = "failed"
     SKIPPED = "skipped"
     RETRYING = "retrying"
+    CANCELLED = "cancelled"
 
 
 class EventType(str, Enum):
@@ -62,6 +63,7 @@ class EventType(str, Enum):
     ESCALATION_TRIGGERED = "escalation.triggered"
     RUN_COMPLETED = "run.completed"
     RUN_ABSTAINED = "run.abstained"
+    RUN_CANCELLED = "run.cancelled"
 
 
 class CostBasis(str, Enum):
@@ -85,6 +87,8 @@ class RunRequest(BaseModel):
     mode: Mode = Mode.BALANCED
     max_cost_usd: Optional[float] = Field(default=None, ge=0)
     latency_target_ms: Optional[int] = Field(default=None, ge=0)
+    max_model_calls: Optional[int] = Field(default=None, ge=1, le=20)
+    max_tokens: Optional[int] = Field(default=None, ge=1)
     allowed_tools: Optional[List[str]] = None
     files: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
 
@@ -113,6 +117,7 @@ class Plan(BaseModel):
     dependencies: Dict[str, Any] = Field(default_factory=dict)
     max_depth: int = Field(default=5, ge=1, le=20)
     max_nodes: int = Field(default=10, ge=1, le=100)
+    max_model_calls: int = Field(default=5, ge=1, le=20)
     timeout_ms: int = Field(default=30000, ge=1000)
     max_retries: int = Field(default=2, ge=0, le=10)
     route: List[str] = Field(default_factory=list)  # component names in order
@@ -162,14 +167,25 @@ class Receipt(BaseModel):
 
     run_id: str
     route: List[str]
+    executed_components: List[str] = Field(default_factory=list)
+    models_used: List[str] = Field(default_factory=list)
+    execution_mode: str = "demo_mock"
     elapsed_ms: int
     cost_usd: Optional[float] = None
     cost_basis: CostBasis = CostBasis.UNAVAILABLE
+    model_calls: int = 0
+    live_model_calls: int = 0
+    simulated_model_calls: int = 0
+    retry_count: int = 0
     validation_status: str
+    verification_outcome: str = "unverified"
     stop_reason: str
     answer: Optional[str] = None
     citations: List[Dict[str, Any]] = Field(default_factory=list)
     limitations: List[str] = Field(default_factory=list)
+    usage_summary: Dict[str, Any] = Field(default_factory=dict)
+    budget_consumption: Dict[str, Any] = Field(default_factory=dict)
+    escalation_history: List[Dict[str, Any]] = Field(default_factory=list)
     evidence: List[Dict[str, Any]] = Field(default_factory=list)
     node_results: Dict[str, NodeResult] = Field(default_factory=dict)
 

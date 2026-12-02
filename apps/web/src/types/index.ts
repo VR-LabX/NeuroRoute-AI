@@ -1,6 +1,6 @@
 export type RunMode = "fast" | "balanced" | "high_assurance";
 
-export type NodeStatus = "pending" | "running" | "completed" | "failed" | "skipped" | "retrying";
+export type NodeStatus = "pending" | "running" | "completed" | "failed" | "skipped" | "retrying" | "cancelled";
 
 export interface UploadedFilePayload {
   filename: string;
@@ -15,6 +15,8 @@ export interface RunRequest {
   mode?: RunMode;
   max_cost_usd?: number;
   latency_target_ms?: number;
+  max_model_calls?: number;
+  max_tokens?: number;
   allowed_tools?: string[];
   files?: UploadedFilePayload[];
 }
@@ -115,14 +117,43 @@ export interface Citation {
 export interface Receipt {
   run_id: string;
   route: string[];
+  executed_components?: string[];
+  models_used?: string[];
+  execution_mode?: string;
   elapsed_ms: number;
   cost_usd: number | null;
   cost_basis: string;
+  model_calls?: number;
+  live_model_calls?: number;
+  simulated_model_calls?: number;
+  retry_count?: number;
   validation_status: string;
+  verification_outcome?: string;
   stop_reason: string;
   answer: string | null;
   citations?: Citation[];
   limitations?: string[];
+  usage_summary?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    total_tokens?: number;
+  };
+  budget_consumption?: {
+    cost_used_usd?: number;
+    max_cost_usd?: number;
+    model_calls_used?: number;
+    max_model_calls?: number;
+    tokens_used?: number;
+    max_tokens?: number | null;
+    elapsed_ms?: number;
+    timeout_ms?: number;
+  };
+  escalation_history?: Array<{
+    round: number;
+    reason: string;
+    added_components: string[];
+    added_nodes: string[];
+  }>;
   evidence: Array<{
     confidence_level: string;
     confidence_score: number;

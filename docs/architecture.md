@@ -36,8 +36,13 @@ Input + Optional Files + Mode/Budgets
 |---|---|---|---|
 | `calculator` | Deterministic tool | AST-whitelisted arithmetic evaluation (`0` LLM calls) | Estimated (`$0.0000`) |
 | `mock-retrieval` | Retrieval | Chunked TF-IDF retrieval over knowledge base + uploaded docs | Estimated (`$0.0015`) |
-| `multimodal-processor` | Multimodal | Vision/audio attachment & modality pre-processing | Estimated (`$0.0010`) |
+| `multimodal-processor` | Multimodal | Structural PNG/JPEG/GIF/SVG/WAV binary inspection + explicit unsupported-semantic reporting | Estimated (`$0.0010`) |
 | `mock-model` | Lightweight LLM | Fast reasoning & passage-grounded synthesis | Estimated (`$0.0008`) |
 | `mock-model-stronger` | Stronger LLM | High-risk, complex, and escalated synthesis | Estimated (`$0.0100`) |
 | `verifier` | Independent Verifier | Grounding, safety policy, and consistency gate | Estimated (`$0.0020`) |
 | `hf-model` | Optional HF Provider | Swappable Hugging Face Inference adapter (`HF_TOKEN` backend-only) | Unavailable until metered |
+
+## Component Registry & Self-Optimization Workflow
+
+- **Typed Component Introspection (`GET /api/components`)**: Exposes every registered tool, retrieval engine, multimodal processor, verifier, and LLM adapter via `ComponentSpec` (capabilities, schemas, timeout, retry budget, and cost/latency estimates).
+- **Offline Policy Optimization (`POST /api/optimizer/evaluate`)**: `api/app/optimizer.py` (`PolicyOptimizer`) aggregates historical execution telemetry by `(task_type, route)`, scores versioned candidate policies (`v1_incumbent`, `v2_cost_quality_balanced`) on the stratified held-out dataset (`evals/datasets/heldout_v1.jsonl`), checks deterministic promotion gates (`no_accuracy_regression`, `no_failure_regression`, `improved_cost_or_p95_latency`, `utility_non_regression`), and persists reports under `evals/policies/policy_eval_<timestamp>.json`. Live routing is not mutated unless promotion gates pass and `promote=true` is explicitly requested.

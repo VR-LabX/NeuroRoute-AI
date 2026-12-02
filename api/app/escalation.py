@@ -64,8 +64,34 @@ class EscalationController:
 
         # 4. Determine escalation strategy based on task type and failures
         any_failed = any(r.get("status") == "failed" for r in results.values())
+        non_retryable_provider_err = next(
+            (
+                r
+                for r in results.values()
+                if r.get("provider") == "huggingface"
+                and r.get("status") == "failed"
+                and isinstance(r.get("output"), dict)
+                and r.get("output", {}).get("retryable") is False
+            ),
+            None,
+        )
+        if non_retryable_provider_err is not None:
+            http_status = non_retryable_provider_err.get("output", {}).get("http_status")
+            stop = (
+                "provider_credits_exhausted"
+                if http_status == 402
+                else ("provider_auth_failed" if http_status in (401, 403) else "provider_unavailable")
+            )
+            return {
+                "action": "abstain",
+                "reason": non_retryable_provider_err.get("error") or "Provider authentication or billing error",
+                "additional_nodes": [],
+                "stop_reason": stop,
+            }
+
         has_model = any(
-            r.get("provider") == "mock"
+            r.get("provider") in ("mock", "huggingface")
+            and r.get("status") == "completed"
             and isinstance(r.get("output"), dict)
             and r.get("output", {}).get("text")
             for r in results.values()
@@ -101,12 +127,13 @@ class EscalationController:
                 }
 
         if task_type in ("general", "current_facts") and not has_model:
-            if not allowed_tools or "mock-model-stronger" in allowed_tools:
+            strong_comp = "hf-model" if any(n.component == "hf-model-light" for n in plan.nodes) else "mock-model-stronger"
+            if not allowed_tools or strong_comp in allowed_tools:
                 self.escalation_count += 1
                 return {
                     "action": "escalate",
-                    "reason": "no model output generated; adding stronger model",
-                    "additional_nodes": self._build_stronger_model_node(plan, query=query),
+                    "reason": f"initial model step produced no valid output; escalating to {strong_comp}",
+                    "additional_nodes": self._build_stronger_model_node(plan, query=query, component=strong_comp),
                     "stop_reason": "escalation_stronger_model",
                 }
 
@@ -185,7 +212,9 @@ class EscalationController:
         )
         return new_nodes
 
-    def _build_stronger_model_node(self, plan: Plan, query: str = "") -> List[Node]:
+    def _build_stronger_model_node(
+        self, plan: Plan, query: str = "", component: str = "mock-model-stronger"
+    ) -> List[Node]:
         existing_ids = {n.node_id for n in plan.nodes}
         model_id = f"model-stronger-esc-{self.escalation_count}"
         while model_id in existing_ids:
@@ -194,7 +223,7 @@ class EscalationController:
             Node(
                 node_id=model_id,
                 component_type="model",
-                component="mock-model-stronger",
+                component=component,
                 input={"prompt": query, "sources": [], "node_id": model_id},
                 depends_on=[],
                 timeout_ms=10000,

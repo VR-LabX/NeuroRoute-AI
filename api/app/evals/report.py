@@ -11,7 +11,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
-from .metrics import aggregate
+from .metrics import aggregate, compute_paired_comparison
 
 
 def generate_report(
@@ -19,17 +19,28 @@ def generate_report(
     baseline_results: list[dict[str, Any]],
     adaptive_results: list[dict[str, Any]],
     output_dir: str = "evals/reports",
+    case_comparisons: list[dict[str, Any]] | None = None,
+    policy_version: str = "routing-policy-v1.2",
 ) -> dict[str, Any]:
-    """Generate a comparison report between baseline and adaptive results.
-
-    Returns the report dict and writes it to output_dir.
-    """
+    """Generate a comparison report between baseline and adaptive results."""
     baseline_agg = aggregate(baseline_results)
     adaptive_agg = aggregate(adaptive_results)
+    paired = compute_paired_comparison(baseline_results, adaptive_results)
 
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "dataset_version": dataset_version,
+        "policy_version": policy_version,
+        "model_config": {
+            "baseline": "mock-model-stronger (fixed)",
+            "adaptive": "calculator + mock-retrieval + multimodal-processor + mock-model + mock-model-stronger + verifier",
+        },
+        "evaluation_methodology": (
+            "Paired evaluation on identical benchmark cases under identical adapter conditions. "
+            "Fixed Baseline always calls mock-model-stronger once without tools or retrieval. "
+            "Adaptive NeuroRoute plans a bounded DAG per input with verification and bounded recovery. "
+            "Mock measurements are explicitly separated from live provider measurements; costs are estimated."
+        ),
         "baseline": baseline_agg,
         "adaptive": adaptive_agg,
         "comparison": {
@@ -39,7 +50,9 @@ def generate_report(
             "model_calls_delta": (adaptive_agg.get("mean_model_calls") or 0) - (baseline_agg.get("mean_model_calls") or 0),
             "escalation_rate_delta": adaptive_agg.get("escalation_rate", 0) - baseline_agg.get("escalation_rate", 0),
             "abstention_rate_delta": adaptive_agg.get("abstention_rate", 0) - baseline_agg.get("abstention_rate", 0),
+            **paired,
         },
+        "case_comparisons": case_comparisons or [],
         "cases": {
             "baseline": baseline_results,
             "adaptive": adaptive_results,

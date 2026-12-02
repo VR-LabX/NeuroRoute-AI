@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, status
 from fastapi.responses import StreamingResponse
 
+from api.app.adapters.base import registry as adapter_registry
 from api.app.db import RunStore
 from api.app.evals.baseline import FixedBaselinePipeline
 from api.app.evals.metrics import compute_case_result
@@ -19,9 +20,16 @@ from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
 
 router = APIRouter()
 
-# Module-level store (single process MVP)
+# Module-level store and active executor registry (single process MVP)
 _store = RunStore(db_path="neuroroute.db")
 _preview_analyzer = EnhancedAnalyzer()
+_active_executors: Dict[str, BoundedExecutor] = {}
+
+
+@router.get("/api/components", response_model=Dict[str, Any])
+async def list_components() -> Dict[str, Any]:
+    """Return typed ComponentSpecs for all registered tools, retrieval, and model adapters."""
+    return {"components": [s.model_dump() for s in adapter_registry.specs()]}
 
 
 @router.get("/api/runs", response_model=Dict[str, Any])
@@ -33,9 +41,17 @@ async def list_runs(limit: int = 15) -> Dict[str, Any]:
 @router.post("/api/plan/preview", response_model=Dict[str, Any])
 async def preview_plan(request: RunRequest) -> Dict[str, Any]:
     """Dry-run route preview for Screen A ('Explore this request') without executing."""
-    decision = _preview_analyzer.analyze(
+    from api.app.optimizer import resolve_active_policy_mode
+
+    effective_mode, active_policy_id = resolve_active_policy_mode(
         request.query,
         request.mode,
+        request.files or [],
+        _preview_analyzer,
+    )
+    decision = _preview_analyzer.analyze(
+        request.query,
+        effective_mode,
         request.files or [],
         max_cost_usd=request.max_cost_usd,
         latency_target_ms=request.latency_target_ms,
@@ -43,6 +59,7 @@ async def preview_plan(request: RunRequest) -> Dict[str, Any]:
     )
     return {
         "preview_only": True,
+        "active_policy_id": active_policy_id,
         "task_type": decision.task_type,
         "complexity": decision.complexity,
         "evidence_required": decision.evidence_required,
@@ -106,8 +123,9 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
 
 async def _execute_background(run: Run, plan) -> None:
     """Run the executor, persist results / receipt, and close the SSE stream."""
+    executor = BoundedExecutor(run, plan, store=_store)
+    _active_executors[run.run_id] = executor
     try:
-        executor = BoundedExecutor(run, plan, store=_store)
         results = await executor.execute()
         run.results = results
 
@@ -115,19 +133,30 @@ async def _execute_background(run: Run, plan) -> None:
         receipt = executor.build_receipt(answer=answer)
         run.receipt = receipt
 
-        final_status = "abstained" if receipt.validation_status == "abstained" else "completed"
+        if receipt.validation_status == "cancelled":
+            final_status = "cancelled"
+        elif receipt.validation_status == "abstained":
+            final_status = "abstained"
+        else:
+            final_status = "completed"
         run.status = final_status
         _store.save_receipt(run.run_id, receipt)
         _store.update_run_status(run.run_id, final_status)
 
+        event_type = (
+            EventType.RUN_CANCELLED
+            if final_status == "cancelled"
+            else EventType.RUN_COMPLETED
+        )
         ev_done = Event(
             run_id=run.run_id,
-            event_type=EventType.RUN_COMPLETED,
+            event_type=event_type,
             status=final_status,
             payload={
                 "stop_reason": receipt.stop_reason,
                 "elapsed_ms": receipt.elapsed_ms,
                 "validation_status": receipt.validation_status,
+                "verification_outcome": receipt.verification_outcome,
                 "confidence": (
                     plan.dependencies.get("confidence", {})
                     if plan.dependencies
@@ -150,7 +179,24 @@ async def _execute_background(run: Run, plan) -> None:
         _store.save_event(ev_fail)
         await event_bus.publish(ev_fail)
     finally:
+        _active_executors.pop(run.run_id, None)
         await event_bus.close(run.run_id)
+
+
+@router.post("/api/runs/{run_id}/cancel", response_model=Dict[str, Any])
+async def cancel_run(run_id: str) -> Dict[str, Any]:
+    """Cancel an in-flight run cooperatively."""
+    run = _store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    executor = _active_executors.get(run_id)
+    if executor is not None:
+        executor.cancel()
+        return {"run_id": run_id, "status": "cancelling"}
+    if run.status in ("completed", "failed", "abstained", "cancelled"):
+        return {"run_id": run_id, "status": run.status}
+    _store.update_run_status(run_id, "cancelled")
+    return {"run_id": run_id, "status": "cancelled"}
 
 
 @router.get("/api/runs/{run_id}", response_model=Dict[str, Any])
@@ -192,7 +238,7 @@ async def stream_events(run_id: str) -> StreamingResponse:
             pass
 
         run = _store.get_run(run_id)
-        if run is not None and run.status in ("completed", "failed", "abstained"):
+        if run is not None and run.status in ("completed", "failed", "abstained", "cancelled"):
             return
 
         while True:
@@ -203,7 +249,7 @@ async def stream_events(run_id: str) -> StreamingResponse:
                 continue
             seen_ids.add(event.event_id)
             yield f"data: {json.dumps(event.model_dump())}\n\n"
-            if event.event_type == EventType.RUN_COMPLETED:
+            if event.event_type in (EventType.RUN_COMPLETED, EventType.RUN_CANCELLED):
                 break
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
@@ -360,6 +406,33 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
     }
 
 
+@router.get("/api/evals/latest", response_model=Dict[str, Any])
+async def get_latest_eval() -> Dict[str, Any]:
+    """Return the latest persisted benchmark report so page refresh preserves state."""
+    import glob
+    import os
+
+    files = sorted(glob.glob(os.path.join("evals", "reports", "eval_*.json")))
+    if not files:
+        return {"available": False}
+    latest_path = files[-1]
+    with open(latest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return {
+        "available": True,
+        "report_id": data.get("report_id"),
+        "dataset_version": data.get("dataset_version"),
+        "policy_version": data.get("policy_version", "routing-policy-v1.2"),
+        "total_cases": data.get("baseline", {}).get("total_cases", 0),
+        "baseline_summary": data.get("baseline", {}),
+        "adaptive_summary": data.get("adaptive", {}),
+        "comparison": data.get("comparison", {}),
+        "evaluation_methodology": data.get("evaluation_methodology"),
+        "cases": data.get("case_comparisons", []),
+        "json_path": latest_path,
+    }
+
+
 @router.post("/api/evals/run", response_model=Dict[str, Any])
 async def run_evals() -> Dict[str, Any]:
     """Run the benchmark suite: baseline vs adaptive on identical cases."""
@@ -371,3 +444,33 @@ async def run_evals() -> Dict[str, Any]:
         return result
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Benchmark failed: {exc}") from exc
+
+
+@router.get("/api/optimizer/latest", response_model=Dict[str, Any])
+async def get_optimizer_latest() -> Dict[str, Any]:
+    """Return the latest persisted held-out policy evaluation report and active policy ID."""
+    from api.app.optimizer import get_latest_policy_eval
+
+    return get_latest_policy_eval()
+
+
+@router.post("/api/optimizer/evaluate", response_model=Dict[str, Any])
+async def evaluate_optimizer(
+    incumbent_id: str = "v1_incumbent",
+    candidate_id: str = "v2_cost_quality_balanced",
+    promote: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate candidate routing policy on the held-out dataset and check promotion gates."""
+    try:
+        from api.app.optimizer import PolicyOptimizer
+
+        optimizer = PolicyOptimizer()
+        return await optimizer.evaluate(
+            incumbent_id=incumbent_id,
+            candidate_id=candidate_id,
+            promote=promote,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Policy evaluation failed: {exc}") from exc

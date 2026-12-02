@@ -3,12 +3,13 @@
 import { useEffect, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useEventSource } from "@/lib/useEventSource";
-import { getRun, replayRun } from "@/lib/api";
+import { getRun, replayRun, cancelRun } from "@/lib/api";
 import ExecutionGraph, { type GraphNode } from "@/components/ExecutionGraph";
 import MetricsDashboard from "@/components/MetricsDashboard";
 import ReceiptCard from "@/components/ReceiptCard";
 import TracePanel from "@/components/TracePanel";
 import SSEStatus from "@/components/SSEStatus";
+import MarkdownRenderer from "@/components/MarkdownRenderer";
 import {
   formatCost,
   formatMs,
@@ -32,6 +33,7 @@ import {
   Terminal,
   SkipBack,
   SkipForward,
+  Square,
 } from "lucide-react";
 import type { Run, RunEvent, RunMode, ReplayProofResponse } from "@/types";
 
@@ -69,10 +71,13 @@ export default function RunView({
   const router = useRouter();
   const [run, setRun] = useState<Run | null>(initialRun);
   const [events, setEvents] = useState<RunEvent[]>([]);
+  const [sseNodeStates, setSseNodeStates] = useState<Record<string, string>>({});
   const [connected, setConnected] = useState(false);
+  const [sseNonce, setSseNonce] = useState(0);
   const [activeTab, setActiveTab] = useState<ActiveTab>("overview");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
   const [replayData, setReplayData] = useState<ReplayProofResponse | null>(null);
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState("");
@@ -91,7 +96,8 @@ export default function RunView({
   const isTerminal =
     run?.status === "completed" ||
     run?.status === "failed" ||
-    run?.status === "abstained";
+    run?.status === "abstained" ||
+    run?.status === "cancelled";
 
   useEffect(() => {
     pollRun();
@@ -104,15 +110,25 @@ export default function RunView({
   }, [pollRun, isTerminal]);
 
   useEventSource(
-    runId,
+    `${runId}${sseNonce > 0 ? `?r=${sseNonce}` : ""}`.split("?")[0],
     useCallback(
       (event: RunEvent) => {
         setEvents((prev) =>
           prev.some((e) => e.event_id === event.event_id) ? prev : [...prev, event]
         );
+        if (event.node_id) {
+          if (event.event_type === "node.started") {
+            setSseNodeStates((s) => ({ ...s, [event.node_id!]: "running" }));
+          } else if (event.event_type === "node.completed") {
+            setSseNodeStates((s) => ({ ...s, [event.node_id!]: "completed" }));
+          } else if (event.event_type === "node.failed") {
+            setSseNodeStates((s) => ({ ...s, [event.node_id!]: event.status || "failed" }));
+          }
+        }
         if (
           event.event_type === "run.completed" ||
           event.event_type === "run.abstained" ||
+          event.event_type === "run.cancelled" ||
           event.event_type === "escalation.triggered"
         ) {
           pollRun();
@@ -123,6 +139,18 @@ export default function RunView({
     useCallback(() => setConnected(false), []),
     useCallback(() => setConnected(true), [])
   );
+
+  const handleCancel = useCallback(async () => {
+    setCancelling(true);
+    try {
+      await cancelRun(runId);
+      await pollRun();
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Cancel failed");
+    } finally {
+      setCancelling(false);
+    }
+  }, [runId, pollRun]);
 
   const handleRunReplayProof = useCallback(async () => {
     setReplayLoading(true);
@@ -140,7 +168,7 @@ export default function RunView({
 
   if (!run) {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+      <div className="min-h-screen bg-grid-pattern text-slate-100 flex items-center justify-center p-6">
         <div className="rounded-2xl border border-slate-800 bg-slate-900 p-8 max-w-md w-full text-center">
           <p className="text-sm text-slate-300 mb-4">
             {loadError ? loadError : "Loading execution state…"}
@@ -158,24 +186,6 @@ export default function RunView({
 
   const planNodes = run.plan?.nodes ?? [];
   const resultsMap = run.results ?? {};
-  const graphNodes: GraphNode[] = planNodes.map((n) => {
-    const result = resultsMap[n.node_id];
-    return {
-      id: n.node_id,
-      component: n.component,
-      component_type: n.component_type,
-      status: result?.status ?? "pending",
-      duration_ms: result?.duration_ms ?? null,
-      provider: result?.provider ?? null,
-      cost_usd: result?.cost_usd ?? null,
-      depends_on: n.depends_on,
-    };
-  });
-
-  const edges = planNodes.flatMap((n) =>
-    n.depends_on.map((dep) => ({ source: dep, target: n.node_id }))
-  );
-
   const receipt = run.receipt;
   const deps = run.plan?.dependencies ?? {};
   const analysis = deps.analysis as any;
@@ -184,6 +194,107 @@ export default function RunView({
   const verificationList = receipt?.evidence?.[0]?.verification ?? [];
   const escalationRounds = receipt?.evidence?.[0]?.escalation_rounds ?? 0;
   const escalationReason = receipt?.evidence?.[0]?.escalation_reason;
+
+  // Build full real-event-backed lifecycle graph:
+  // Request Analyzer -> Routing Planner -> Plan Nodes -> Verification Gate -> Termination
+  const analyzerId = "__analyzer__";
+  const plannerId = "__planner__";
+  const verifierGateId = "__verification_gate__";
+  const termId = "__termination__";
+
+  const hasPlan = Boolean(run.plan);
+  const validationEvents = events.filter((e) => e.event_type === "validation.completed");
+  const lastValidationEv = validationEvents[validationEvents.length - 1];
+  const gateStatus =
+    receipt != null
+      ? receipt.validation_status === "passed"
+        ? "completed"
+        : receipt.validation_status === "cancelled"
+        ? "cancelled"
+        : "failed"
+      : lastValidationEv
+      ? lastValidationEv.status === "completed"
+        ? "completed"
+        : "failed"
+      : "pending";
+
+  const termStatus =
+    run.status === "completed"
+      ? "completed"
+      : run.status === "cancelled"
+      ? "cancelled"
+      : run.status === "failed"
+      ? "failed"
+      : run.status === "abstained"
+      ? "skipped"
+      : "pending";
+
+  const executionGraphNodes: GraphNode[] = planNodes.map((n) => {
+    const result = resultsMap[n.node_id];
+    const liveStatus = result?.status ?? sseNodeStates[n.node_id] ?? "pending";
+    return {
+      id: n.node_id,
+      component: n.component,
+      component_type: n.component_type,
+      status: liveStatus,
+      duration_ms: result?.duration_ms ?? null,
+      provider: result?.provider ?? null,
+      cost_usd: result?.cost_usd ?? null,
+      depends_on: n.depends_on.length > 0 ? n.depends_on : [plannerId],
+    };
+  });
+
+  const terminalPlanNodeIds = executionGraphNodes
+    .filter((n) => !planNodes.some((other) => other.depends_on.includes(n.id)))
+    .map((n) => n.id);
+
+  const lifecycleNodes: GraphNode[] = [
+    {
+      id: analyzerId,
+      component: "request-analyzer",
+      component_type: analysis ? `${analysis.task_type} · ${analysis.risk} risk` : "triage",
+      status: hasPlan ? "completed" : "running",
+      duration_ms: 1,
+      provider: "deterministic",
+      cost_usd: 0,
+      depends_on: [],
+    },
+    {
+      id: plannerId,
+      component: "routing-planner",
+      component_type: `${run.mode} policy`,
+      status: hasPlan ? "completed" : "pending",
+      duration_ms: 1,
+      provider: "deterministic",
+      cost_usd: 0,
+      depends_on: [analyzerId],
+    },
+    ...executionGraphNodes,
+    {
+      id: verifierGateId,
+      component: "verification-gate",
+      component_type: receipt?.verification_outcome?.replace(/_/g, " ") || "evidence gate",
+      status: gateStatus,
+      duration_ms: null,
+      provider: "verifier",
+      cost_usd: null,
+      depends_on: terminalPlanNodeIds.length > 0 ? terminalPlanNodeIds : [plannerId],
+    },
+    {
+      id: termId,
+      component: "termination-node",
+      component_type: receipt?.stop_reason?.replace(/_/g, " ") || run.status,
+      status: termStatus,
+      duration_ms: receipt?.elapsed_ms ?? null,
+      provider: "controller",
+      cost_usd: receipt?.cost_usd ?? null,
+      depends_on: [verifierGateId],
+    },
+  ];
+
+  const edges = lifecycleNodes.flatMap((n) =>
+    n.depends_on.map((dep) => ({ source: dep, target: n.id }))
+  );
 
   const selectedPlanNode = planNodes.find((n) => n.node_id === selectedNodeId);
   const selectedNodeResult = selectedNodeId ? resultsMap[selectedNodeId] : undefined;
@@ -213,7 +324,6 @@ export default function RunView({
             </a>
           </div>
 
-          {/* Layered Presentation Switcher (Screen C §4) */}
           <div className="hidden md:flex items-center gap-1 bg-slate-900 border border-slate-800 rounded-xl p-1">
             <button
               type="button"
@@ -225,7 +335,7 @@ export default function RunView({
                   : "text-slate-400 hover:text-white"
               )}
             >
-              <Brain className="w-3.5 h-3.5" /> Result & Live Graph
+              <Brain className="w-3.5 h-3.5" /> Result &amp; Live Graph
             </button>
             <button
               type="button"
@@ -242,7 +352,7 @@ export default function RunView({
                   : "text-slate-400 hover:text-white"
               )}
             >
-              <GitCompare className="w-3.5 h-3.5" /> Route Replay & Proof
+              <GitCompare className="w-3.5 h-3.5" /> Route Replay &amp; Proof
             </button>
             <button
               type="button"
@@ -258,12 +368,32 @@ export default function RunView({
             </button>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
+            {!isTerminal && (
+              <button
+                type="button"
+                onClick={handleCancel}
+                disabled={cancelling}
+                className="px-3 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs font-semibold text-rose-300 hover:bg-rose-500/25 flex items-center gap-1.5"
+              >
+                <Square className="w-3 h-3" />
+                {cancelling ? "Cancelling…" : "Cancel"}
+              </button>
+            )}
             <SSEStatus connected={connected} />
+            {!connected && !isTerminal && (
+              <button
+                type="button"
+                onClick={() => setSseNonce((n) => n + 1)}
+                className="text-[11px] text-indigo-300 hover:text-white underline"
+              >
+                Reconnect
+              </button>
+            )}
             <button
               onClick={pollRun}
               className="p-2 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
-              title="Refresh"
+              title="Refresh run state"
             >
               <RefreshCw className="w-4 h-4" />
             </button>
@@ -299,6 +429,8 @@ export default function RunView({
                   ? "text-emerald-400"
                   : run.status === "abstained"
                   ? "text-amber-400"
+                  : run.status === "cancelled"
+                  ? "text-slate-300"
                   : run.status === "failed"
                   ? "text-rose-400"
                   : "text-blue-400 animate-pulse"
@@ -320,7 +452,7 @@ export default function RunView({
           </div>
         </div>
 
-        {/* 3-Axis Assessment & Routing Rationale Banner */}
+        {/* Routing Assessment Banner */}
         {analysis && (
           <div className="rounded-2xl border border-indigo-500/20 bg-indigo-950/20 p-4 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -400,33 +532,60 @@ export default function RunView({
           <>
             {receipt && (
               <div className="rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl p-6 space-y-5">
+                {receipt.verification_outcome === "demo" && (
+                  <div className="rounded-xl border border-purple-500/30 bg-purple-500/10 px-3.5 py-2.5 text-xs text-purple-200 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>DEMO / MOCK MODE:</strong> Simulated local adapter output — no external LLM inference or independent verification was performed.
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2 uppercase tracking-wider">
                     <Brain className="w-4 h-4 text-indigo-400" />
-                    {run.status === "abstained" ? "Qualified Abstention / Result" : "Verified Answer"}
+                    {run.status === "abstained"
+                      ? "Qualified Abstention / Result"
+                      : run.status === "cancelled"
+                      ? "Cancelled Execution"
+                      : receipt.verification_outcome === "demo"
+                      ? "Demo / Mock Output"
+                      : receipt.verification_outcome === "verified"
+                      ? "Verified Answer"
+                      : receipt.verification_outcome === "partially_verified"
+                      ? "Partially Verified Answer"
+                      : receipt.verification_outcome === "failed"
+                      ? "Execution / Verification Failed"
+                      : "Generated Answer (Unverified)"}
                   </h3>
                   <span
                     className={cn(
                       "px-2.5 py-1 rounded text-[11px] font-semibold uppercase border",
-                      receipt.validation_status === "passed"
+                      receipt.verification_outcome === "verified"
                         ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
-                        : receipt.validation_status === "failed"
+                        : receipt.verification_outcome === "partially_verified"
+                        ? "bg-blue-500/20 text-blue-300 border-blue-500/30"
+                        : receipt.verification_outcome === "demo"
+                        ? "bg-purple-500/20 text-purple-300 border-purple-500/30"
+                        : receipt.verification_outcome === "failed"
                         ? "bg-rose-500/20 text-rose-400 border-rose-500/30"
                         : "bg-amber-500/20 text-amber-300 border-amber-500/30"
                     )}
                   >
-                    {receipt.validation_status}
+                    {(receipt.verification_outcome || receipt.validation_status).replace(/_/g, " ")}
                   </span>
                 </div>
 
-                <div className="text-slate-100 leading-relaxed text-base whitespace-pre-wrap">
-                  {receipt.answer || "No answer generated (run abstained or failed)."}
-                </div>
+                {receipt.answer ? (
+                  <MarkdownRenderer content={receipt.answer} />
+                ) : (
+                  <p className="text-sm text-slate-400">
+                    No answer generated (run abstained, cancelled, or failed).
+                  </p>
+                )}
 
                 {receipt.citations && receipt.citations.length > 0 && (
                   <div className="pt-4 border-t border-slate-800">
                     <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2.5">
-                      Supporting Evidence & Citations ({receipt.citations.length})
+                      Supporting Evidence &amp; Citations ({receipt.citations.length})
                     </h4>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                       {receipt.citations.map((cit, i) => (
@@ -483,15 +642,15 @@ export default function RunView({
                         Live Execution Graph
                       </h3>
                       <span className="text-[11px] text-slate-400">
-                        (click any node to inspect why it ran)
+                        (click any node to inspect)
                       </span>
                     </div>
                     <span className="text-xs font-medium text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded">
-                      {graphNodes.length} nodes
+                      {lifecycleNodes.length} stages
                     </span>
                   </div>
                   <ExecutionGraph
-                    nodes={graphNodes}
+                    nodes={lifecycleNodes}
                     edges={edges}
                     selectedNodeId={selectedNodeId}
                     onSelectNode={(nid) =>
@@ -500,7 +659,39 @@ export default function RunView({
                   />
                 </div>
 
-                {/* 7-Question Interactive Node Inspector (§4 Screen B) */}
+                {/* Lifecycle Inspector for Analyzer / Planner / Gate / Termination */}
+                {selectedNodeId && selectedNodeId.startsWith("__") && (
+                  <div className="rounded-2xl border border-indigo-500/30 bg-slate-900 p-5 shadow-xl space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-sm font-bold text-white">
+                        {componentLabel(
+                          lifecycleNodes.find((n) => n.id === selectedNodeId)?.component || ""
+                        )}
+                      </h4>
+                      <button
+                        onClick={() => setSelectedNodeId(null)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <pre className="text-[11px] text-slate-300 bg-slate-950 border border-slate-800 rounded-xl p-3 overflow-x-auto max-h-56">
+                      {JSON.stringify(
+                        selectedNodeId === analyzerId
+                          ? analysis
+                          : selectedNodeId === plannerId
+                          ? { route: run.plan?.route, max_nodes: run.plan?.max_nodes, timeout_ms: run.plan?.timeout_ms }
+                          : selectedNodeId === verifierGateId
+                          ? { verification: verificationList, confidence: deps.confidence }
+                          : { stop_reason: receipt?.stop_reason, status: run.status, budget: receipt?.budget_consumption },
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </div>
+                )}
+
+                {/* 7-Question Interactive Node Inspector */}
                 {selectedPlanNode && (
                   <div className="rounded-2xl border border-indigo-500/30 bg-slate-900 p-5 shadow-xl space-y-4">
                     <div className="flex items-center justify-between">
@@ -523,7 +714,6 @@ export default function RunView({
                       </button>
                     </div>
 
-                    {/* Why selected & Next step */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                       <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3">
                         <div className="text-[10px] font-bold text-indigo-400 uppercase mb-1">
@@ -549,7 +739,7 @@ export default function RunView({
                       <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2.5">
                         <div className="text-slate-500 text-[10px] uppercase">Status</div>
                         <div className="font-semibold text-slate-200 capitalize mt-0.5">
-                          {selectedNodeResult?.status ?? "pending"}
+                          {selectedNodeResult?.status ?? sseNodeStates[selectedPlanNode.node_id] ?? "pending"}
                         </div>
                       </div>
                       <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2.5">
@@ -633,7 +823,7 @@ export default function RunView({
           </>
         )}
 
-        {/* TAB 2: ROUTE REPLAY & PROOF (§5) */}
+        {/* TAB 2: ROUTE REPLAY & PROOF */}
         {activeTab === "replay" && (
           <div className="space-y-6">
             <div className="rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
@@ -641,7 +831,7 @@ export default function RunView({
                 <div>
                   <h3 className="text-lg font-bold text-white flex items-center gap-2">
                     <GitCompare className="w-5 h-5 text-indigo-400" />
-                    Route Replay & Counterfactual Proof
+                    Route Replay &amp; Counterfactual Proof
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
                     Compare the recorded NeuroRoute execution against experimental counterfactual reruns on this exact input.
@@ -660,7 +850,6 @@ export default function RunView({
 
               {replayError && <p className="text-xs text-rose-400">{replayError}</p>}
 
-              {/* Step-by-Step Recorded Trace Scrubber */}
               {timelineEvents.length > 0 && (
                 <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4 space-y-3">
                   <div className="flex items-center justify-between text-xs">
@@ -716,11 +905,9 @@ export default function RunView({
                 </div>
               )}
 
-              {/* Counterfactual Side-by-Side Comparison */}
               {replayData && (
                 <>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    {/* Recorded NeuroRoute */}
                     <div className="rounded-xl border border-indigo-500/40 bg-indigo-950/20 p-4 space-y-2.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-indigo-300 uppercase">
@@ -752,7 +939,6 @@ export default function RunView({
                       </div>
                     </div>
 
-                    {/* Experimental Fixed Baseline */}
                     <div className="rounded-xl border border-slate-700 bg-slate-950/60 p-4 space-y-2.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-slate-300 uppercase">
@@ -784,7 +970,6 @@ export default function RunView({
                       </div>
                     </div>
 
-                    {/* Experimental Fast-Only */}
                     <div className="rounded-xl border border-slate-700 bg-slate-950/60 p-4 space-y-2.5">
                       <div className="flex items-center justify-between">
                         <span className="text-xs font-bold text-slate-300 uppercase">
@@ -817,7 +1002,6 @@ export default function RunView({
                     </div>
                   </div>
 
-                  {/* 4 Judge Proof Questions */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
                     {replayData.proof_questions.map((pq, i) => (
                       <div
@@ -835,7 +1019,7 @@ export default function RunView({
           </div>
         )}
 
-        {/* TAB 3: DEVELOPER TRACE (Advanced View) */}
+        {/* TAB 3: DEVELOPER TRACE */}
         {activeTab === "developer" && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <TracePanel events={events} showTrace={true} onToggle={() => {}} />

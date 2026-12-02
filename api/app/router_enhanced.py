@@ -10,9 +10,11 @@ Routing logic:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
+from api.app.adapters.base import registry as adapter_registry
 from api.app.analyzer import RequestAnalyzer
 
 
@@ -48,7 +50,8 @@ COST_ESTIMATES = {
     "mock-retrieval": 0.0015,
     "verifier": 0.002,
     "multimodal-processor": 0.001,
-    "hf-model": 0.005,
+    "hf-model-light": 0.001,
+    "hf-model": 0.008,
 }
 
 # Latency estimates per component (ms)
@@ -59,7 +62,8 @@ LATENCY_ESTIMATES = {
     "mock-retrieval": 250,
     "verifier": 150,
     "multimodal-processor": 200,
-    "hf-model": 700,
+    "hf-model-light": 350,
+    "hf-model": 1100,
 }
 
 # Quality thresholds per mode
@@ -152,6 +156,16 @@ class EnhancedAnalyzer:
             risk_separate_from_complexity=True,
         )
 
+    def _model_tiers(self) -> tuple[str, str]:
+        """Return (light_component, strong_component) using live HF when enabled & healthy."""
+        use_live = os.environ.get("USE_LIVE_HF", "").lower() in ("1", "true", "yes")
+        if use_live and not os.environ.get("PYTEST_CURRENT_TEST"):
+            hf_light = adapter_registry.get("hf-model-light")
+            hf_strong = adapter_registry.get("hf-model")
+            if hf_light and hf_light.health_check() and hf_strong and hf_strong.health_check():
+                return "hf-model-light", "hf-model"
+        return "mock-model", "mock-model-stronger"
+
     def _select_components(
         self,
         task_type: str,
@@ -162,12 +176,13 @@ class EnhancedAnalyzer:
         clarification_needed: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Select minimum sufficient components for the task."""
+        light_model, strong_model = self._model_tiers()
         components: list[str] = []
         parts: list[str] = []
         has_multimodal = "vision" in modalities or "audio" in modalities
 
         if clarification_needed:
-            return ["mock-model"], ["lightweight model to ask a clarifying question instead of guessing"]
+            return [light_model], ["lightweight model to ask a clarifying question instead of guessing"]
 
         if task_type == "arithmetic":
             components = ["calculator"]
@@ -181,38 +196,39 @@ class EnhancedAnalyzer:
         if task_type == "technical_diagnosis":
             components.extend(["mock-retrieval", "mock-retrieval"])
             model_comp = (
-                "mock-model-stronger"
+                strong_model
                 if mode == "high_assurance" or risk == "high"
-                else "mock-model"
+                else light_model
             )
             components.append(model_comp)
-            components.append("verifier")
             parts.append("parallel log + documentation retrieval")
-            parts.append(f"{model_comp.replace('mock-', '')} model for root-cause synthesis")
-            parts.append("independent verifier for evidence-gated diagnosis")
+            parts.append(f"{model_comp} model for root-cause synthesis")
+            if mode != "fast":
+                components.append("verifier")
+                parts.append("independent verifier for evidence-gated diagnosis")
         elif task_type == "document_qa":
             components.append("mock-retrieval")
             model_comp = (
-                "mock-model-stronger"
+                strong_model
                 if mode == "high_assurance" or risk == "high"
-                else "mock-model"
+                else light_model
             )
             components.append(model_comp)
             parts.append("retrieval for grounded passages")
-            parts.append(f"{model_comp.replace('mock-', '')} model for cited synthesis")
+            parts.append(f"{model_comp} model for cited synthesis")
             if mode == "high_assurance" or risk == "high":
                 components.append("verifier")
                 parts.append("independent verifier for evidence grounding")
         elif task_type == "current_facts":
             components.append("mock-retrieval")
             model_comp = (
-                "mock-model-stronger"
+                strong_model
                 if risk == "high" or mode == "high_assurance"
-                else "mock-model"
+                else light_model
             )
             components.append(model_comp)
             parts.append("retrieval for fresh source facts")
-            parts.append(f"{model_comp.replace('mock-', '')} model for synthesis")
+            parts.append(f"{model_comp} model for synthesis")
             if risk == "high" or mode == "high_assurance":
                 components.append("verifier")
                 parts.append("independent verifier for citation support")
@@ -220,9 +236,9 @@ class EnhancedAnalyzer:
             use_stronger = (
                 mode == "high_assurance" or risk == "high" or complexity == "high"
             )
-            model_comp = "mock-model-stronger" if use_stronger else "mock-model"
+            model_comp = strong_model if use_stronger else light_model
             components.append(model_comp)
-            parts.append(f"{model_comp.replace('mock-', '')} model for general reasoning")
+            parts.append(f"{model_comp} model for general reasoning")
             if risk == "high" or mode == "high_assurance":
                 components.append("verifier")
                 parts.append("independent verifier for safety and consistency")

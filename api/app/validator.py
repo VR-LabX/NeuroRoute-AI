@@ -26,6 +26,7 @@ class GraphValidator:
         "verifier": "verifier",
         "multimodal-processor": "multimodal",
         "hf-model": "model",
+        "hf-model-light": "model",
     }
 
     # Component -> required validators
@@ -37,6 +38,7 @@ class GraphValidator:
         "verifier": ["verification_check", "schema_check"],
         "multimodal-processor": ["multimodal_check", "schema_check"],
         "hf-model": ["schema_check"],
+        "hf-model-light": ["schema_check"],
     }
 
     # Hard bounds (enforced outside the model)

@@ -91,6 +91,16 @@ class Verifier:
         checks.append(schema_check)
         evidence.append({"check": "schema", "passed": schema_check.passed})
 
+        # Provider availability check (never treat an HTTP/402/provider error message as verified)
+        if isinstance(output, dict) and output.get("provider_error"):
+            prov_check = VerificationCheck(
+                name="provider_availability",
+                passed=False,
+                reason="live model provider returned an error or was unreachable",
+            )
+            checks.append(prov_check)
+            evidence.append({"check": "provider_availability", "passed": False})
+
         # Evidence sufficiency check (catches ungrounded preliminary drafts)
         if isinstance(output, dict) and output.get("simulated_low_confidence"):
             ev_check = VerificationCheck(

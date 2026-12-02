@@ -1,22 +1,37 @@
-"""Provider-neutral model adapter interface and registry.
+"""Provider-neutral model adapter interface and component registry.
 
-All model adapters implement the same interface:
-
-    generate(request, model_config) -> AdapterResult
-
-where AdapterResult normalizes provider outputs (text, usage, cost, metadata)
-so the routing/execution logic never depends on a specific vendor API.
-
-Hugging Face is treated as an optional provider adapter — never the orchestrator.
+All model/tool adapters implement ModelAdapter and declare a typed
+ComponentSpec (component ID, capabilities, input/output schemas, provider/model
+identity, availability, timeout/retry limits, and estimated resource cost).
 """
 
 from __future__ import annotations
 
-import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
+from pydantic import BaseModel, Field
+
 from packages.shared_schemas.schemas import CostBasis, NodeResult
+
+
+class ComponentSpec(BaseModel):
+    """Typed declaration for every registered NeuroRoute component."""
+
+    component_id: str
+    component_type: str
+    capabilities: List[str] = Field(default_factory=list)
+    input_schema: Dict[str, str] = Field(default_factory=dict)
+    output_schema: Dict[str, str] = Field(default_factory=dict)
+    provider: str
+    model: Optional[str] = None
+    tier: str = "lightweight"
+    available: bool = True
+    is_mock: bool = False
+    timeout_ms: int = 10000
+    max_retries: int = 2
+    estimated_cost_usd: Optional[float] = None
+    estimated_latency_ms: int = 100
 
 
 class AdapterResult:
@@ -46,9 +61,24 @@ class AdapterResult:
         self.metadata = metadata or {}
 
     def to_node_result(self, node_id: str) -> NodeResult:
+        if self.metadata.get("provider_error"):
+            return NodeResult(
+                node_id=node_id,
+                status="failed",
+                output={
+                    "text": self.output,
+                    "model": self.model,
+                    **self.metadata,
+                },
+                error=self.output,
+                duration_ms=self.duration_ms,
+                provider=self.provider,
+                usage=self.usage,
+                cost_basis=self.cost_basis,
+                cost_usd=self.cost_usd,
+            )
+
         output: Dict[str, Any] = {"text": self.output}
-        # Include structured metadata (passages, sources, etc.) in output so
-        # the UI can display evidence without digging into metadata.
         if self.metadata:
             output.update(self.metadata)
         return NodeResult(
@@ -64,13 +94,7 @@ class AdapterResult:
 
 
 class ModelAdapter(ABC):
-    """Abstract base class for all model providers.
-
-    Subclasses must implement generate(). Providers are responsible for:
-    - Normalizing their API response into AdapterResult
-    - Recording whether cost is metered, estimated, or unavailable
-    - Handling their own auth (HF_TOKEN, API keys) from backend env only
-    """
+    """Abstract base class for all registered adapters."""
 
     def __init__(self, name: str, tier: str = "lightweight") -> None:
         self.name = name
@@ -80,25 +104,53 @@ class ModelAdapter(ABC):
     async def generate(
         self, request: Dict[str, Any], model_config: Dict[str, Any]
     ) -> AdapterResult:
-        """Generate a completion for the given request."""
+        """Generate a completion or tool output for the given request."""
 
     def health_check(self) -> bool:
         """Return True if the provider is reachable/configured."""
         return True
 
+    def describe(self) -> ComponentSpec:
+        """Return typed capability and resource metadata for this component."""
+        is_mock = "mock" in self.name
+        return ComponentSpec(
+            component_id=self.name,
+            component_type="model",
+            capabilities=["text_generation"],
+            input_schema={"prompt": "str", "sources": "list[dict]"},
+            output_schema={"text": "str"},
+            provider="mock" if is_mock else "custom",
+            model=self.name,
+            tier=self.tier,
+            available=self.health_check(),
+            is_mock=is_mock,
+            timeout_ms=10000,
+            max_retries=2,
+            estimated_cost_usd=0.01 if self.tier == "stronger" else 0.0008,
+            estimated_latency_ms=800 if self.tier == "stronger" else 120,
+        )
 
-# ---------------------------------------------------------------------------
-# Adapter registry
-# ---------------------------------------------------------------------------
+
+CALCULATOR_SPEC = ComponentSpec(
+    component_id="calculator",
+    component_type="calculator",
+    capabilities=["deterministic_arithmetic", "ast_safe_eval"],
+    input_schema={"expression": "str"},
+    output_schema={"result": "number", "expression": "str"},
+    provider="deterministic",
+    model="ast-evaluator-v1",
+    tier="deterministic",
+    available=True,
+    is_mock=False,
+    timeout_ms=5000,
+    max_retries=2,
+    estimated_cost_usd=0.0,
+    estimated_latency_ms=5,
+)
 
 
 class AdapterRegistry:
-    """Maps registered component names to adapter instances.
-
-    The planner/executor consult this registry — it is the single source of
-    truth for which components are available. Adding a new provider means
-    registering one adapter here; routing logic never changes.
-    """
+    """Maps registered component IDs to adapter instances and ComponentSpecs."""
 
     def __init__(self) -> None:
         self._adapters: Dict[str, ModelAdapter] = {}
@@ -112,9 +164,15 @@ class AdapterRegistry:
     def list(self) -> List[str]:
         return sorted(self._adapters.keys())
 
+    def specs(self) -> List[ComponentSpec]:
+        """Return specs for all registered adapters plus built-in deterministic tools."""
+        result = [CALCULATOR_SPEC]
+        for name in self.list():
+            result.append(self._adapters[name].describe())
+        return result
+
     def __contains__(self, component_name: str) -> bool:
         return component_name in self._adapters
 
 
-# Global registry — populated at app startup
 registry = AdapterRegistry()

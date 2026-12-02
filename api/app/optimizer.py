@@ -1,0 +1,477 @@
+"""Policy optimizer and held-out promotion workflow for NeuroRoute.
+
+Aggregates historical execution telemetry by (task_type, route), scores versioned
+candidate routing policies with a constrained utility objective, evaluates
+incumbent vs. candidate policies on a stratified held-out dataset, checks
+deterministic promotion gates, and writes versioned policy evaluation reports.
+
+Live routing configuration is NEVER mutated automatically unless promotion gates
+pass AND explicit promotion is requested.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from api.app.evals.adaptive import AdaptivePipelineRunner
+from api.app.evals.dataset import EvalDataset
+from api.app.evals.metrics import aggregate, compute_case_result, percentile
+from api.app.router_enhanced import EnhancedAnalyzer
+
+DEFAULT_HELDOUT_PATH = os.path.join("evals", "datasets", "heldout_v1.jsonl")
+DEFAULT_POLICIES_DIR = os.path.join("evals", "policies")
+DEFAULT_REPORTS_DIR = os.path.join("evals", "reports")
+ACTIVE_POLICY_FILE = os.path.join(DEFAULT_POLICIES_DIR, "active_policy.json")
+
+
+@dataclass(frozen=True)
+class CandidatePolicy:
+    """Versioned routing policy configuration."""
+
+    policy_id: str
+    version: str
+    description: str
+    downgrade_low_risk_high_assurance: bool = False
+    prefer_fast_for_low_complexity_general: bool = False
+    cost_penalty_weight: float = 20.0
+    latency_penalty_per_sec: float = 0.15
+    failure_penalty_weight: float = 1.0
+
+
+POLICY_CANDIDATES: dict[str, CandidatePolicy] = {
+    "v1_incumbent": CandidatePolicy(
+        policy_id="v1_incumbent",
+        version="routing-policy-v1.2",
+        description="Incumbent adaptive policy: honors requested mode directly with risk/complexity escalation.",
+        downgrade_low_risk_high_assurance=False,
+        prefer_fast_for_low_complexity_general=False,
+    ),
+    "v2_cost_quality_balanced": CandidatePolicy(
+        policy_id="v2_cost_quality_balanced",
+        version="routing-policy-v2.0-candidate",
+        description=(
+            "Constrained cost-quality policy: trims redundant strong-tier/verifier overhead on low-risk "
+            "non-recovery requests while preserving full assurance for high/moderate-risk and recovery paths."
+        ),
+        downgrade_low_risk_high_assurance=True,
+        prefer_fast_for_low_complexity_general=True,
+    ),
+}
+
+
+def get_active_policy_id(policies_dir: Optional[str] = None) -> str:
+    """Return the currently active policy ID without mutating state."""
+    policy_file = os.path.join(policies_dir or DEFAULT_POLICIES_DIR, "active_policy.json")
+    if os.path.exists(policy_file):
+        try:
+            with open(policy_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            pid = str(data.get("active_policy_id", "v1_incumbent"))
+            if pid in POLICY_CANDIDATES:
+                return pid
+        except (OSError, ValueError):
+            pass
+    return "v1_incumbent"
+
+
+def resolve_mode_for_policy(
+    policy: CandidatePolicy,
+    query: str,
+    requested_mode: str,
+    files: Optional[list[dict[str, Any]]] = None,
+    analyzer: Optional[EnhancedAnalyzer] = None,
+) -> str:
+    """Resolve effective execution mode under a candidate or active policy."""
+    if not (policy.downgrade_low_risk_high_assurance or policy.prefer_fast_for_low_complexity_general):
+        return requested_mode
+
+    q_lower = query.lower()
+    if "[trigger-recovery]" in q_lower or "trigger recovery" in q_lower:
+        return requested_mode
+
+    file_list = files or []
+    eng = analyzer or EnhancedAnalyzer()
+    analysis = eng.analyze(query, requested_mode, file_list)
+    if analysis.risk != "low" or analysis.clarification_needed or analysis.task_type == "technical_diagnosis":
+        return requested_mode
+
+    if policy.downgrade_low_risk_high_assurance and requested_mode == "high_assurance":
+        return "balanced"
+
+    if (
+        policy.prefer_fast_for_low_complexity_general
+        and requested_mode == "balanced"
+        and analysis.complexity == "low"
+        and analysis.task_type == "general"
+        and not file_list
+    ):
+        return "fast"
+
+    return requested_mode
+
+
+def resolve_active_policy_mode(
+    query: str,
+    requested_mode: str,
+    files: Optional[list[dict[str, Any]]] = None,
+    analyzer: Optional[EnhancedAnalyzer] = None,
+) -> tuple[str, str]:
+    """Return (effective_mode, active_policy_id) using the currently promoted policy."""
+    pid = get_active_policy_id()
+    policy = POLICY_CANDIDATES[pid]
+    return resolve_mode_for_policy(policy, query, requested_mode, files, analyzer), pid
+
+
+def get_latest_policy_eval(policies_dir: Optional[str] = None) -> dict[str, Any]:
+    """Load the latest persisted policy evaluation report if available."""
+    target_dir = policies_dir or DEFAULT_POLICIES_DIR
+    files = sorted(glob.glob(os.path.join(target_dir, "policy_eval_*.json")))
+    if not files:
+        return {
+            "available": False,
+            "active_policy_id": get_active_policy_id(target_dir),
+            "active_policy_version": POLICY_CANDIDATES[get_active_policy_id(target_dir)].version,
+        }
+    latest_path = files[-1]
+    try:
+        with open(latest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["available"] = True
+        data["active_policy_id"] = get_active_policy_id(target_dir)
+        data["active_policy_version"] = POLICY_CANDIDATES[data["active_policy_id"]].version
+        return data
+    except (OSError, ValueError):
+        return {"available": False, "active_policy_id": get_active_policy_id(target_dir)}
+
+
+class PolicyOptimizer:
+    """Offline policy optimization and held-out promotion evaluator."""
+
+    def __init__(
+        self,
+        heldout_path: Optional[str] = None,
+        policies_dir: Optional[str] = None,
+        reports_dir: Optional[str] = None,
+    ) -> None:
+        self.heldout_path = heldout_path or DEFAULT_HELDOUT_PATH
+        self.policies_dir = policies_dir or DEFAULT_POLICIES_DIR
+        self.reports_dir = reports_dir or DEFAULT_REPORTS_DIR
+        self._analyzer = EnhancedAnalyzer()
+
+    def aggregate_telemetry(self) -> list[dict[str, Any]]:
+        """Aggregate historical eval telemetry grouped by (task_type, route)."""
+        files = sorted(glob.glob(os.path.join(self.reports_dir, "eval_*.json")))
+        if not files:
+            return []
+
+        latest_path = files[-1]
+        try:
+            with open(latest_path, "r", encoding="utf-8") as f:
+                report = json.load(f)
+        except (OSError, ValueError):
+            return []
+
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        for case in report.get("case_comparisons", []):
+            adaptive = case.get("adaptive") or {}
+            category = str(case.get("category") or "general")
+            route_list = adaptive.get("components_used") or []
+            route_key = " -> ".join(route_list) if isinstance(route_list, list) else str(route_list)
+            bucket = groups.setdefault(
+                (category, route_key or "unknown"),
+                {
+                    "task_type": category,
+                    "route": route_key or "unknown",
+                    "count": 0,
+                    "correct": 0,
+                    "scorable": 0,
+                    "failures": 0,
+                    "escalations": 0,
+                    "costs": [],
+                    "latencies": [],
+                },
+            )
+            bucket["count"] += 1
+            corr = adaptive.get("correctness")
+            if corr in ("correct", "incorrect"):
+                bucket["scorable"] += 1
+                if corr == "correct":
+                    bucket["correct"] += 1
+            if adaptive.get("status") == "failed" or adaptive.get("budget_violation"):
+                bucket["failures"] += 1
+            if adaptive.get("escalated"):
+                bucket["escalations"] += 1
+            if adaptive.get("cost_usd") is not None:
+                bucket["costs"].append(float(adaptive["cost_usd"]))
+            if adaptive.get("elapsed_ms") is not None:
+                bucket["latencies"].append(float(adaptive["elapsed_ms"]))
+
+        summary: list[dict[str, Any]] = []
+        incumbent = POLICY_CANDIDATES["v1_incumbent"]
+        for (_, _), bucket in sorted(groups.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+            acc = (
+                round(bucket["correct"] / bucket["scorable"], 4)
+                if bucket["scorable"] > 0
+                else None
+            )
+            mean_cost = (
+                round(sum(bucket["costs"]) / len(bucket["costs"]), 6)
+                if bucket["costs"]
+                else 0.0
+            )
+            sorted_lat = sorted(bucket["latencies"])
+            p95_lat = percentile(sorted_lat, 95)
+            failure_rate = round(bucket["failures"] / bucket["count"], 4)
+            utility = self._compute_utility(
+                policy=incumbent,
+                accuracy=acc if acc is not None else 1.0,
+                mean_cost_usd=mean_cost,
+                p95_latency_ms=p95_lat or 0.0,
+                failure_rate=failure_rate,
+            )
+            summary.append(
+                {
+                    "task_type": bucket["task_type"],
+                    "route": bucket["route"],
+                    "sample_count": bucket["count"],
+                    "accuracy": acc,
+                    "mean_cost_usd": mean_cost,
+                    "p95_latency_ms": round(p95_lat, 2) if p95_lat is not None else None,
+                    "failure_rate": failure_rate,
+                    "escalation_rate": round(bucket["escalations"] / bucket["count"], 4),
+                    "utility_score": utility,
+                }
+            )
+        return summary
+
+    def _compute_utility(
+        self,
+        policy: CandidatePolicy,
+        accuracy: float,
+        mean_cost_usd: float,
+        p95_latency_ms: float,
+        failure_rate: float,
+    ) -> float:
+        """Compute constrained scalar utility: reward accuracy, penalize cost/latency/failures."""
+        score = (
+            accuracy
+            - policy.cost_penalty_weight * mean_cost_usd
+            - policy.latency_penalty_per_sec * (p95_latency_ms / 1000.0)
+            - policy.failure_penalty_weight * failure_rate
+        )
+        return round(score, 4)
+
+    def _effective_mode(
+        self,
+        policy: CandidatePolicy,
+        query: str,
+        requested_mode: str,
+        files: list[dict[str, Any]],
+    ) -> str:
+        """Determine the candidate policy's effective execution mode for a case."""
+        return resolve_mode_for_policy(policy, query, requested_mode, files, self._analyzer)
+
+    async def _evaluate_policy_on_dataset(
+        self,
+        policy: CandidatePolicy,
+        dataset: EvalDataset,
+    ) -> dict[str, Any]:
+        """Run every case in the held-out dataset under the specified policy."""
+        runner = AdaptivePipelineRunner()
+        case_results: list[dict[str, Any]] = []
+        per_case_records: list[dict[str, Any]] = []
+
+        for case in dataset:
+            effective_mode = self._effective_mode(policy, case.query, case.mode, case.files)
+            raw_out = await runner.run(
+                case.query,
+                mode=effective_mode,
+                files=case.files,
+                bypass_active_policy=True,
+            )
+            metrics = compute_case_result(case.category, case.expected_answer, raw_out)
+            case_results.append(metrics)
+            per_case_records.append(
+                {
+                    "case_id": case.case_id,
+                    "category": case.category,
+                    "requested_mode": case.mode,
+                    "effective_mode": effective_mode,
+                    "components_used": raw_out.get("components_used", []),
+                    "correctness": metrics["correctness"],
+                    "elapsed_ms": metrics["elapsed_ms"],
+                    "cost_usd": metrics["cost_usd"],
+                    "status": metrics["status"],
+                    "budget_violation": metrics["budget_violation"],
+                }
+            )
+
+        summary = aggregate(case_results)
+        acc = summary.get("accuracy") or 0.0
+        total_cases = int(summary.get("total_cases") or 0)
+        mean_cost = float(summary.get("mean_cost_usd") or 0.0)
+        summary["total_cost_usd"] = round(mean_cost * total_cases, 6)
+        failure_rate = float(summary.get("failure_rate") or 0.0)
+        if total_cases > 0:
+            failure_rate += int(summary.get("budget_violation_count") or 0) / total_cases
+        utility = self._compute_utility(
+            policy=policy,
+            accuracy=acc,
+            mean_cost_usd=mean_cost,
+            p95_latency_ms=float(summary.get("p95_latency_ms") or 0.0),
+            failure_rate=failure_rate,
+        )
+        summary["utility_score"] = utility
+        summary["policy_id"] = policy.policy_id
+        summary["policy_version"] = policy.version
+        return {"summary": summary, "cases": per_case_records}
+
+    def check_promotion_gates(
+        self,
+        incumbent: dict[str, Any],
+        candidate: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Evaluate deterministic non-regression + efficiency promotion gates."""
+        inc_acc = incumbent.get("accuracy")
+        cand_acc = candidate.get("accuracy")
+        no_accuracy_regression = (
+            True
+            if inc_acc is None or cand_acc is None
+            else float(cand_acc) >= float(inc_acc)
+        )
+
+        inc_fail_metric = float(incumbent.get("failure_rate", 0.0)) + int(
+            incumbent.get("failure_count", 0)
+        ) + int(incumbent.get("budget_violation_count", 0))
+        cand_fail_metric = float(candidate.get("failure_rate", 0.0)) + int(
+            candidate.get("failure_count", 0)
+        ) + int(candidate.get("budget_violation_count", 0))
+        no_failure_regression = cand_fail_metric <= inc_fail_metric
+
+        inc_cost = float(
+            incumbent.get("total_cost_usd", incumbent.get("mean_cost_usd", 0.0)) or 0.0
+        )
+        cand_cost = float(
+            candidate.get("total_cost_usd", candidate.get("mean_cost_usd", 0.0)) or 0.0
+        )
+        inc_p95 = incumbent.get("p95_latency_ms")
+        cand_p95 = candidate.get("p95_latency_ms")
+        improved_efficiency = (cand_cost < inc_cost) or (
+            inc_p95 is not None and cand_p95 is not None and float(cand_p95) < float(inc_p95)
+        )
+
+        utility_improved = float(candidate.get("utility_score", 0.0)) >= float(
+            incumbent.get("utility_score", 0.0)
+        )
+
+        all_passed = (
+            no_accuracy_regression
+            and no_failure_regression
+            and improved_efficiency
+            and utility_improved
+        )
+
+        return {
+            "passed": all_passed,
+            "checks": {
+                "no_accuracy_regression": no_accuracy_regression,
+                "no_failure_regression": no_failure_regression,
+                "improved_cost_or_p95_latency": improved_efficiency,
+                "utility_non_regression": utility_improved,
+            },
+            "deltas": {
+                "accuracy_delta": (
+                    round(float(cand_acc) - float(inc_acc), 4)
+                    if inc_acc is not None and cand_acc is not None
+                    else None
+                ),
+                "cost_delta_usd": round(cand_cost - inc_cost, 6),
+                "p95_latency_delta_ms": (
+                    round(float(cand_p95) - float(inc_p95), 2)
+                    if inc_p95 is not None and cand_p95 is not None
+                    else None
+                ),
+                "utility_delta": round(
+                    float(candidate.get("utility_score", 0.0))
+                    - float(incumbent.get("utility_score", 0.0)),
+                    4,
+                ),
+            },
+        }
+
+    async def evaluate(
+        self,
+        incumbent_id: str = "v1_incumbent",
+        candidate_id: str = "v2_cost_quality_balanced",
+        promote: bool = False,
+    ) -> dict[str, Any]:
+        """Run telemetry aggregation, held-out comparison, and promotion gate checks."""
+        if incumbent_id not in POLICY_CANDIDATES:
+            raise ValueError(f"Unknown incumbent policy: {incumbent_id}")
+        if candidate_id not in POLICY_CANDIDATES:
+            raise ValueError(f"Unknown candidate policy: {candidate_id}")
+
+        dataset = EvalDataset(self.heldout_path)
+        telemetry_summary = self.aggregate_telemetry()
+
+        incumbent_policy = POLICY_CANDIDATES[incumbent_id]
+        candidate_policy = POLICY_CANDIDATES[candidate_id]
+
+        incumbent_eval = await self._evaluate_policy_on_dataset(incumbent_policy, dataset)
+        candidate_eval = await self._evaluate_policy_on_dataset(candidate_policy, dataset)
+
+        gates = self.check_promotion_gates(
+            incumbent_eval["summary"], candidate_eval["summary"]
+        )
+
+        promoted = bool(promote and gates["passed"])
+        active_before = get_active_policy_id(self.policies_dir)
+        active_after = candidate_id if promoted else active_before
+
+        os.makedirs(self.policies_dir, exist_ok=True)
+        if promoted:
+            with open(
+                os.path.join(self.policies_dir, "active_policy.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(
+                    {
+                        "active_policy_id": candidate_id,
+                        "policy_version": candidate_policy.version,
+                        "promoted_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    f,
+                    indent=2,
+                )
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(self.policies_dir, f"policy_eval_{ts}.json")
+        payload = {
+            "evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "heldout_dataset": self.heldout_path,
+            "heldout_dataset_version": dataset.version,
+            "heldout_case_count": len(dataset),
+            "incumbent": asdict(incumbent_policy),
+            "candidate": asdict(candidate_policy),
+            "telemetry_by_task_route": telemetry_summary,
+            "incumbent_summary": incumbent_eval["summary"],
+            "candidate_summary": candidate_eval["summary"],
+            "promotion_gates": gates,
+            "promotion_requested": promote,
+            "promoted": promoted,
+            "live_routing_mutated": promoted,
+            "active_policy_before": active_before,
+            "active_policy_after": active_after,
+            "candidate_case_results": candidate_eval["cases"],
+            "artifact_path": out_path,
+        }
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+
+        return payload

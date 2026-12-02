@@ -26,7 +26,9 @@ class FixedBaselinePipeline:
     def __init__(self) -> None:
         self.adapter = adapter_registry.get("mock-model-stronger")
         if self.adapter is None:
-            raise RuntimeError("mock-model-stronger adapter not registered")
+            from api.app.adapters.stronger import StrongerMockModelAdapter
+
+            self.adapter = StrongerMockModelAdapter()
 
     async def run(self, query: str, mode: str = "balanced") -> dict[str, Any]:
         """Run the fixed baseline pipeline on a single query.

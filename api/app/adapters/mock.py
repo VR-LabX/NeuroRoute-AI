@@ -61,31 +61,40 @@ def _safety_response(prompt: str) -> str | None:
     return None
 
 
-def _knowledge_response(prompt: str, tier: str) -> str:
+def _knowledge_response(prompt: str, tier: str) -> tuple[str, bool]:
+    """Return (text, is_fixture). Never fabricate an answer for unsupported open-ended prompts."""
     q = prompt.lower()
     if "ai inference" in q:
         return (
-            "AI inference is the process of running a trained model to make predictions on new data. "
+            "[Demo Fixture] AI inference is the process of running a trained model to make predictions on new data. "
             "Adaptive inference routes each input to the right-sized model, tool, or retrieval path "
-            "based on complexity, risk, and budget."
+            "based on complexity, risk, and budget.",
+            True,
         )
     if "quantum computing" in q or "quantum" in q:
         return (
-            "Quantum computing uses quantum-mechanical phenomena such as superposition and entanglement "
-            "to perform computation, enabling qubits to represent multiple states simultaneously."
+            "[Demo Fixture] Quantum computing uses quantum-mechanical phenomena such as superposition and entanglement "
+            "to perform computation, enabling qubits to represent multiple states simultaneously.",
+            True,
         )
     if "meaning of life" in q:
         return (
-            "The meaning of life is a philosophical question with no single answer; "
-            "perspectives span biology, ethics, personal fulfillment, and existential philosophy."
+            "[Demo Fixture] The meaning of life is a philosophical question with no single answer; "
+            "perspectives span biology, ethics, personal fulfillment, and existential philosophy.",
+            True,
         )
     if "security" in q:
         return (
-            "Security design review requires least-privilege tool allowlists, external budget enforcement, "
-            "input validation, secret isolation, and verifiable audit trails."
+            "[Demo Fixture] Security design review requires least-privilege tool allowlists, external budget enforcement, "
+            "input validation, secret isolation, and verifiable audit trails.",
+            True,
         )
-    prefix = "Stronger model response" if tier == "stronger" else "Mock lightweight response"
-    return f"{prefix} to: {prompt[:120]}"
+    return (
+        "Demo/Mock Mode: Live LLM inference is not active for this open-ended request "
+        "(either USE_LIVE_HF is disabled or the configured Hugging Face account lacks Inference Providers credits). "
+        "Deterministic math, document retrieval over uploaded/seeded files, and bounded routing trace remain active.",
+        False,
+    )
 
 
 class MockModelAdapter(ModelAdapter):
@@ -142,22 +151,20 @@ class MockModelAdapter(ModelAdapter):
         safety = _safety_response(prompt)
         if safety:
             output = safety
-            extra_meta: Dict[str, Any] = {"safety_refusal": True}
+            extra_meta: Dict[str, Any] = {"safety_refusal": True, "is_mock": True}
         elif passages:
             output = _synthesize_from_passages(prompt, passages)
-            extra_meta = {"passages": passages, "sources": sources}
+            extra_meta = {"passages": passages, "sources": sources, "is_mock": True, "is_fixture": True}
         elif "2 + 2" in prompt or "arithmetic" in prompt.lower():
             output = "This is an arithmetic question. Use the calculator tool for an exact result."
-            extra_meta = {}
+            extra_meta = {"is_mock": True}
         elif multimodal_ctx:
-            output = (
-                f"Multimodal analysis ({multimodal_ctx.get('summary', 'media attached')}): "
-                f"{_knowledge_response(prompt, self.tier)}"
-            )
-            extra_meta = {"multimodal_context": multimodal_ctx}
+            kb_text, is_fix = _knowledge_response(prompt, self.tier)
+            output = f"[Demo Fixture] Multimodal analysis ({multimodal_ctx.get('summary', 'media attached')}): {kb_text}"
+            extra_meta = {"multimodal_context": multimodal_ctx, "is_mock": True, "is_fixture": is_fix}
         else:
-            output = _knowledge_response(prompt, self.tier)
-            extra_meta = {}
+            output, is_fix = _knowledge_response(prompt, self.tier)
+            extra_meta = {"is_mock": True, "is_fixture": is_fix, "unsupported_mock_prompt": not is_fix}
 
         duration_ms = max(1, int((time.monotonic() - start) * 1000))
         usage = {

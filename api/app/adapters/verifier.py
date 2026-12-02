@@ -9,7 +9,7 @@ import asyncio
 import time
 from typing import Any, Dict, List
 
-from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
+from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
 
 
 class VerifierAdapter(ModelAdapter):
@@ -18,6 +18,24 @@ class VerifierAdapter(ModelAdapter):
     def __init__(self, name: str = "verifier") -> None:
         super().__init__(name=name, tier="verifier")
         _registry.register(name, self)
+
+    def describe(self) -> ComponentSpec:
+        return ComponentSpec(
+            component_id=self.name,
+            component_type="verifier",
+            capabilities=["source_grounding_check", "safety_policy_check", "non_empty_check"],
+            input_schema={"candidate_answer": "str", "passages": "list[dict]", "risk": "str"},
+            output_schema={"text": "str", "verified": "bool", "decision": "str"},
+            provider="verifier",
+            model="deterministic-verifier-v1",
+            tier=self.tier,
+            available=True,
+            is_mock=False,
+            timeout_ms=6000,
+            max_retries=1,
+            estimated_cost_usd=0.002,
+            estimated_latency_ms=150,
+        )
 
     async def generate(
         self, request: Dict[str, Any], model_config: Dict[str, Any]

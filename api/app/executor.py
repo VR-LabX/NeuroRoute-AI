@@ -1,10 +1,4 @@
-"""Bounded DAG executor with confidence check and escalation (Stages 4-6).
-
-Runs nodes from a Plan, preserving dependency order, running independent nodes
-concurrently, propagating upstream retrieval/multimodal/candidate outputs into
-dependent nodes, emitting structured events, and enforcing per-node timeouts,
-retry limits, max node count, max depth, and total timeout.
-"""
+"""Bounded DAG executor with budget controller, cancellation, confidence check, and escalation (Stages 4-6)."""
 
 import asyncio
 import time
@@ -20,10 +14,11 @@ from packages.shared_schemas.schemas import (
     Run,
 )
 from api.app.adapters.base import AdapterResult, registry as adapter_registry
-from api.app.tools.calculator import run_calculator
+from api.app.budget import BudgetController
 from api.app.confidence import ConfidenceChecker
 from api.app.escalation import EscalationController
 from api.app.events import event_bus
+from api.app.tools.calculator import run_calculator
 from api.app.verification import Verifier
 
 
@@ -35,7 +30,6 @@ def extract_clean_answer(
     plan: Plan, results: Dict[str, NodeResult]
 ) -> Optional[str]:
     """Select the final human-readable answer from terminal completed nodes."""
-    # Walk nodes in reverse plan order so terminal synthesis/verifier/calculator wins
     for node in reversed(plan.nodes):
         res = results.get(node.node_id)
         if not res or res.status != "completed" or not res.output:
@@ -61,7 +55,7 @@ def extract_clean_answer(
 
 
 class BoundedExecutor:
-    """Executes a Plan as a bounded DAG, with confidence check and escalation."""
+    """Executes a Plan as a bounded DAG with hard budgets, cancellation, and escalation."""
 
     def __init__(self, run: Run, plan: Plan, store=None) -> None:
         self.run = run
@@ -71,8 +65,29 @@ class BoundedExecutor:
         self._started = time.monotonic()
         self._stop_reason = "completed"
         self._aborted = False
+        self._cancelled = False
+        self._cancel_event = asyncio.Event()
         self._escalation_rounds = 0
         self._max_escalation_rounds = plan.max_retries or 2
+        self._retry_count = 0
+        self._escalation_history: List[Dict[str, Any]] = []
+
+        deps = plan.dependencies or {}
+        max_cost = deps.get("max_cost_usd")
+        max_calls = deps.get("max_model_calls") or plan.max_model_calls or 5
+        max_tokens = deps.get("max_tokens")
+        self.budget = BudgetController(
+            max_cost_usd=float(max_cost) if max_cost is not None else 1.00,
+            max_model_calls=int(max_calls),
+            max_tokens=int(max_tokens) if max_tokens is not None else None,
+            timeout_ms=plan.timeout_ms,
+        )
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation of in-flight execution."""
+        self._cancelled = True
+        self._stop_reason = "cancelled_by_user"
+        self._cancel_event.set()
 
     # -- lifecycle events -------------------------------------------------
 
@@ -121,7 +136,11 @@ class BoundedExecutor:
                         existing_ids.add(src.get("source_id"))
             if "multimodal_context" in dep_out:
                 multimodal_ctx = dep_out["multimodal_context"]
-            if dep_res.provider in ("mock", "huggingface") and "text" in dep_out and "passages_retrieved" not in dep_out:
+            if (
+                dep_res.provider in ("mock", "huggingface")
+                and "text" in dep_out
+                and "passages_retrieved" not in dep_out
+            ):
                 candidate_answer = dep_out["text"]
 
         if passages:
@@ -140,6 +159,36 @@ class BoundedExecutor:
     async def _run_node(
         self, node: Node, prior_results: Dict[str, NodeResult]
     ) -> NodeResult:
+        if self._cancelled:
+            cancelled = NodeResult(
+                node_id=node.node_id,
+                status="cancelled",
+                error="Run cancelled before node start",
+                duration_ms=0,
+            )
+            if self.store:
+                self.store.save_node_result(self.run.run_id, cancelled)
+            return cancelled
+
+        elapsed_ms = int((time.monotonic() - self._started) * 1000)
+        violation = self.budget.check_before_node(node.component_type, elapsed_ms)
+        if violation is not None:
+            failed = NodeResult(
+                node_id=node.node_id,
+                status="skipped",
+                error=f"Budget limit: {violation}",
+                duration_ms=0,
+            )
+            await self._emit(
+                EventType.NODE_FAILED,
+                "skipped",
+                node.node_id,
+                {"reason": violation},
+            )
+            if self.store:
+                self.store.save_node_result(self.run.run_id, failed)
+            return failed
+
         await self._emit(
             EventType.NODE_STARTED,
             "running",
@@ -149,11 +198,41 @@ class BoundedExecutor:
 
         last_error: Optional[str] = None
         for attempt in range(node.max_retries + 1):
+            if self._cancelled:
+                cancelled = NodeResult(
+                    node_id=node.node_id,
+                    status="cancelled",
+                    error="Run cancelled",
+                    duration_ms=0,
+                )
+                if self.store:
+                    self.store.save_node_result(self.run.run_id, cancelled)
+                return cancelled
+
             try:
                 result = await asyncio.wait_for(
                     self._execute_once(node, prior_results),
                     timeout=node.timeout_ms / 1000.0,
                 )
+                self.budget.record(node.component_type, result)
+                if result.status == "failed":
+                    last_error = result.error or "component execution failed"
+                    is_retryable = (
+                        isinstance(result.output, dict)
+                        and result.output.get("retryable", True) is not False
+                    )
+                    await self._emit(
+                        EventType.NODE_FAILED,
+                        "retrying" if (is_retryable and attempt < node.max_retries) else "failed",
+                        node.node_id,
+                        {"error": last_error, "attempt": attempt + 1, "provider": result.provider},
+                    )
+                    if not is_retryable or attempt >= node.max_retries:
+                        if self.store:
+                            self.store.save_node_result(self.run.run_id, result)
+                        return result
+                    self._retry_count += 1
+                    continue
                 await self._emit(
                     EventType.NODE_COMPLETED,
                     "completed",
@@ -163,24 +242,39 @@ class BoundedExecutor:
                         "duration_ms": result.duration_ms,
                         "attempt": attempt + 1,
                         "cost_usd": result.cost_usd,
+                        "provider": result.provider,
                     },
                 )
                 if self.store:
                     self.store.save_node_result(self.run.run_id, result)
                 return result
+            except asyncio.CancelledError:
+                cancelled = NodeResult(
+                    node_id=node.node_id,
+                    status="cancelled",
+                    error="Run cancelled",
+                    duration_ms=0,
+                )
+                if self.store:
+                    self.store.save_node_result(self.run.run_id, cancelled)
+                return cancelled
             except asyncio.TimeoutError:
                 last_error = f"node timed out after {node.timeout_ms}ms"
+                if attempt < node.max_retries:
+                    self._retry_count += 1
                 await self._emit(
                     EventType.NODE_FAILED,
-                    "retrying",
+                    "retrying" if attempt < node.max_retries else "failed",
                     node.node_id,
                     {"error": last_error, "attempt": attempt + 1},
                 )
             except Exception as exc:  # noqa: BLE001 — boundary
                 last_error = str(exc)
+                if attempt < node.max_retries:
+                    self._retry_count += 1
                 await self._emit(
                     EventType.NODE_FAILED,
-                    "retrying",
+                    "retrying" if attempt < node.max_retries else "failed",
                     node.node_id,
                     {"error": last_error, "attempt": attempt + 1},
                 )
@@ -233,7 +327,6 @@ class BoundedExecutor:
 
         node_map: Dict[str, Node] = {n.node_id: n for n in nodes}
         dependents: Dict[str, List[str]] = {n.node_id: [] for n in nodes}
-        # Only count dependencies that are inside this batch (already-completed prior deps are satisfied)
         in_degree: Dict[str, int] = {
             n.node_id: sum(1 for dep in n.depends_on if dep in node_map)
             for n in nodes
@@ -251,6 +344,18 @@ class BoundedExecutor:
         running: Dict[str, asyncio.Task] = {}
 
         while ready or running:
+            if self._cancelled:
+                for task in running.values():
+                    task.cancel()
+                for nid in list(ready) + list(running.keys()):
+                    if nid not in results:
+                        results[nid] = NodeResult(
+                            node_id=nid, status="cancelled", error="Run cancelled"
+                        )
+                        if self.store:
+                            self.store.save_node_result(self.run.run_id, results[nid])
+                break
+
             if self._aborted:
                 break
 
@@ -258,6 +363,8 @@ class BoundedExecutor:
             if elapsed_ms >= self.plan.timeout_ms:
                 self._stop_reason = "global_timeout"
                 self._aborted = True
+                for task in running.values():
+                    task.cancel()
                 break
 
             while ready:
@@ -268,17 +375,24 @@ class BoundedExecutor:
             if not running:
                 break
 
+            cancel_wait = asyncio.create_task(self._cancel_event.wait())
             done, _ = await asyncio.wait(
-                running.values(), return_when=asyncio.FIRST_COMPLETED
+                list(running.values()) + [cancel_wait],
+                return_when=asyncio.FIRST_COMPLETED,
             )
+            if cancel_wait in done:
+                continue
+            cancel_wait.cancel()
 
             for task in done:
-                nid = next(k for k, v in running.items() if v is task)
+                nid = next((k for k, v in running.items() if v is task), None)
+                if nid is None:
+                    continue
                 result = await task
                 results[nid] = result
                 del running[nid]
 
-                if result.status == "failed":
+                if result.status in ("failed", "skipped"):
                     for dep_nid in dependents.get(nid, []):
                         if dep_nid not in results and dep_nid not in running:
                             skipped = NodeResult(
@@ -340,7 +454,6 @@ class BoundedExecutor:
         task_type = analysis.get("task_type", "general")
         mode = analysis.get("mode", "balanced")
 
-        # Stage 4: Execute the initial DAG
         if len(self.plan.nodes) == 0:
             self._stop_reason = "abstained_no_route"
             await self._emit(
@@ -358,7 +471,21 @@ class BoundedExecutor:
 
         self.results = await self._execute_dag(self.plan.nodes)
 
-        # Stage 5a: Verification (task-specific evidence checks)
+        if self._cancelled:
+            self._stop_reason = "cancelled_by_user"
+            await self._emit(
+                EventType.RUN_CANCELLED,
+                "cancelled",
+                payload={"reason": "cancelled by user"},
+            )
+            self.plan.dependencies["verification"] = []
+            self.plan.dependencies["escalation_decision"] = {
+                "action": "abstain",
+                "reason": "cancelled by user",
+                "stop_reason": "cancelled_by_user",
+            }
+            return self.results
+
         verifier = Verifier()
         plan_deps = self.plan.dependencies or {}
         verification_results = verifier.verify(
@@ -385,7 +512,6 @@ class BoundedExecutor:
 
         sources = self._extract_sources(self.results)
 
-        # Stage 5b: Confidence Check (evidence-based)
         checker = ConfidenceChecker(mode=mode)
         confidence = checker.check(
             task_type=task_type,
@@ -421,15 +547,10 @@ class BoundedExecutor:
         )
 
         # Stage 6: Escalation / Termination
-        current_cost = sum(
-            (r.cost_usd or 0.0) for r in self.results.values() if r.cost_usd is not None
-        )
-        hard_cap = plan_deps.get("max_cost_usd")
-        effective_cap = float(hard_cap) if hard_cap is not None else 1.00
-
+        current_cost = self.budget.cost_used_usd
         controller = EscalationController(
             max_retries=self._max_escalation_rounds,
-            max_cost_usd=effective_cap,
+            max_cost_usd=self.budget.max_cost_usd,
             current_cost_usd=current_cost,
         )
 
@@ -455,8 +576,27 @@ class BoundedExecutor:
                 "stop_reason": "escalation_verification_failure",
             }
 
+        # Enforce remaining model_calls budget before escalating
+        if decision["action"] == "escalate" and decision["additional_nodes"]:
+            add_models = sum(1 for n in decision["additional_nodes"] if n.component_type == "model")
+            if self.budget.model_calls_used + add_models > self.budget.max_model_calls:
+                decision = {
+                    "action": "abstain",
+                    "reason": "max_model_calls budget reached before escalation could run",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+
         if decision["action"] == "escalate" and decision["additional_nodes"]:
             self._escalation_rounds += 1
+            self._escalation_history.append(
+                {
+                    "round": self._escalation_rounds,
+                    "reason": decision["reason"],
+                    "added_components": [n.component for n in decision["additional_nodes"]],
+                    "added_nodes": [n.node_id for n in decision["additional_nodes"]],
+                }
+            )
             await self._emit(
                 EventType.ESCALATION_TRIGGERED,
                 "triggered",
@@ -480,7 +620,6 @@ class BoundedExecutor:
             new_results = await self._execute_dag(new_nodes, existing_results=self.results)
             self.results.update(new_results)
 
-            # Re-run verification only on escalated + non-draft nodes
             verification_results = verifier.verify(
                 task_type=task_type,
                 node_results={
@@ -531,7 +670,9 @@ class BoundedExecutor:
             )
 
         # Determine final stop reason
-        if self._aborted:
+        if self._cancelled:
+            self._stop_reason = "cancelled_by_user"
+        elif self._aborted:
             self._stop_reason = "global_timeout"
         elif decision["action"] == "abstain":
             self._stop_reason = decision["stop_reason"]
@@ -567,7 +708,9 @@ class BoundedExecutor:
         next_step_reasons: Dict[str, str] = {}
         for idx, n in enumerate(self.plan.nodes):
             res = self.results.get(n.node_id)
-            if res and res.status == "failed":
+            if res and res.status == "cancelled":
+                next_step_reasons[n.node_id] = "Run cancelled by user."
+            elif res and res.status == "failed":
                 next_step_reasons[n.node_id] = "Node failed; dependents skipped and recovery evaluated."
             elif n.component_type in ("retrieval", "multimodal"):
                 next_step_reasons[n.node_id] = "Passed evidence/context downstream to synthesis."
@@ -602,7 +745,9 @@ class BoundedExecutor:
         )
         elapsed_ms = int((time.monotonic() - self._started) * 1000)
 
-        if self._aborted:
+        if self._cancelled:
+            validation_status = "cancelled"
+        elif self._aborted:
             validation_status = "timeout"
         elif self._stop_reason.startswith("abstained") or self._stop_reason in (
             "budget_exhausted",
@@ -610,36 +755,187 @@ class BoundedExecutor:
             "computation_failed",
         ):
             validation_status = "abstained"
+        elif self._stop_reason in (
+            "provider_credits_exhausted",
+            "provider_auth_failed",
+            "provider_unavailable",
+        ):
+            validation_status = "failed"
         elif not self.results and not self.plan.nodes:
             validation_status = "abstained"
 
         route = [n.component for n in self.plan.nodes]
+        executed_components = [
+            n.component
+            for n in self.plan.nodes
+            if self.results.get(n.node_id) and self.results[n.node_id].status == "completed"
+        ]
+        model_calls = sum(
+            1
+            for n in plan.nodes
+            if n.component_type == "model"
+            and self.results.get(n.node_id)
+            and self.results[n.node_id].status == "completed"
+        ) if False else sum(
+            1
+            for n in self.plan.nodes
+            if n.component_type == "model"
+            and self.results.get(n.node_id)
+            and self.results[n.node_id].status == "completed"
+        )
+        live_model_calls = sum(
+            1
+            for n in self.plan.nodes
+            if n.component_type == "model"
+            and self.results.get(n.node_id)
+            and self.results[n.node_id].status == "completed"
+            and self.results[n.node_id].provider != "mock"
+        )
+        simulated_model_calls = model_calls - live_model_calls
+        uses_mock = any(
+            r.provider == "mock"
+            for r in self.results.values()
+            if r.status == "completed"
+        )
         verification = self.plan.dependencies.get("verification", [])
         citations = self._extract_sources(self.results)
 
+        # Distinct verification outcome classification (§5)
+        task_type = self.plan.dependencies.get("task_type", "general")
+        if self._cancelled:
+            verification_outcome = "cancelled"
+        elif self._aborted:
+            verification_outcome = "timeout"
+        elif validation_status == "abstained":
+            verification_outcome = "abstained"
+        elif any_failed or (verification and any(not v.get("passed", True) for v in verification)):
+            verification_outcome = "failed"
+        elif uses_mock and task_type != "arithmetic":
+            # Mock execution never claims real model inference or independent verification
+            verification_outcome = "demo"
+        elif verification and all(v.get("passed", False) for v in verification):
+            if task_type == "arithmetic":
+                verification_outcome = "verified"
+            elif task_type in ("document_qa", "current_facts", "technical_diagnosis"):
+                verification_outcome = "verified" if citations else "unsupported"
+            elif "verifier" in executed_components:
+                verification_outcome = "verified"
+            elif self.plan.dependencies.get("mode") == "fast":
+                verification_outcome = "partially_verified"
+            else:
+                # General open-ended LLM answer with schema check only -> unverified
+                verification_outcome = "unverified"
+        else:
+            verification_outcome = "unverified"
+
+        # Cost basis aggregation
+        bases = {str(getattr(r.cost_basis, "value", r.cost_basis)) for r in self.results.values()}
+        if "metered" in bases and bases == {"metered"}:
+            cost_basis = "metered"
+        elif "estimated" in bases:
+            cost_basis = "estimated"
+        else:
+            cost_basis = "unavailable"
+
         limitations: List[str] = []
-        if not citations and self.plan.dependencies.get("task_type") in ("general", "current_facts"):
+        if verification_outcome == "demo":
+            limitations.append("Executed in DEMO/MOCK mode — no external LLM inference was performed.")
+        if verification_outcome == "unverified":
+            limitations.append("Schema check passed, but no independent factual verifier ran for this query.")
+        if not citations and task_type in ("general", "current_facts"):
             limitations.append("Response synthesized without external live web search.")
-        if any(r.cost_basis == "estimated" for r in self.results.values()):
+        if cost_basis == "estimated":
             limitations.append("Costs are estimated from component tier pricing (demo/mock mode).")
         if self._escalation_rounds > 0:
             limitations.append(
                 f"Triggered {self._escalation_rounds} bounded escalation round(s) to satisfy verification."
             )
+        if verification_outcome == "partially_verified":
+            limitations.append("Fast mode skipped independent verifier; schema checks passed.")
+        for res in self.results.values():
+            if isinstance(res.output, dict):
+                mm = res.output.get("multimodal_context")
+                if isinstance(mm, dict) and mm.get("unsupported_reason"):
+                    reason = str(mm["unsupported_reason"])
+                    if reason not in limitations:
+                        limitations.append(reason)
 
+        usage_summary = {
+            "prompt_tokens": self.budget.prompt_tokens_used,
+            "completion_tokens": self.budget.completion_tokens_used,
+            "total_tokens": self.budget.total_tokens_used,
+        }
         resolved_answer = answer if answer is not None else extract_clean_answer(self.plan, self.results)
+
+        models_used: List[str] = []
+        for n in self.plan.nodes:
+            r = self.results.get(n.node_id)
+            if r and isinstance(r.output, dict) and r.output.get("model"):
+                m = str(r.output["model"])
+                if m not in models_used:
+                    models_used.append(m)
+
+        has_live_hf = any(
+            r.provider == "huggingface" and r.status == "completed"
+            for r in self.results.values()
+        )
+        has_mock = any(r.provider == "mock" for r in self.results.values())
+        has_det = any(r.provider == "deterministic" for r in self.results.values())
+        if has_live_hf and not has_mock:
+            execution_mode = "live_hf"
+        elif any(r.provider == "huggingface" and r.status == "failed" for r in self.results.values()):
+            execution_mode = "live_hf_error"
+        elif has_mock:
+            execution_mode = "demo_mock"
+        elif has_det:
+            execution_mode = "deterministic"
+        else:
+            execution_mode = "demo_mock"
+
+        # If a provider failed with actionable corrective_action, surface it cleanly in answer & limitations
+        failed_provider_res = next(
+            (
+                r
+                for r in self.results.values()
+                if r.status == "failed"
+                and isinstance(r.output, dict)
+                and r.output.get("provider_error")
+            ),
+            None,
+        )
+        if failed_provider_res is not None and not answer:
+            err_msg = failed_provider_res.error or "Provider inference failed."
+            action = failed_provider_res.output.get("corrective_action")
+            resolved_answer = (
+                f"**Provider Error:** {err_msg}\n\n**Corrective Action:** {action}"
+                if action
+                else f"**Provider Error:** {err_msg}"
+            )
+            if action and action not in limitations:
+                limitations.append(str(action))
 
         return Receipt(
             run_id=self.run.run_id,
             route=route,
+            executed_components=executed_components,
+            models_used=models_used,
+            execution_mode=execution_mode,
             elapsed_ms=elapsed_ms,
             cost_usd=round(total_cost, 6) if self.results else None,
-            cost_basis="estimated",
+            cost_basis=cost_basis,  # type: ignore[arg-type]
+            model_calls=model_calls,
+            live_model_calls=live_model_calls,
+            simulated_model_calls=simulated_model_calls,
+            retry_count=self._retry_count,
             validation_status=validation_status,
+            verification_outcome=verification_outcome,
             stop_reason=self._stop_reason,
             answer=resolved_answer,
             citations=citations,
             limitations=limitations,
+            usage_summary=usage_summary,
+            budget_consumption=self.budget.summary(elapsed_ms),
+            escalation_history=self._escalation_history,
             node_results=self.results,
             evidence=[
                 {

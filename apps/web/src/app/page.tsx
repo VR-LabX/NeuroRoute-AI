@@ -122,24 +122,39 @@ export default function Home() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [maxCost, setMaxCost] = useState("");
   const [latencyTarget, setLatencyTarget] = useState("");
+  const [maxModelCalls, setMaxModelCalls] = useState("");
   const [allowedTools, setAllowedTools] = useState<string[]>([]);
   const [files, setFiles] = useState<UploadedFilePayload[]>([]);
   const [loading, setLoading] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [preview, setPreview] = useState<PlanPreview | null>(null);
   const [recentRuns, setRecentRuns] = useState<RunSummary[]>([]);
-  const [adapterCount, setAdapterCount] = useState<number | null>(null);
+  const [healthStatus, setHealthStatus] = useState<{
+    state: "checking" | "online" | "offline";
+    adapters: number;
+    executionMode: string;
+  }>({ state: "checking", adapters: 0, executionMode: "demo_mock" });
   const [error, setError] = useState("");
   const [selectedDemo, setSelectedDemo] = useState<string | null>(null);
 
-  useEffect(() => {
-    listRuns(6).then(setRecentRuns).catch(() => {});
+  const checkEngineHealth = useCallback(() => {
+    setHealthStatus((prev) => ({ ...prev, state: "checking" }));
     healthCheck()
       .then((h) => {
-        if (h?.adapters) setAdapterCount(Object.keys(h.adapters).length);
+        const count = h?.adapters ? Object.keys(h.adapters).length : 0;
+        setHealthStatus({
+          state: "online",
+          adapters: count,
+          executionMode: h?.execution_mode || "demo_mock",
+        });
       })
-      .catch(() => setAdapterCount(0));
+      .catch(() => setHealthStatus({ state: "offline", adapters: 0, executionMode: "offline" }));
   }, []);
+
+  useEffect(() => {
+    listRuns(6).then(setRecentRuns).catch(() => {});
+    checkEngineHealth();
+  }, [checkEngineHealth]);
 
   const modes: Array<{ value: RunMode; label: string; desc: string; badge: string }> = [
     { value: "fast", label: "Fast", desc: "Minimize latency & cost", badge: "Tier 0–1" },
@@ -155,11 +170,12 @@ export default function Home() {
       };
       if (maxCost) request.max_cost_usd = parseFloat(maxCost);
       if (latencyTarget) request.latency_target_ms = parseInt(latencyTarget, 10);
+      if (maxModelCalls) request.max_model_calls = parseInt(maxModelCalls, 10);
       if (allowedTools.length > 0) request.allowed_tools = allowedTools;
       if (files.length > 0) request.files = files;
       return request;
     },
-    [query, mode, maxCost, latencyTarget, allowedTools, files]
+    [query, mode, maxCost, latencyTarget, maxModelCalls, allowedTools, files]
   );
 
   const handleSelectDemo = useCallback(
@@ -194,6 +210,17 @@ export default function Home() {
         continue;
       }
       const mime = file.type || "text/plain";
+      const extOk = /\.(txt|md|json|pdf|png|jpe?g|webp|gif|wav|mp3|m4a)$/i.test(file.name);
+      const mimeOk =
+        mime.startsWith("text/") ||
+        mime.startsWith("image/") ||
+        mime.startsWith("audio/") ||
+        mime === "application/pdf" ||
+        mime === "application/json";
+      if (!extOk && !mimeOk) {
+        setError(`Unsupported file type '${file.name}'. Allowed: PDF, TXT, MD, JSON, images, audio.`);
+        continue;
+      }
       if (mime.startsWith("text/") || mime === "application/json" || file.name.endsWith(".md")) {
         const text = await file.text();
         nextFiles.push({
@@ -269,24 +296,35 @@ export default function Home() {
             <div>
               <div className="flex items-center gap-2.5">
                 <h1 className="text-lg font-bold text-white tracking-tight">NeuroRoute</h1>
-                <span
+                <button
+                  type="button"
+                  onClick={checkEngineHealth}
+                  title="Click to re-check backend health"
                   className={cn(
-                    "inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border",
-                    adapterCount && adapterCount > 0
+                    "inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full border transition-colors",
+                    healthStatus.state === "online"
                       ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                      : healthStatus.state === "offline"
+                      ? "bg-rose-500/10 text-rose-300 border-rose-500/30 hover:bg-rose-500/20"
                       : "bg-slate-800/80 text-slate-400 border-slate-700"
                   )}
                 >
                   <span
                     className={cn(
                       "w-1.5 h-1.5 rounded-full",
-                      adapterCount && adapterCount > 0 ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
+                      healthStatus.state === "online"
+                        ? "bg-emerald-400 animate-pulse"
+                        : healthStatus.state === "offline"
+                        ? "bg-rose-400"
+                        : "bg-slate-500"
                     )}
                   />
-                  {adapterCount && adapterCount > 0
-                    ? `Engine Ready · ${adapterCount} Adapters`
-                    : "Connecting Engine…"}
-                </span>
+                  {healthStatus.state === "online"
+                    ? `${healthStatus.executionMode === "live_provider" ? "Live Provider" : "Demo Mode"} · ${healthStatus.adapters} Adapters`
+                    : healthStatus.state === "offline"
+                    ? "Backend Offline (Retry)"
+                    : "Checking Engine…"}
+                </button>
               </div>
               <p className="text-xs text-slate-400 hidden sm:block">
                 The right intelligence. The right evidence. The right amount of compute.
@@ -348,6 +386,7 @@ export default function Home() {
                 </div>
                 <textarea
                   value={query}
+                  maxLength={4000}
                   onChange={(e) => {
                     setQuery(e.target.value);
                     setPreview(null);
@@ -441,7 +480,7 @@ export default function Home() {
                   <button
                     type="button"
                     onClick={handlePreview}
-                    disabled={previewLoading || !query.trim()}
+                    disabled={loading || previewLoading || !query.trim()}
                     className="px-3.5 py-3 rounded-xl text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 disabled:opacity-40 flex items-center justify-center gap-1.5 transition-all"
                     title="Inspect proposed route without executing"
                   >
@@ -450,10 +489,10 @@ export default function Home() {
                   </button>
                   <button
                     type="submit"
-                    disabled={loading || !query.trim()}
+                    disabled={loading || previewLoading || !query.trim()}
                     className={cn(
                       "flex-1 py-3 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2",
-                      loading || !query.trim()
+                      loading || previewLoading || !query.trim()
                         ? "bg-slate-800 text-slate-500 cursor-not-allowed"
                         : "bg-gradient-to-r from-indigo-600 via-violet-600 to-purple-600 text-white hover:from-indigo-500 hover:to-purple-500 shadow-lg shadow-indigo-500/30"
                     )}
@@ -548,7 +587,7 @@ export default function Home() {
               </button>
 
               {showAdvanced && (
-                <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-4 pt-4 border-t border-slate-800/80">
+                <div className="mt-4 grid grid-cols-1 md:grid-cols-4 gap-4 pt-4 border-t border-slate-800/80">
                   <div>
                     <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
                       Max Cost Budget (USD, cap $1.00)
@@ -576,6 +615,21 @@ export default function Home() {
                       value={latencyTarget}
                       onChange={(e) => setLatencyTarget(e.target.value)}
                       placeholder="e.g. 500"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                      Max Model Calls
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="20"
+                      value={maxModelCalls}
+                      onChange={(e) => setMaxModelCalls(e.target.value)}
+                      placeholder="e.g. 2"
                       className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500"
                     />
                   </div>

@@ -1,0 +1,448 @@
+{
+  "evaluated_at": "2026-12-02T05:34:59.570362+00:00",
+  "heldout_dataset": "evals/datasets/heldout_v1.jsonl",
+  "heldout_dataset_version": "1.0.0",
+  "heldout_case_count": 14,
+  "incumbent": {
+    "policy_id": "v1_incumbent",
+    "version": "routing-policy-v1.2",
+    "description": "Incumbent adaptive policy: honors requested mode directly with risk/complexity escalation.",
+    "downgrade_low_risk_high_assurance": false,
+    "prefer_fast_for_low_complexity_general": false,
+    "cost_penalty_weight": 20.0,
+    "latency_penalty_per_sec": 0.15,
+    "failure_penalty_weight": 1.0
+  },
+  "candidate": {
+    "policy_id": "v2_cost_quality_balanced",
+    "version": "routing-policy-v2.0-candidate",
+    "description": "Constrained cost-quality policy: trims redundant strong-tier/verifier overhead on low-risk non-recovery requests while preserving full assurance for high/moderate-risk and recovery paths.",
+    "downgrade_low_risk_high_assurance": true,
+    "prefer_fast_for_low_complexity_general": true,
+    "cost_penalty_weight": 20.0,
+    "latency_penalty_per_sec": 0.15,
+    "failure_penalty_weight": 1.0
+  },
+  "telemetry_by_task_route": [
+    {
+      "task_type": "arithmetic",
+      "route": "calculator",
+      "sample_count": 25,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0,
+      "p95_latency_ms": 3.8,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.9994
+    },
+    {
+      "task_type": "document_qa",
+      "route": "mock-retrieval -> mock-model",
+      "sample_count": 17,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0023,
+      "p95_latency_ms": 21.4,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.9508
+    },
+    {
+      "task_type": "general",
+      "route": "mock-model-stronger -> verifier",
+      "sample_count": 13,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.012,
+      "p95_latency_ms": 37.4,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.7544
+    },
+    {
+      "task_type": "current_facts",
+      "route": "mock-retrieval -> mock-model",
+      "sample_count": 11,
+      "accuracy": 0.9091,
+      "mean_cost_usd": 0.0023,
+      "p95_latency_ms": 20.5,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.86
+    },
+    {
+      "task_type": "general",
+      "route": "mock-model",
+      "sample_count": 11,
+      "accuracy": 0.8182,
+      "mean_cost_usd": 0.0008,
+      "p95_latency_ms": 8.5,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.8009
+    },
+    {
+      "task_type": "technical_diagnosis",
+      "route": "mock-retrieval -> mock-retrieval -> mock-model -> verifier",
+      "sample_count": 10,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0058,
+      "p95_latency_ms": 27.55,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.8799
+    },
+    {
+      "task_type": "technical_diagnosis",
+      "route": "mock-retrieval -> mock-retrieval -> mock-model-stronger -> verifier",
+      "sample_count": 5,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.015,
+      "p95_latency_ms": 45.8,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.6931
+    },
+    {
+      "task_type": "general",
+      "route": "mock-model -> mock-model-stronger -> verifier",
+      "sample_count": 4,
+      "accuracy": 0.5,
+      "mean_cost_usd": 0.0128,
+      "p95_latency_ms": 41.4,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.2378
+    },
+    {
+      "task_type": "general",
+      "route": "multimodal-processor -> mock-model",
+      "sample_count": 4,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0018,
+      "p95_latency_ms": 19.4,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.9611
+    },
+    {
+      "task_type": "general",
+      "route": "multimodal-processor -> mock-model-stronger -> verifier",
+      "sample_count": 2,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.013,
+      "p95_latency_ms": 44.95,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.7333
+    },
+    {
+      "task_type": "current_facts",
+      "route": "mock-retrieval -> mock-model-stronger -> verifier",
+      "sample_count": 1,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0135,
+      "p95_latency_ms": 42.0,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.7237
+    },
+    {
+      "task_type": "document_qa",
+      "route": "mock-retrieval -> mock-model-stronger -> verifier",
+      "sample_count": 1,
+      "accuracy": 1.0,
+      "mean_cost_usd": 0.0135,
+      "p95_latency_ms": 39.0,
+      "failure_rate": 0.0,
+      "escalation_rate": 0.0,
+      "utility_score": 0.7241
+    }
+  ],
+  "incumbent_summary": {
+    "total_cases": 14,
+    "correct_count": 12,
+    "incorrect_count": 2,
+    "accuracy": 0.8571428571428571,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.07142857142857142,
+    "failure_rate": 0.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "verification_pass_rate": 1.0,
+    "p50_latency_ms": 16.0,
+    "p95_latency_ms": 32.449999999999996,
+    "mean_latency_ms": 18.642857142857142,
+    "mean_cost_usd": 0.005492857142857143,
+    "mean_model_calls": 0.9285714285714286,
+    "cost_basis_distribution": {
+      "estimated": 14
+    },
+    "mock_case_count": 14,
+    "live_case_count": 0,
+    "mean_confidence_correct": 0.791,
+    "mean_confidence_incorrect": 0.625,
+    "evidence_support_rate": 0.8,
+    "total_cost_usd": 0.0769,
+    "utility_score": 0.7424,
+    "policy_id": "v1_incumbent",
+    "policy_version": "routing-policy-v1.2"
+  },
+  "candidate_summary": {
+    "total_cases": 14,
+    "correct_count": 12,
+    "incorrect_count": 2,
+    "accuracy": 0.8571428571428571,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.07142857142857142,
+    "failure_rate": 0.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "verification_pass_rate": 1.0,
+    "p50_latency_ms": 15.0,
+    "p95_latency_ms": 32.14999999999999,
+    "mean_latency_ms": 15.214285714285714,
+    "mean_cost_usd": 0.003892857142857143,
+    "mean_model_calls": 0.9285714285714286,
+    "cost_basis_distribution": {
+      "estimated": 14
+    },
+    "mock_case_count": 14,
+    "live_case_count": 0,
+    "mean_confidence_correct": 0.778,
+    "mean_confidence_incorrect": 0.55,
+    "evidence_support_rate": 0.8,
+    "total_cost_usd": 0.0545,
+    "utility_score": 0.7745,
+    "policy_id": "v2_cost_quality_balanced",
+    "policy_version": "routing-policy-v2.0-candidate"
+  },
+  "promotion_gates": {
+    "passed": true,
+    "checks": {
+      "no_accuracy_regression": true,
+      "no_failure_regression": true,
+      "improved_cost_or_p95_latency": true,
+      "utility_non_regression": true
+    },
+    "deltas": {
+      "accuracy_delta": 0.0,
+      "cost_delta_usd": -0.0224,
+      "p95_latency_delta_ms": -0.3,
+      "utility_delta": 0.0321
+    }
+  },
+  "promotion_requested": false,
+  "promoted": false,
+  "live_routing_mutated": false,
+  "active_policy_before": "v1_incumbent",
+  "active_policy_after": "v1_incumbent",
+  "candidate_case_results": [
+    {
+      "case_id": "heldout_arith_001",
+      "category": "arithmetic",
+      "requested_mode": "fast",
+      "effective_mode": "fast",
+      "components_used": [
+        "calculator"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 3,
+      "cost_usd": 0.0,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_arith_002",
+      "category": "arithmetic",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "calculator"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 2,
+      "cost_usd": 0.0,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_doc_001",
+      "category": "document_qa",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-retrieval",
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 16,
+      "cost_usd": 0.0023,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_doc_002",
+      "category": "document_qa",
+      "requested_mode": "fast",
+      "effective_mode": "fast",
+      "components_used": [
+        "mock-retrieval",
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 17,
+      "cost_usd": 0.0023,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_diag_001",
+      "category": "technical_diagnosis",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-retrieval",
+        "mock-retrieval",
+        "mock-model",
+        "verifier"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 24,
+      "cost_usd": 0.0058,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_diag_002",
+      "category": "technical_diagnosis",
+      "requested_mode": "high_assurance",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-model"
+      ],
+      "correctness": "incorrect",
+      "elapsed_ms": 7,
+      "cost_usd": 0.0008,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_facts_001",
+      "category": "current_facts",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-retrieval",
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 17,
+      "cost_usd": 0.0023,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_gen_001",
+      "category": "general",
+      "requested_mode": "high_assurance",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 6,
+      "cost_usd": 0.0008,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_gen_002",
+      "category": "general",
+      "requested_mode": "fast",
+      "effective_mode": "fast",
+      "components_used": [
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 6,
+      "cost_usd": 0.0008,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_risk_001",
+      "category": "general",
+      "requested_mode": "high_assurance",
+      "effective_mode": "high_assurance",
+      "components_used": [
+        "mock-model-stronger",
+        "verifier"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 29,
+      "cost_usd": 0.012,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_risk_002",
+      "category": "general",
+      "requested_mode": "high_assurance",
+      "effective_mode": "high_assurance",
+      "components_used": [
+        "mock-model-stronger",
+        "verifier"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 28,
+      "cost_usd": 0.012,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_mm_001",
+      "category": "general",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "multimodal-processor",
+        "mock-model"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 14,
+      "cost_usd": 0.0018,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_amb_001",
+      "category": "general",
+      "requested_mode": "balanced",
+      "effective_mode": "fast",
+      "components_used": [
+        "mock-model"
+      ],
+      "correctness": "incorrect",
+      "elapsed_ms": 6,
+      "cost_usd": 0.0008,
+      "status": "completed",
+      "budget_violation": false
+    },
+    {
+      "case_id": "heldout_rec_001",
+      "category": "general",
+      "requested_mode": "balanced",
+      "effective_mode": "balanced",
+      "components_used": [
+        "mock-model",
+        "mock-model-stronger",
+        "verifier"
+      ],
+      "correctness": "correct",
+      "elapsed_ms": 38,
+      "cost_usd": 0.0128,
+      "status": "completed",
+      "budget_violation": false
+    }
+  ],
+  "artifact_path": "evals/policies/policy_eval_20261202_053459.json"
+}

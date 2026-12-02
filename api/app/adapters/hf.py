@@ -1,37 +1,68 @@
 """Optional Hugging Face adapter — never the orchestrator, always swappable.
 
-This is a stub that shows the integration pattern. It requires HF_TOKEN in the
-backend environment and a model endpoint (hosted Inference Provider or
-dedicated endpoint). If HF access is unavailable, the adapter gracefully
-degrades — the core architecture never depends on it.
+Uses Hugging Face Inference Providers OpenAI-compatible Chat Completions API
+(https://router.huggingface.co/v1/chat/completions) with HF_TOKEN stored
+strictly in backend environment variables.
 
-Per skills.md §37:
-- HF_TOKEN kept on backend only (os.environ), never exposed to frontend/logs/Git
-- Before selecting a Hub model: check model card, license, task, context length,
-  hardware requirements, quantization support, inference availability and cost
-- Supports hosted HF Inference Providers or dedicated endpoint via this adapter
+Supports:
+- HF_ENDPOINT: full URL (defaults to https://router.huggingface.co/v1/chat/completions)
+- HF_LIGHTWEIGHT_MODEL / HF_STRONGER_MODEL / HF_MODEL: Hugging Face model IDs
+- LIGHTWEIGHT_MODEL_ENDPOINT / STRONGER_MODEL_ENDPOINT: may hold either a full
+  endpoint URL (http/https) OR a model ID for backward compatibility.
 """
 
 import os
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
+import httpx
+
+from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
 from packages.shared_schemas.schemas import NodeResult
 
 
+def _is_url(value: Optional[str]) -> bool:
+    return bool(value and (value.startswith("http://") or value.startswith("https://")))
+
+
+def _classify_http_error(status_code: int, body_text: str, model_name: str) -> tuple[str, str, bool]:
+    """Return (message, corrective_action, retryable) for HF HTTP errors."""
+    snippet = body_text[:200].strip()
+    if status_code in (401, 403):
+        return (
+            f"Hugging Face authentication failed (HTTP {status_code}).",
+            "Verify HF_TOKEN in backend .env is valid and has Inference Providers permission.",
+            False,
+        )
+    if status_code == 402:
+        return (
+            f"Hugging Face Inference Providers returned HTTP 402 for '{model_name}': account credits exhausted or PRO subscription required.",
+            "Add Inference Providers credits or subscribe to HF PRO on your Hugging Face account, or set USE_LIVE_HF=false to run in Demo/Mock mode.",
+            False,
+        )
+    if status_code == 429:
+        return (
+            f"Hugging Face rate limit reached (HTTP 429) for '{model_name}'.",
+            "Wait briefly and retry, or switch to a different model tier.",
+            True,
+        )
+    if status_code in (400, 404, 422):
+        return (
+            f"Hugging Face model '{model_name}' unavailable or rejected request (HTTP {status_code}): {snippet}",
+            "Verify the model ID is supported on https://router.huggingface.co/v1/models and enabled for your providers.",
+            True,
+        )
+    return (
+        f"Hugging Face provider error (HTTP {status_code}) for '{model_name}': {snippet}",
+        "Check provider status or retry.",
+        True,
+    )
+
+
 class HuggingFaceAdapter(ModelAdapter):
-    """Optional Hugging Face inference adapter.
+    """Optional Hugging Face Inference Providers adapter."""
 
-    Supports:
-    - HF Inference Providers API (https://huggingface.co/inference-providers)
-    - Dedicated HF TGI (Text Generation Inference) endpoint
-
-    Configuration via environment:
-    - HF_TOKEN: backend-only secret
-    - HF_ENDPOINT: optional base URL for dedicated TGI endpoint
-    - HF_MODEL: model repo id (e.g. "meta-llama/Llama-3.1-8B-Instruct")
-    """
+    DEFAULT_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
 
     def __init__(
         self,
@@ -41,63 +72,296 @@ class HuggingFaceAdapter(ModelAdapter):
         model: Optional[str] = None,
     ) -> None:
         super().__init__(name=name, tier=tier)
-        self.endpoint = endpoint or os.environ.get("HF_ENDPOINT")
-        self.model = model or os.environ.get("HF_MODEL")
+        tier_ep_env = (
+            os.environ.get("LIGHTWEIGHT_MODEL_ENDPOINT")
+            if tier == "lightweight"
+            else os.environ.get("STRONGER_MODEL_ENDPOINT")
+        )
+        tier_model_env = (
+            os.environ.get("HF_LIGHTWEIGHT_MODEL")
+            if tier == "lightweight"
+            else os.environ.get("HF_STRONGER_MODEL")
+        )
+        base_ep_env = os.environ.get("HF_ENDPOINT")
+        base_model_env = os.environ.get("HF_MODEL")
+
+        resolved_endpoint = endpoint
+        resolved_model = model
+
+        if resolved_endpoint is None:
+            if _is_url(tier_ep_env):
+                resolved_endpoint = tier_ep_env
+            elif _is_url(base_ep_env):
+                resolved_endpoint = base_ep_env
+
+        if resolved_model is None:
+            if tier_model_env:
+                resolved_model = tier_model_env
+            elif tier_ep_env and not _is_url(tier_ep_env):
+                resolved_model = tier_ep_env
+            elif base_model_env:
+                resolved_model = base_model_env
+
+        self.endpoint = resolved_endpoint
+        self.model = resolved_model
         self.token = os.environ.get("HF_TOKEN")
         self._available = bool(self.endpoint or self.model) and bool(self.token)
         _registry.register(name, self)
 
     def health_check(self) -> bool:
-        """HF is healthy only if configured with endpoint/model and token."""
+        """HF is configured only if token + endpoint or model are present."""
         return self._available
+
+    def describe(self) -> ComponentSpec:
+        return ComponentSpec(
+            component_id=self.name,
+            component_type="model",
+            capabilities=["chat_completions", "evidence_grounded_synthesis"],
+            input_schema={"prompt": "str", "passages": "list[dict]"},
+            output_schema={"text": "str", "usage": "dict"},
+            provider="huggingface",
+            model=self.model or "unconfigured",
+            tier=self.tier,
+            available=self.health_check(),
+            is_mock=False,
+            timeout_ms=25000,
+            max_retries=1,
+            estimated_cost_usd=0.008 if self.tier == "stronger" else 0.001,
+            estimated_latency_ms=1100 if self.tier == "stronger" else 350,
+        )
 
     async def generate(
         self, request: Dict[str, Any], model_config: Dict[str, Any]
     ) -> AdapterResult:
-        """Generate via HF Inference API or dedicated TGI endpoint.
-
-        If not configured, returns an AdapterResult indicating unavailability
-        rather than raising — so the planner can fall back to mock adapters.
-        """
+        """Generate via HF Inference Providers Chat Completions API."""
         start = time.monotonic()
-        prompt = request.get("prompt", "")
+        prompt = request.get("prompt", "") or request.get("query", "")
+        model_id = self.model or model_config.get("model") or "unconfigured"
 
         if not self._available:
             return AdapterResult(
                 output=(
-                    "[HF adapter not configured — set HF_ENDPOINT/HF_MODEL/HF_TOKEN "
-                    "in backend env to enable. Falling back to mock adapter.]"
+                    "[HF adapter not configured — set HF_TOKEN and HF_LIGHTWEIGHT_MODEL/HF_STRONGER_MODEL "
+                    "in backend .env to enable live HF inference.]"
                 ),
                 provider="huggingface",
-                model=self.model or "unconfigured",
+                model=model_id,
                 tier=self.tier,
                 usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=int((time.monotonic() - start) * 1000),
-                metadata={"configured": False},
+                metadata={
+                    "configured": False,
+                    "provider_error": True,
+                    "retryable": False,
+                    "corrective_action": "Set HF_TOKEN and model IDs in backend .env.",
+                },
             )
 
-        # Real implementation would call HF Inference API here:
-        # POST {endpoint}/models/{model} with {"inputs": prompt, "parameters": {...}}
-        # Authorization: Bearer {HF_TOKEN}
-        # For now, return a deterministic labeled response.
-        output = (
-            f"[HF:{self.model}] Inference response to: {prompt[:80]}... "
-            "(real HF integration requires network access to the HF endpoint)"
-        )
+        if not self.model:
+            return AdapterResult(
+                output=f"HF model ID missing for '{self.name}'. Configure HF_LIGHTWEIGHT_MODEL / HF_STRONGER_MODEL.",
+                provider="huggingface",
+                model="unconfigured",
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=int((time.monotonic() - start) * 1000),
+                metadata={
+                    "configured": False,
+                    "provider_error": True,
+                    "retryable": False,
+                    "corrective_action": "Set HF_LIGHTWEIGHT_MODEL and HF_STRONGER_MODEL in backend .env.",
+                },
+            )
+
+        url = self.endpoint if _is_url(self.endpoint) else self.DEFAULT_ROUTER_URL
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json",
+        }
+        messages = self._build_messages(request, prompt)
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": int(model_config.get("max_tokens", 512)),
+        }
+
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException:
+            duration_ms = int((time.monotonic() - start) * 1000)
+            return AdapterResult(
+                output=f"Hugging Face request timed out for '{model_id}'.",
+                provider="huggingface",
+                model=model_id,
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=duration_ms,
+                metadata={
+                    "configured": True,
+                    "reachable": False,
+                    "error_type": "TimeoutException",
+                    "provider_error": True,
+                    "retryable": True,
+                    "corrective_action": "Retry or increase node timeout.",
+                },
+            )
+        except httpx.HTTPError as exc:
+            duration_ms = int((time.monotonic() - start) * 1000)
+            return AdapterResult(
+                output=f"Hugging Face endpoint unreachable ({type(exc).__name__}) for '{model_id}'.",
+                provider="huggingface",
+                model=model_id,
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=duration_ms,
+                metadata={
+                    "configured": True,
+                    "reachable": False,
+                    "error_type": type(exc).__name__,
+                    "provider_error": True,
+                    "retryable": True,
+                    "corrective_action": "Check network connectivity and HF_ENDPOINT URL.",
+                },
+            )
+
+        if resp.status_code >= 400:
+            duration_ms = int((time.monotonic() - start) * 1000)
+            msg, action, retryable = _classify_http_error(resp.status_code, resp.text, model_id)
+            return AdapterResult(
+                output=msg,
+                provider="huggingface",
+                model=model_id,
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=duration_ms,
+                metadata={
+                    "configured": True,
+                    "reachable": True,
+                    "http_status": resp.status_code,
+                    "provider_error": True,
+                    "retryable": retryable,
+                    "corrective_action": action,
+                },
+            )
+
+        try:
+            data = resp.json()
+        except ValueError:
+            duration_ms = int((time.monotonic() - start) * 1000)
+            return AdapterResult(
+                output=f"Invalid JSON response from Hugging Face provider for '{model_id}'.",
+                provider="huggingface",
+                model=model_id,
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=duration_ms,
+                metadata={
+                    "configured": True,
+                    "reachable": True,
+                    "provider_error": True,
+                    "retryable": True,
+                    "corrective_action": "Verify HF_ENDPOINT points to an OpenAI-compatible Chat Completions URL.",
+                },
+            )
+
+        choices = data.get("choices") or []
+        text = ""
+        if choices and isinstance(choices[0], dict):
+            text = (
+                choices[0].get("message", {}).get("content")
+                or choices[0].get("text")
+                or ""
+            )
+        elif isinstance(data.get("generated_text"), str):
+            text = data["generated_text"]
+
+        if not text.strip():
+            duration_ms = int((time.monotonic() - start) * 1000)
+            return AdapterResult(
+                output=f"Hugging Face provider returned an empty response for '{model_id}'.",
+                provider="huggingface",
+                model=model_id,
+                tier=self.tier,
+                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                cost_usd=None,
+                cost_basis="unavailable",
+                duration_ms=duration_ms,
+                metadata={
+                    "configured": True,
+                    "reachable": True,
+                    "provider_error": True,
+                    "retryable": True,
+                    "corrective_action": "Retry or select a different model.",
+                },
+            )
+
+        raw_usage = data.get("usage") or {}
+        usage = {
+            "prompt_tokens": int(raw_usage.get("prompt_tokens") or len(prompt.split())),
+            "completion_tokens": int(raw_usage.get("completion_tokens") or len(text.split())),
+        }
         duration_ms = int((time.monotonic() - start) * 1000)
+
+        meta: Dict[str, Any] = {
+            "configured": True,
+            "model": data.get("model") or model_id,
+            "usage_metered": bool(raw_usage),
+        }
+        if request.get("passages"):
+            meta["passages"] = request["passages"]
+        if request.get("sources"):
+            meta["sources"] = request["sources"]
+
         return AdapterResult(
-            output=output,
+            output=text.strip(),
             provider="huggingface",
-            model=self.model,
+            model=data.get("model") or model_id,
             tier=self.tier,
-            usage={"prompt_tokens": len(prompt.split()), "completion_tokens": len(output.split())},
-            cost_usd=None,  # HF pricing varies by provider — label as unavailable until metered
+            usage=usage,
+            cost_usd=None,
             cost_basis="unavailable",
             duration_ms=duration_ms,
-            metadata={"configured": True},
+            metadata=meta,
         )
+
+    def _build_messages(self, request: Dict[str, Any], prompt: str) -> List[Dict[str, str]]:
+        passages = request.get("passages") or []
+        mm_ctx = request.get("multimodal_context")
+        context_parts: List[str] = []
+        if passages:
+            formatted = "\n".join(
+                f"- [{p.get('source_title', 'Source')}]: {p.get('snippet', '')}"
+                for p in passages[:4]
+            )
+            context_parts.append(f"Retrieved evidence:\n{formatted}")
+        if mm_ctx:
+            context_parts.append(f"Multimodal context: {mm_ctx.get('summary', '')}")
+
+        messages: List[Dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    "You are NeuroRoute. Answer clearly and concisely. When retrieved evidence is "
+                    "provided, ground your answer strictly in that evidence and cite sources."
+                ),
+            }
+        ]
+        user_content = f"{'\n\n'.join(context_parts)}\n\nQuestion: {prompt}" if context_parts else prompt
+        messages.append({"role": "user", "content": user_content})
+        return messages
 
 
 def node_result_from_adapter(node_id: str, result: AdapterResult) -> NodeResult:

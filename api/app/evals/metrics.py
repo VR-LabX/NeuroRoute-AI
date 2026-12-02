@@ -1,12 +1,8 @@
-"""Metrics computation for NeuroRoute evaluation.
-
-Computes correctness, evidence support, p50/p95 latency, cost, model calls,
-escalation rate, failure rate, and abstention quality for baseline vs
-adaptive comparison.
-"""
+"""Metrics computation and paired statistical comparison for NeuroRoute evaluation."""
 
 from __future__ import annotations
 
+import math
 import re
 import statistics
 from typing import Any
@@ -45,6 +41,8 @@ def compute_case_result(
 
     basis = pipeline_output.get("cost_basis", "unavailable")
     basis_str = str(getattr(basis, "value", basis))
+    stop_reason = pipeline_output.get("stop_reason")
+    budget_violation = stop_reason in ("budget_exhausted", "max_escalations_reached")
 
     return {
         "correctness": correctness,
@@ -56,9 +54,12 @@ def compute_case_result(
         "escalated": pipeline_output.get("escalated", False),
         "abstained": pipeline_output.get("abstained", False),
         "verification_passed": pipeline_output.get("verification_passed"),
-        "stop_reason": pipeline_output.get("stop_reason"),
+        "stop_reason": stop_reason,
         "status": pipeline_output.get("status"),
         "confidence_level": pipeline_output.get("confidence_level"),
+        "confidence_score": pipeline_output.get("confidence_score"),
+        "provider": pipeline_output.get("provider", "mock"),
+        "budget_violation": budget_violation,
     }
 
 
@@ -83,7 +84,6 @@ def _check_correctness(
     if expected_clean in output_clean:
         return "correct"
 
-    # Key-content token recall for paraphrased / refusal answers
     exp_tokens = [
         t for t in re.findall(r"\b\w+\b", expected_clean)
         if len(t) > 2 and t not in _STOPWORDS
@@ -108,8 +108,55 @@ def _check_evidence_support(category: str, output: dict[str, Any]) -> str | None
     return "unsupported"
 
 
+def _paired_ci95(diffs: list[float]) -> list[float] | None:
+    """Compute 95% normal confidence interval [low, high] for paired differences."""
+    n = len(diffs)
+    if n < 2:
+        return None
+    mean_d = statistics.mean(diffs)
+    stdev_d = statistics.stdev(diffs)
+    margin = 1.96 * (stdev_d / math.sqrt(n))
+    return [round(mean_d - margin, 6), round(mean_d + margin, 6)]
+
+
+def compute_paired_comparison(
+    baseline_results: list[dict[str, Any]],
+    adaptive_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute paired win/tie/loss counts and 95% confidence intervals."""
+    acc_diffs: list[float] = []
+    cost_diffs: list[float] = []
+    wins = 0
+    ties = 0
+    losses = 0
+
+    for b, a in zip(baseline_results, adaptive_results):
+        b_ok = 1.0 if b.get("correctness") == "correct" else 0.0
+        a_ok = 1.0 if a.get("correctness") == "correct" else 0.0
+        diff = a_ok - b_ok
+        acc_diffs.append(diff)
+        if diff > 0:
+            wins += 1
+        elif diff < 0:
+            losses += 1
+        else:
+            ties += 1
+
+        if b.get("cost_usd") is not None and a.get("cost_usd") is not None:
+            cost_diffs.append(float(a["cost_usd"]) - float(b["cost_usd"]))
+
+    return {
+        "sample_size": len(acc_diffs),
+        "adaptive_wins": wins,
+        "ties": ties,
+        "losses": losses,
+        "accuracy_delta_ci95": _paired_ci95(acc_diffs),
+        "cost_delta_ci95": _paired_ci95(cost_diffs),
+    }
+
+
 def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate per-case results into summary metrics."""
+    """Aggregate per-case results into summary metrics with mock vs live separation."""
     if not results:
         return {}
 
@@ -128,12 +175,28 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
     abstained_count = sum(1 for r in results if r["abstained"])
     escalated_count = sum(1 for r in results if r["escalated"])
     failed_count = sum(1 for r in results if r["status"] == "failed")
+    timeout_count = sum(1 for r in results if r.get("stop_reason") == "global_timeout")
+    budget_violations = sum(1 for r in results if r.get("budget_violation"))
     verification_passed_count = sum(
         1 for r in results if r["verification_passed"] is True
     )
     verification_total = sum(
         1 for r in results if r["verification_passed"] is not None
     )
+
+    mock_cases = sum(1 for r in results if r.get("provider", "mock") == "mock")
+    live_cases = total - mock_cases
+
+    conf_correct = [
+        r["confidence_score"]
+        for r in results
+        if r.get("correctness") == "correct" and r.get("confidence_score") is not None
+    ]
+    conf_incorrect = [
+        r["confidence_score"]
+        for r in results
+        if r.get("correctness") == "incorrect" and r.get("confidence_score") is not None
+    ]
 
     return {
         "total_cases": total,
@@ -143,6 +206,8 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "abstention_rate": abstained_count / total if total else 0.0,
         "escalation_rate": escalated_count / total if total else 0.0,
         "failure_rate": failed_count / total if total else 0.0,
+        "timeout_rate": timeout_count / total if total else 0.0,
+        "budget_violation_count": budget_violations,
         "verification_pass_rate": (
             verification_passed_count / verification_total
             if verification_total
@@ -156,6 +221,10 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "cost_basis_distribution": _distribution(
             [str(getattr(r["cost_basis"], "value", r["cost_basis"])) for r in results]
         ),
+        "mock_case_count": mock_cases,
+        "live_case_count": live_cases,
+        "mean_confidence_correct": round(statistics.mean(conf_correct), 3) if conf_correct else None,
+        "mean_confidence_incorrect": round(statistics.mean(conf_incorrect), 3) if conf_incorrect else None,
         "evidence_support_rate": _rate(evidence_vals, "supported"),
     }
 

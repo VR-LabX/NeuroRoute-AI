@@ -8,7 +8,7 @@ import asyncio
 import time
 from typing import Any, Dict
 
-from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _registry
+from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
 from api.app.retrieval.keyword import default_retriever
 from packages.shared_schemas.schemas import NodeResult
 
@@ -19,6 +19,24 @@ class RetrievalAdapter(ModelAdapter):
     def __init__(self, name: str = "mock-retrieval") -> None:
         super().__init__(name=name, tier="lightweight")
         _registry.register(name, self)
+
+    def describe(self) -> ComponentSpec:
+        return ComponentSpec(
+            component_id=self.name,
+            component_type="retrieval",
+            capabilities=["keyword_tfidf_retrieval", "uploaded_doc_search", "source_provenance"],
+            input_schema={"query": "str", "collection": "optional[logs|docs]", "uploaded_docs": "list[dict]"},
+            output_schema={"text": "str", "passages": "list[dict]", "sources": "list[dict]"},
+            provider="mock",
+            model="keyword-tf-idf-v1",
+            tier=self.tier,
+            available=True,
+            is_mock=True,
+            timeout_ms=8000,
+            max_retries=1,
+            estimated_cost_usd=0.0015,
+            estimated_latency_ms=250,
+        )
 
     async def generate(
         self, request: Dict[str, Any], model_config: Dict[str, Any]

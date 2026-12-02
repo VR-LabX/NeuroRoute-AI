@@ -22,12 +22,31 @@ class AdaptivePipelineRunner:
     def __init__(self, api_base: str = "http://localhost:8000") -> None:
         self.api_base = api_base
         self._store = RunStore(db_path="neuroroute_eval.db")
+        self._ensure_adapters()
+
+    @staticmethod
+    def _ensure_adapters() -> None:
+        from api.app.adapters.base import registry as adapter_registry
+
+        if adapter_registry.get("mock-model") is None:
+            from api.app.adapters.mock import MockModelAdapter
+            from api.app.adapters.multimodal import MultimodalAdapter
+            from api.app.adapters.retrieval import RetrievalAdapter
+            from api.app.adapters.stronger import StrongerMockModelAdapter
+            from api.app.adapters.verifier import VerifierAdapter
+
+            MockModelAdapter()
+            StrongerMockModelAdapter()
+            RetrievalAdapter()
+            VerifierAdapter()
+            MultimodalAdapter()
 
     async def run(
         self,
         query: str,
         mode: str = "balanced",
         files: Optional[list[dict[str, Any]]] = None,
+        bypass_active_policy: bool = False,
     ) -> dict[str, Any]:
         """Run a query through the NeuroRoute adaptive pipeline."""
         run_id = f"eval_{int(time.time() * 1000000)}"
@@ -35,7 +54,7 @@ class AdaptivePipelineRunner:
         request = RunRequest(query=query, mode=mode, files=file_list)  # type: ignore[arg-type]
         run = Run(run_id=run_id, status="created", mode=mode)  # type: ignore[arg-type]
 
-        plan = plan_run(request, run_id, files=file_list)
+        plan = plan_run(request, run_id, files=file_list, bypass_active_policy=bypass_active_policy)
         run.plan = plan
         self._store.create_run(run)
 

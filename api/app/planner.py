@@ -34,14 +34,26 @@ def plan_run(
     request: RunRequest,
     run_id: str,
     files: Optional[List[Dict[str, Any]]] = None,
+    bypass_active_policy: bool = False,
 ) -> Plan:
     """Build a validated bounded DAG Plan from a RunRequest."""
     raw_files = files if files is not None else (request.files or [])
     sanitized_files, extracted_docs = validate_and_process_files(raw_files)
 
+    effective_mode = request.mode
+    if not bypass_active_policy:
+        from api.app.optimizer import resolve_active_policy_mode
+
+        effective_mode, _ = resolve_active_policy_mode(
+            request.query,
+            request.mode,
+            sanitized_files,
+            _enhanced_analyzer,
+        )
+
     analysis: RouteDecision = _enhanced_analyzer.analyze(
         request.query,
-        request.mode,
+        effective_mode,
         sanitized_files,
         max_cost_usd=request.max_cost_usd,
         latency_target_ms=request.latency_target_ms,
@@ -161,7 +173,7 @@ def plan_run(
             )
 
         model_comps = [
-            c for c in components if c in ("mock-model", "mock-model-stronger", "hf-model")
+            c for c in components if c in ("mock-model", "mock-model-stronger", "hf-model", "hf-model-light")
         ]
         last_model_id: Optional[str] = None
         for model_comp in model_comps:
@@ -184,13 +196,13 @@ def plan_run(
                 node_reasons[m_node.node_id] = (
                     "Input ambiguity is high; lightweight model requests clarification instead of guessing."
                 )
-            elif model_comp == "mock-model-stronger":
+            elif model_comp in ("mock-model-stronger", "hf-model"):
                 node_reasons[m_node.node_id] = (
-                    f"Stronger tier selected for {mode} assurance (complexity={complexity}, risk={risk})."
+                    f"Stronger tier ({model_comp}) selected for {mode} assurance (complexity={complexity}, risk={risk})."
                 )
             else:
                 node_reasons[m_node.node_id] = (
-                    f"Lightweight tier sufficient for complexity={complexity}, risk={risk}, minimizing cost and latency."
+                    f"Lightweight tier ({model_comp}) sufficient for complexity={complexity}, risk={risk}, minimizing cost and latency."
                 )
 
         if "verifier" in components:
@@ -213,17 +225,20 @@ def plan_run(
                 f"Evidence-gated independent verification required (evidence={analysis.evidence_required}, risk={risk})."
             )
 
-    effective_timeout = DEFAULT_TIMEOUT_MS
+    mode_timeouts = {"fast": 10000, "balanced": 20000, "high_assurance": 30000}
+    mode_retries = {"fast": 1, "balanced": 2, "high_assurance": 2}
+    effective_timeout = mode_timeouts.get(mode, DEFAULT_TIMEOUT_MS)
     if request.latency_target_ms is not None and request.latency_target_ms >= 1000:
-        effective_timeout = min(DEFAULT_TIMEOUT_MS, request.latency_target_ms)
+        effective_timeout = min(effective_timeout, request.latency_target_ms)
 
     plan = Plan(
         run_id=run_id,
         nodes=nodes,
         max_depth=DEFAULT_MAX_DEPTH,
         max_nodes=DEFAULT_MAX_NODES,
+        max_model_calls=request.max_model_calls or 5,
         timeout_ms=effective_timeout,
-        max_retries=DEFAULT_MAX_RETRIES,
+        max_retries=mode_retries.get(mode, DEFAULT_MAX_RETRIES),
         route=route,
     )
 
@@ -261,6 +276,8 @@ def plan_run(
         "mode": mode,
         "query": request.query,
         "max_cost_usd": request.max_cost_usd,
+        "max_model_calls": request.max_model_calls,
+        "max_tokens": request.max_tokens,
         "latency_target_ms": request.latency_target_ms,
         "allowed_tools": request.allowed_tools,
         "uploaded_docs": extracted_docs,

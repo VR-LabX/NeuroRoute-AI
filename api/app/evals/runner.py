@@ -71,43 +71,48 @@ class BenchmarkRunner:
         baseline_results = [r["baseline"] for r in case_results]
         adaptive_results = [r["adaptive"] for r in case_results]
 
+        case_comparisons = [
+            {
+                "case_id": r["case_id"],
+                "category": r["category"],
+                "query": r["query"],
+                "mode": r["mode"],
+                "baseline": {
+                    "correctness": r["baseline"].get("correctness"),
+                    "cost_usd": r["baseline"].get("cost_usd"),
+                    "elapsed_ms": r["baseline"].get("elapsed_ms"),
+                    "components_used": r["baseline"].get("components_used"),
+                    "evidence_support": r["baseline"].get("evidence_support"),
+                },
+                "adaptive": {
+                    "correctness": r["adaptive"].get("correctness"),
+                    "cost_usd": r["adaptive"].get("cost_usd"),
+                    "elapsed_ms": r["adaptive"].get("elapsed_ms"),
+                    "components_used": r["adaptive"].get("components_used"),
+                    "evidence_support": r["adaptive"].get("evidence_support"),
+                    "confidence_level": r["adaptive"].get("confidence_level"),
+                },
+            }
+            for r in case_results
+        ]
+
         report = generate_report(
             dataset_version=dataset.version or "unknown",
             baseline_results=baseline_results,
             adaptive_results=adaptive_results,
+            case_comparisons=case_comparisons,
         )
 
         return {
             "report_id": report["report_id"],
             "dataset_version": report["dataset_version"],
+            "policy_version": report["policy_version"],
             "total_cases": len(case_results),
+            "evaluation_methodology": report["evaluation_methodology"],
             "baseline_summary": report["baseline"],
             "adaptive_summary": report["adaptive"],
             "comparison": report["comparison"],
-            "cases": [
-                {
-                    "case_id": r["case_id"],
-                    "category": r["category"],
-                    "query": r["query"],
-                    "mode": r["mode"],
-                    "baseline": {
-                        "correctness": r["baseline"].get("correctness"),
-                        "cost_usd": r["baseline"].get("cost_usd"),
-                        "elapsed_ms": r["baseline"].get("elapsed_ms"),
-                        "components_used": r["baseline"].get("components_used"),
-                        "evidence_support": r["baseline"].get("evidence_support"),
-                    },
-                    "adaptive": {
-                        "correctness": r["adaptive"].get("correctness"),
-                        "cost_usd": r["adaptive"].get("cost_usd"),
-                        "elapsed_ms": r["adaptive"].get("elapsed_ms"),
-                        "components_used": r["adaptive"].get("components_used"),
-                        "evidence_support": r["adaptive"].get("evidence_support"),
-                        "confidence_level": r["adaptive"].get("confidence_level"),
-                    },
-                }
-                for r in case_results
-            ],
+            "cases": case_comparisons,
             "json_path": report["json_path"],
             "markdown_path": report["markdown_path"],
         }

@@ -61,6 +61,23 @@ export async function replayRun(runId: string): Promise<ReplayProofResponse> {
   return res.json();
 }
 
+export async function cancelRun(runId: string): Promise<{ run_id: string; status: string }> {
+  const res = await fetch(`${API_BASE}/api/runs/${runId}/cancel`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `Failed to cancel run: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function getLatestEvals(): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/evals/latest`, { cache: "no-store" });
+  if (!res.ok) return { available: false };
+  return res.json();
+}
+
 export async function getTrace(runId: string): Promise<{
   run_id: string;
   status: string;
@@ -78,6 +95,30 @@ export async function runEvals(): Promise<any> {
     method: "POST",
   });
   if (!res.ok) throw new Error(`Benchmark failed: ${res.status}`);
+  return res.json();
+}
+
+export async function getComponents(): Promise<any[]> {
+  const res = await fetch(`${API_BASE}/api/components`, { cache: "no-store" });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.components ?? [];
+}
+
+export async function getLatestPolicyEval(): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/optimizer/latest`, { cache: "no-store" });
+  if (!res.ok) return { available: false };
+  return res.json();
+}
+
+export async function evaluatePolicy(promote = false): Promise<any> {
+  const res = await fetch(`${API_BASE}/api/optimizer/evaluate?promote=${promote}`, {
+    method: "POST",
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `Policy evaluation failed: ${res.status}`);
+  }
   return res.json();
 }
 
