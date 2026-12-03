@@ -336,9 +336,12 @@ class HuggingFaceAdapter(ModelAdapter):
         cost_usd: Optional[float] = None
         cost_basis = "unavailable"
         meta: Dict[str, Any] = {
+            "role": "solver",
             "configured": True,
             "model": data.get("model") or model_id,
             "usage_metered": bool(raw_usage),
+            "context_sources_count": len(request.get("sources") or []),
+            "research_coverage": request.get("research_coverage"),
         }
         if raw_usage and rate is not None:
             total_tokens = usage["prompt_tokens"] + usage["completion_tokens"]
@@ -393,6 +396,10 @@ class HuggingFaceAdapter(ModelAdapter):
     def _build_messages(self, request: Dict[str, Any], prompt: str) -> List[Dict[str, str]]:
         passages = request.get("passages") or []
         mm_ctx = request.get("multimodal_context")
+        research_cov = request.get("research_coverage")
+        task_type = request.get("task_type")
+        recovery_fb = request.get("recovery_feedback")
+
         context_parts: List[str] = []
         if passages:
             formatted = "\n".join(
@@ -400,16 +407,39 @@ class HuggingFaceAdapter(ModelAdapter):
                 for p in passages[:4]
             )
             context_parts.append(f"Retrieved evidence:\n{formatted}")
+        elif research_cov == "empty" and task_type in ("document_qa", "technical_diagnosis", "current_facts"):
+            context_parts.append(
+                "Evidence status: empty (no supporting sources were retrieved for this request)."
+            )
         if mm_ctx:
             context_parts.append(f"Multimodal context: {mm_ctx.get('summary', '')}")
+        if isinstance(recovery_fb, dict):
+            failed = recovery_fb.get("failed_checks") or []
+            uncert = recovery_fb.get("unresolved_uncertainty") or []
+            feedback_items = [str(x) for x in [*failed, *uncert] if x]
+            if feedback_items:
+                context_parts.append(
+                    f"Recovery feedback (address these issues): {'; '.join(feedback_items)}"
+                )
+
+        has_evidence_scope = bool(
+            passages
+            or mm_ctx
+            or research_cov == "empty"
+            or task_type in ("document_qa", "technical_diagnosis", "current_facts")
+        )
+        sys_msg = (
+            "You are the NeuroRoute Solver. Answer clearly using ONLY the retrieved evidence and explicit "
+            "context passed to you. Do not fabricate citations or claim external sources when context is empty."
+            if has_evidence_scope
+            else "You are the NeuroRoute Solver. Answer the user's question clearly, accurately, and concisely. "
+            "Do not fabricate citations or claim external documents were read when none were provided."
+        )
 
         messages: List[Dict[str, str]] = [
             {
                 "role": "system",
-                "content": (
-                    "You are NeuroRoute. Answer clearly and concisely. When retrieved evidence is "
-                    "provided, ground your answer strictly in that evidence and cite sources."
-                ),
+                "content": sys_msg,
             }
         ]
         user_content = f"{'\n\n'.join(context_parts)}\n\nQuestion: {prompt}" if context_parts else prompt

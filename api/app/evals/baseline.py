@@ -23,9 +23,19 @@ BASELINE_VERSION = "fixed-stronger-v1"
 class FixedBaselinePipeline:
     """Fixed pipeline: every request routes to the stronger model only."""
 
-    def __init__(self, prefer_live: bool = False) -> None:
-        self.prefer_live = prefer_live
-        self.adapter = self._resolve_adapter(prefer_live)
+    def __init__(self, prefer_live: Optional[bool] = None) -> None:
+        if prefer_live is None:
+            # Mirror AdaptivePipelineRunner: auto-use live stronger tier outside pytest when configured
+            from api.app.config import get_settings
+
+            cfg = get_settings()
+            self.prefer_live = (
+                (cfg.use_live_gemini or cfg.use_live_hf)
+                and (cfg.app_env == "production" or not os.environ.get("PYTEST_CURRENT_TEST"))
+            )
+        else:
+            self.prefer_live = prefer_live
+        self.adapter = self._resolve_adapter(self.prefer_live)
 
     @staticmethod
     def _resolve_adapter(prefer_live: bool):

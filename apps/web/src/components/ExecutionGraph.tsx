@@ -15,274 +15,583 @@ import {
   MarkerType,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { useEffect, useMemo } from "react";
-import { cn, componentLabel } from "@/lib/utils";
-
-export interface GraphNode {
-  id: string;
-  component: string;
-  component_type: string;
-  status: string;
-  duration_ms: number | null;
-  provider: string | null;
-  cost_usd: number | null;
-  depends_on: string[];
-}
-
-export interface GraphEdge {
-  source: string;
-  target: string;
-}
+import { useEffect, useMemo, useState, useCallback } from "react";
+import {
+  Calculator,
+  CheckCircle2,
+  Compass,
+  Cpu,
+  Flag,
+  Image as ImageIcon,
+  Maximize2,
+  ScanSearch,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Workflow,
+} from "lucide-react";
+import type { GraphLayoutResult, PositionedGraphNode } from "@/lib/graphLayout";
+import { cn } from "@/lib/utils";
 
 interface ExecutionGraphProps {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
+  layout: GraphLayoutResult;
   selectedNodeId?: string | null;
   onSelectNode?: (nodeId: string) => void;
 }
 
-const COMP_EMOJI: Record<string, string> = {
-  calculator: "🧮",
-  "mock-model": "⚡",
-  "mock-model-stronger": "🧠",
-  "gemini-model-light": "✦",
-  "gemini-model": "✦",
-  "mock-retrieval": "🔍",
-  verifier: "🛡️",
-  "multimodal-processor": "🖼️",
-  "hf-model": "🤗",
-  "hf-model-light": "🤗",
-  "request-analyzer": "🔎",
-  "routing-planner": "🧭",
-  "verification-gate": "✅",
-  "termination-node": "🏁",
-};
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReduced(mq.matches);
+    const handler = (event: MediaQueryListEvent) => setReduced(event.matches);
+    mq.addEventListener?.("change", handler);
+    return () => mq.removeEventListener?.("change", handler);
+  }, []);
+  return reduced;
+}
 
-function ExecutionNode({
-  data,
+function roleDisplayLabel(role: string): string {
+  switch (role) {
+    case "research":
+      return "Research";
+    case "solver":
+      return "Solver";
+    case "verifier":
+      return "Verifier";
+    case "multimodal":
+      return "Multimodal";
+    case "calculator":
+      return "Calculator";
+    case "triage":
+      return "Triage";
+    case "planner":
+      return "Planner";
+    case "recovery":
+      return "Recovery";
+    case "termination":
+      return "Outcome";
+    default:
+      return role.replace(/_/g, " ");
+  }
+}
+
+function ComponentVectorIcon({
+  component,
+  isSyntheticLifecycle,
+  isEscalated,
 }: {
-  data: {
-    label: string;
-    component: string;
-    sublabel: string;
-    status: string;
-    duration: string;
-    cost: string;
-    provider: string;
-    selected: boolean;
-  };
+  component: string;
+  isSyntheticLifecycle: boolean;
+  isEscalated: boolean;
 }) {
-  const statusStyles: Record<string, string> = {
-    completed: "bg-white text-zinc-950 border-emerald-300 shadow-xs",
-    failed: "bg-rose-50 text-rose-900 border-rose-300",
-    running: "bg-white text-zinc-950 border-zinc-900 animate-pulse motion-reduce:animate-none shadow-sm",
-    pending: "bg-zinc-50 text-zinc-700 border-zinc-200",
-    skipped: "bg-amber-50 text-amber-900 border-amber-300",
-    retrying: "bg-amber-50 text-amber-900 border-amber-400 animate-pulse motion-reduce:animate-none",
-    cancelled: "bg-zinc-100 text-zinc-500 border-zinc-300",
-    unsupported: "bg-zinc-100 text-zinc-700 border-zinc-300",
-  };
+  const iconClass = cn(
+    "w-3.5 h-3.5 shrink-0",
+    isEscalated
+      ? "text-amber-700"
+      : isSyntheticLifecycle
+      ? "text-zinc-500"
+      : "text-zinc-800"
+  );
+
+  switch (component) {
+    case "request-analyzer":
+      return <ScanSearch className={iconClass} />;
+    case "routing-planner":
+      return <Compass className={iconClass} />;
+    case "verification-gate":
+      return <CheckCircle2 className={iconClass} />;
+    case "termination-node":
+      return <Flag className={iconClass} />;
+    case "calculator":
+      return <Calculator className={iconClass} />;
+    case "mock-retrieval":
+      return <Search className={iconClass} />;
+    case "verifier":
+      return <ShieldCheck className={iconClass} />;
+    case "multimodal-processor":
+      return <ImageIcon className={iconClass} />;
+    case "gemini-model":
+    case "gemini-model-light":
+    case "hf-model":
+    case "hf-model-light":
+      return <Sparkles className={iconClass} />;
+    case "mock-model":
+    case "mock-model-stronger":
+      return <Cpu className={iconClass} />;
+    default:
+      return <Workflow className={iconClass} />;
+  }
+}
+
+interface ExecutionNodeData {
+  node: PositionedGraphNode;
+  selected: boolean;
+  reducedMotion: boolean;
+}
+
+function ExecutionNode({ data }: { data: ExecutionNodeData }) {
+  const { node, selected, reducedMotion } = data;
+  const {
+    label,
+    component,
+    agentRole,
+    isSyntheticLifecycle,
+    isPlannedOnly,
+    isEscalated,
+    isSuperseded,
+    escalationRound,
+    status,
+    retries,
+    durationMs,
+    costUsd,
+    costBasis,
+    provider,
+    model,
+    width,
+    height,
+  } = node;
+
+  const isRunning = status === "running" || status === "retrying";
+
+  const statusStyles: Record<string, string> = isSyntheticLifecycle
+    ? {
+        completed: "bg-zinc-50 text-zinc-900 border-zinc-300 border-dashed",
+        failed: "bg-rose-50 text-rose-900 border-rose-300 border-dashed",
+        running:
+          "bg-white text-zinc-950 border-zinc-900 border-dashed ring-2 ring-zinc-900/15 shadow-xs",
+        pending: "bg-zinc-50/80 text-zinc-600 border-zinc-200 border-dashed",
+        skipped: "bg-amber-50/80 text-amber-900 border-amber-300 border-dashed",
+        retrying: "bg-amber-50 text-amber-900 border-amber-400 border-dashed",
+        cancelled: "bg-zinc-100 text-zinc-600 border-zinc-300 border-dashed",
+        unsupported: "bg-zinc-100 text-zinc-700 border-zinc-300 border-dashed",
+      }
+    : isSuperseded
+    ? {
+        completed: "bg-zinc-50/90 text-zinc-700 border-zinc-300 border-dashed",
+        failed: "bg-rose-50/80 text-rose-900 border-rose-300 border-dashed",
+        running: "bg-white text-zinc-950 border-zinc-900 ring-2 ring-zinc-900/15 shadow-xs",
+        pending: "bg-zinc-50 text-zinc-700 border-zinc-200 border-dashed",
+        skipped: "bg-amber-50 text-amber-900 border-amber-300 border-dashed",
+        retrying: "bg-amber-50 text-amber-900 border-amber-400 border-dashed",
+        cancelled: "bg-zinc-100 text-zinc-600 border-zinc-300 border-dashed",
+        unsupported: "bg-zinc-100 text-zinc-700 border-zinc-300 border-dashed",
+      }
+    : {
+        completed: isEscalated
+          ? "bg-amber-50/35 text-zinc-950 border-amber-400 shadow-xs"
+          : "bg-white text-zinc-950 border-emerald-400 shadow-xs",
+        failed: "bg-rose-50 text-rose-950 border-rose-300 shadow-xs",
+        running:
+          "bg-white text-zinc-950 border-zinc-950 ring-2 ring-zinc-900/15 shadow-sm",
+        pending: "bg-zinc-50 text-zinc-700 border-zinc-300 border-dashed",
+        skipped: "bg-amber-50 text-amber-900 border-amber-300 border-dashed",
+        retrying: "bg-amber-50 text-amber-900 border-amber-400 ring-2 ring-amber-400/20",
+        cancelled: "bg-zinc-100 text-zinc-600 border-zinc-300 border-dashed",
+        unsupported: "bg-zinc-100 text-zinc-800 border-zinc-300",
+      };
 
   const dotStyles: Record<string, string> = {
-    completed: "bg-emerald-500",
-    running: "bg-zinc-900",
-    failed: "bg-rose-500",
-    retrying: "bg-amber-500",
+    completed: isSuperseded ? "bg-zinc-400" : isEscalated ? "bg-amber-500" : "bg-emerald-500",
+    running: reducedMotion ? "bg-zinc-950" : "bg-zinc-950 animate-pulse",
+    failed: "bg-rose-600",
+    retrying: reducedMotion ? "bg-amber-500" : "bg-amber-500 animate-pulse",
     skipped: "bg-amber-500",
     cancelled: "bg-zinc-400",
     unsupported: "bg-zinc-500",
     pending: "bg-zinc-300",
   };
 
+  const durationText =
+    durationMs != null
+      ? node.id === "__termination__"
+        ? `Total ${durationMs} ms`
+        : `${durationMs} ms`
+      : null;
+
+  const costText = isSyntheticLifecycle
+    ? null
+    : costUsd != null
+    ? costUsd === 0
+      ? "$0.0000"
+      : `$${costUsd.toFixed(4)}`
+    : status === "completed" || status === "failed" || status === "unsupported"
+    ? costBasis === "unavailable"
+      ? "cost n/a"
+      : null
+    : null;
+
+  const roleText = roleDisplayLabel(agentRole);
+  const providerDisplay = !isSyntheticLifecycle
+    ? provider || model || (status === "pending" || isRunning ? null : "provider n/a")
+    : null;
+
   return (
     <div
+      style={{ width, minHeight: height }}
       className={cn(
-        "w-[220px] min-h-[96px] rounded-2xl border p-3.5 shadow-xs flex flex-col justify-between gap-1.5 transition-all duration-200 cursor-pointer select-none",
-        statusStyles[data.status] ?? statusStyles.pending,
-        data.selected && "ring-2 ring-zinc-900 ring-offset-2 ring-offset-zinc-50"
+        "rounded-xl border px-3 py-2.5 flex flex-col justify-between gap-1.5 transition-colors duration-150 cursor-pointer select-none",
+        statusStyles[status] ?? statusStyles.pending,
+        selected && "ring-2 ring-zinc-950 ring-offset-2 ring-offset-zinc-50"
       )}
     >
-      <Handle type="target" position={Position.Left} className="!bg-zinc-400 !w-2 !h-2" />
-      <div className="flex items-center justify-between gap-2">
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!bg-zinc-400 !w-1.5 !h-1.5 !border-0"
+      />
+
+      {/* Row 1: Icon + Title + Role + Status dot */}
+      <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm shrink-0">{COMP_EMOJI[data.component] ?? "⚙️"}</span>
-          <span className="text-xs font-bold text-zinc-950 truncate">{data.label}</span>
+          <span
+            className={cn(
+              "w-6 h-6 rounded-lg border flex items-center justify-center shrink-0",
+              isSyntheticLifecycle
+                ? "bg-white border-zinc-200"
+                : isEscalated
+                ? "bg-amber-100/80 border-amber-200"
+                : "bg-zinc-100 border-zinc-200"
+            )}
+          >
+            <ComponentVectorIcon
+              component={component}
+              isSyntheticLifecycle={isSyntheticLifecycle}
+              isEscalated={isEscalated}
+            />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold text-zinc-950 truncate leading-tight">
+              {label}
+            </div>
+            <div className="flex items-center gap-1 mt-0.5 min-w-0">
+              <span className="text-[9px] font-semibold uppercase tracking-wider text-zinc-600 shrink-0">
+                {roleText}
+              </span>
+              {providerDisplay && (
+                <span className="text-[9px] font-mono text-zinc-500 truncate">
+                  · {providerDisplay}
+                </span>
+              )}
+            </div>
+          </div>
         </div>
         <span
           className={cn(
-            "w-2 h-2 rounded-full shrink-0",
-            dotStyles[data.status] ?? "bg-zinc-400"
+            "w-2 h-2 rounded-full shrink-0 mt-1",
+            dotStyles[status] ?? "bg-zinc-300"
           )}
+          aria-hidden="true"
         />
       </div>
-      <div className="text-[10px] text-zinc-500 capitalize flex items-center justify-between gap-1">
-        <span className="truncate">{data.sublabel}</span>
-        <span className="font-mono text-[9px] text-zinc-500 shrink-0">{data.provider}</span>
-      </div>
-      <div className="mt-1 flex items-center justify-between">
-        <span className="px-2 py-0.5 rounded bg-zinc-100 border border-zinc-200 text-zinc-800 text-[10px] font-semibold capitalize">
-          {data.status}
-        </span>
-        <div className="flex items-center gap-1.5 text-[10px] font-mono text-zinc-600">
-          <span>{data.duration}</span>
-          <span className="text-zinc-400">•</span>
-          <span>{data.cost}</span>
+
+      {/* Row 2: Execution / Stage badges + Measured metrics */}
+      <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-zinc-200/70">
+        <div className="flex items-center gap-1 min-w-0 flex-wrap">
+          <span
+            className={cn(
+              "px-1.5 py-0.5 rounded border text-[9px] font-semibold capitalize leading-none",
+              status === "completed"
+                ? isSuperseded
+                  ? "bg-zinc-100 border-zinc-300 text-zinc-700"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                : status === "failed"
+                ? "bg-rose-100 border-rose-200 text-rose-800"
+                : status === "running"
+                ? "bg-zinc-900 border-zinc-900 text-white"
+                : status === "retrying" || status === "skipped"
+                ? "bg-amber-100 border-amber-200 text-amber-900"
+                : "bg-white border-zinc-200 text-zinc-700"
+            )}
+          >
+            {isPlannedOnly && status === "pending"
+              ? "Planned"
+              : isSuperseded
+              ? "Superseded"
+              : status}
+          </span>
+          {isSyntheticLifecycle ? (
+            <span className="px-1.5 py-0.5 rounded bg-zinc-200/80 text-zinc-700 text-[9px] font-medium leading-none">
+              Stage (0 calls)
+            </span>
+          ) : isEscalated ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[9px] font-semibold leading-none">
+              Recovery{escalationRound ? ` R${escalationRound}` : ""}
+            </span>
+          ) : retries > 0 ? (
+            <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-900 text-[9px] font-semibold leading-none">
+              Retry ×{retries}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="text-[9px] font-mono text-zinc-600 shrink-0 text-right">
+          {!isSyntheticLifecycle
+            ? [durationText, costText].filter(Boolean).join(" · ") ||
+              (status === "running" ? "running" : isPlannedOnly ? "not executed" : "—")
+            : durationText || "stage"}
         </div>
       </div>
-      <Handle type="source" position={Position.Right} className="!bg-zinc-900 !w-2 !h-2" />
+
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="!bg-zinc-700 !w-1.5 !h-1.5 !border-0"
+      />
     </div>
   );
 }
 
 const NODE_TYPES = { execution: ExecutionNode as any };
 
-function FitViewHelper({ nodeCount }: { nodeCount: number }) {
+function GraphViewportController({
+  layoutKey,
+  reducedMotion,
+  onRegisterReset,
+}: {
+  layoutKey: string;
+  reducedMotion: boolean;
+  onRegisterReset: (fn: () => void) => void;
+}) {
   const { fitView } = useReactFlow();
   const initialized = useNodesInitialized();
 
+  const triggerFit = useCallback(() => {
+    fitView({
+      padding: 0.14,
+      duration: reducedMotion ? 0 : 200,
+      minZoom: 0.35,
+      maxZoom: 1.05,
+    });
+  }, [fitView, reducedMotion]);
+
   useEffect(() => {
-    if (nodeCount === 0) return;
+    onRegisterReset(triggerFit);
+  }, [onRegisterReset, triggerFit]);
+
+  useEffect(() => {
     const t = setTimeout(() => {
-      fitView({ padding: 0.22, duration: 180 });
-    }, 40);
+      triggerFit();
+    }, 35);
     return () => clearTimeout(t);
-  }, [nodeCount, initialized, fitView]);
+  }, [layoutKey, initialized, triggerFit]);
 
   return null;
 }
 
 function ExecutionGraphInner({
-  nodes,
-  edges,
+  layout,
   selectedNodeId,
   onSelectNode,
 }: ExecutionGraphProps) {
+  const reducedMotion = usePrefersReducedMotion();
+  const [resetFn, setResetFn] = useState<(() => void) | null>(null);
+
+  const registerReset = useCallback((fn: () => void) => {
+    setResetFn(() => fn);
+  }, []);
+
   const { flowNodes, flowEdges } = useMemo(() => {
-    const depthMap = new Map<string, number>();
+    const computedNodes: Node[] = layout.nodes.map((n) => ({
+      id: n.id,
+      type: "execution",
+      initialWidth: n.width,
+      initialHeight: n.height,
+      position: n.position,
+      data: {
+        node: n,
+        selected: selectedNodeId === n.id,
+        reducedMotion,
+      },
+    }));
 
-    function getDepth(id: string, visiting = new Set<string>()): number {
-      if (depthMap.has(id)) return depthMap.get(id)!;
-      if (visiting.has(id)) return 0;
-      visiting.add(id);
-      const node = nodes.find((n) => n.id === id);
-      const deps = node?.depends_on ?? [];
-      if (deps.length === 0) {
-        depthMap.set(id, 0);
-        return 0;
-      }
-      const depth = Math.max(...deps.map((d) => getDepth(d, visiting))) + 1;
-      depthMap.set(id, depth);
-      return depth;
-    }
+    const computedEdges: Edge[] = layout.edges.map((e) => {
+      const isActive = e.status === "active";
+      const stroke = e.isRecoveryEdge
+        ? "#d97706"
+        : isActive
+        ? "#18181b"
+        : e.status === "completed"
+        ? "#059669"
+        : e.status === "failed"
+        ? "#e11d48"
+        : e.isLifecycleTransition
+        ? "#a1a1aa"
+        : "#71717a";
 
-    const computedNodes: Node[] = nodes.map((n) => {
-      const depth = getDepth(n.id);
-      const sameDepth = nodes.filter((nn) => getDepth(nn.id) === depth);
-      const index = sameDepth.findIndex((nn) => nn.id === n.id);
+      const dash = e.isRecoveryEdge
+        ? "6 3"
+        : e.isLifecycleTransition
+        ? "4 4"
+        : undefined;
+
       return {
-        id: n.id,
-        type: "execution",
-        initialWidth: 220,
-        initialHeight: 100,
-        position: { x: depth * 270 + 30, y: index * 130 + 40 },
-        data: {
-          label: componentLabel(n.component),
-          component: n.component,
-          sublabel: n.component_type,
-          status: n.status,
-          duration: n.duration_ms != null ? `${n.duration_ms} ms` : "—",
-          cost: n.cost_usd != null ? `$${n.cost_usd.toFixed(4)}` : "—",
-          provider: n.provider ?? "pending",
-          selected: selectedNodeId === n.id,
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        type: "smoothstep",
+        animated: isActive && !reducedMotion,
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          height: 12,
+          width: 12,
+          color: stroke,
+        },
+        style: {
+          stroke,
+          strokeWidth: isActive || e.isRecoveryEdge ? 2 : 1.5,
+          strokeDasharray: dash,
         },
       };
     });
 
-    const nodeById = new Map(nodes.map((n) => [n.id, n]));
-    const computedEdges: Edge[] = edges
-      .filter((e) => nodeById.has(e.source) && nodeById.has(e.target))
-      .map((e) => {
-        const tgtStatus = nodeById.get(e.target)?.status;
-        const srcStatus = nodeById.get(e.source)?.status;
-        const isActive = tgtStatus === "running" || tgtStatus === "retrying" || srcStatus === "running";
-        const isDone = tgtStatus === "completed" && srcStatus === "completed";
-        const stroke = isActive ? "#18181b" : isDone ? "#059669" : "#71717a";
-        return {
-          id: `e-${e.source}-${e.target}`,
-          source: e.source,
-          target: e.target,
-          type: "smoothstep",
-          animated: isActive,
-          markerEnd: { type: MarkerType.ArrowClosed, height: 14, width: 14, color: stroke },
-          style: { stroke, strokeWidth: isActive ? 2 : 1.5 },
-        };
-      });
-
     return { flowNodes: computedNodes, flowEdges: computedEdges };
-  }, [nodes, edges, selectedNodeId]);
+  }, [layout, selectedNodeId, reducedMotion]);
 
-  if (nodes.length === 0) {
+  if (layout.nodes.length === 0) {
     return (
-      <div className="h-[360px] w-full flex items-center justify-center bg-zinc-50 text-xs text-zinc-500">
+      <div className="h-[260px] w-full flex items-center justify-center bg-zinc-50 text-xs text-zinc-500">
         No execution graph events recorded yet.
       </div>
     );
   }
 
+  const rowDrivenHeight = layout.maxRowsPerColumn * 134 + 68;
+  const densityBump = layout.nodes.length > 6 ? 24 : 0;
+  const canvasHeight = Math.min(460, Math.max(260, rowDrivenHeight + densityBump));
+  const layoutKey = `${layout.nodes.length}-${layout.maxColumns}-${layout.maxRowsPerColumn}`;
+
   return (
-    <div className="flex flex-col">
-      <div style={{ width: "100%", height: 400 }} className="relative bg-zinc-50">
+    <div className="flex flex-col w-full">
+      <div
+        style={{ height: canvasHeight }}
+        className="relative w-full bg-zinc-50/80"
+      >
+        <div className="absolute top-3 left-3 z-10 flex items-center gap-2 pointer-events-none">
+          <button
+            type="button"
+            onClick={() => resetFn?.()}
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white/95 px-2.5 py-1.5 text-[11px] font-medium text-zinc-800 shadow-xs hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900"
+            title="Reset zoom and center graph"
+          >
+            <Maximize2 className="w-3 h-3 text-zinc-600" />
+            <span>Reset view</span>
+          </button>
+        </div>
+
         <ReactFlow
           nodes={flowNodes}
           edges={flowEdges}
           nodeTypes={NODE_TYPES}
           onNodeClick={(_, node) => onSelectNode?.(node.id)}
+          className="light"
+          nodesDraggable={false}
+          nodesConnectable={false}
+          elementsSelectable={true}
           fitView
-          fitViewOptions={{ padding: 0.22 }}
-          minZoom={0.25}
-          maxZoom={1.8}
-          panOnScroll
+          fitViewOptions={{ padding: 0.14, minZoom: 0.35, maxZoom: 1.05 }}
+          minZoom={0.3}
+          maxZoom={1.65}
+          panOnScroll={false}
+          preventScrolling={false}
           proOptions={{ hideAttribution: true }}
         >
-          <FitViewHelper nodeCount={flowNodes.length} />
-          <Controls position="top-right" />
-          <Background variant={BackgroundVariant.Dots} gap={18} size={1.25} color="#a1a1aa" />
+          <GraphViewportController
+            layoutKey={layoutKey}
+            reducedMotion={reducedMotion}
+            onRegisterReset={registerReset}
+          />
+          <Controls position="top-right" showInteractive={false} />
+          <Background
+            variant={BackgroundVariant.Dots}
+            bgColor="#fafafa"
+            gap={18}
+            size={1.15}
+            color="#d4d4d8"
+          />
         </ReactFlow>
       </div>
 
-      {/* Synchronized Stage Summary Strip */}
-      <div className="px-4 py-2.5 border-t border-zinc-200 bg-white flex flex-wrap items-center gap-2">
-        {nodes.map((n, idx) => (
-          <button
-            key={n.id}
-            type="button"
-            onClick={() => onSelectNode?.(n.id)}
-            className={cn(
-              "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-colors",
-              selectedNodeId === n.id
-                ? "border-zinc-900 bg-zinc-900 text-white"
-                : "border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-zinc-300"
-            )}
-          >
-            <span
-              className={cn(
-                "w-1.5 h-1.5 rounded-full",
-                n.status === "completed"
-                  ? "bg-emerald-500"
-                  : n.status === "failed"
-                  ? "bg-rose-500"
-                  : n.status === "running"
-                  ? "bg-zinc-900 animate-pulse motion-reduce:animate-none"
-                  : n.status === "skipped"
-                  ? "bg-amber-500"
-                  : "bg-zinc-400"
-              )}
-            />
-            <span className="font-medium">
-              {idx + 1}. {componentLabel(n.component)}
+      {/* Synchronized Stage & Component Strip (mobile-friendly quick selector) */}
+      <div className="px-4 py-2.5 border-t border-zinc-200 bg-white flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(() => {
+            let execIdx = 0;
+            return layout.nodes.map((n) => {
+              const num = n.isSyntheticLifecycle ? null : ++execIdx;
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  onClick={() => onSelectNode?.(n.id)}
+                  aria-pressed={selectedNodeId === n.id}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900",
+                    selectedNodeId === n.id
+                      ? "border-zinc-950 bg-zinc-950 text-white"
+                      : n.isSyntheticLifecycle
+                      ? "border-dashed border-zinc-300 bg-zinc-50 text-zinc-700 hover:border-zinc-400"
+                      : n.isEscalated
+                      ? "border-amber-300 bg-amber-50/70 text-amber-950 hover:border-amber-400"
+                      : n.isPlannedOnly
+                      ? "border-dashed border-zinc-300 bg-white text-zinc-600 hover:border-zinc-400"
+                      : "border-zinc-200 bg-white text-zinc-800 hover:border-zinc-400"
+                  )}
+                >
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      n.status === "completed"
+                        ? n.isEscalated
+                          ? "bg-amber-500"
+                          : "bg-emerald-500"
+                        : n.status === "failed"
+                        ? "bg-rose-600"
+                        : n.status === "running"
+                        ? reducedMotion
+                          ? "bg-zinc-900"
+                          : "bg-zinc-900 animate-pulse"
+                        : n.status === "retrying" || n.status === "skipped"
+                        ? "bg-amber-500"
+                        : "bg-zinc-400"
+                    )}
+                  />
+                  <span className="font-medium">
+                    {num ? `${num}. ${n.label}` : n.label}
+                  </span>
+                </button>
+              );
+            });
+          })()}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-[10px] text-zinc-600 shrink-0">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-4 h-0 border-t-2 border-emerald-600" />
+            DAG dependency
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-4 h-0 border-t-2 border-dashed border-zinc-400" />
+            Lifecycle transition
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2 rounded-xs border border-dashed border-zinc-400 bg-zinc-50" />
+            Stage (0 calls)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2 rounded-xs border border-emerald-400 bg-white" />
+            Executed
+          </span>
+          {layout.nodes.some((n) => n.isEscalated) && (
+            <span className="inline-flex items-center gap-1.5 text-amber-800 font-medium">
+              <span className="w-4 h-0 border-t-2 border-dashed border-amber-600" />
+              Recovery
             </span>
-          </button>
-        ))}
+          )}
+        </div>
       </div>
     </div>
   );

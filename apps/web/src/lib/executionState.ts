@@ -7,14 +7,33 @@ export interface DerivedNodeState {
   nodeId: string;
   component: string;
   componentType: string;
+  agentRole?: string | null;
   dependsOn: string[];
   status: ExtendedNodeStatus;
   retries: number;
   isEscalated: boolean;
+  isSuperseded?: boolean;
   durationMs: number | null;
   costUsd: number | null;
   error: string | null;
   provider: string | null;
+}
+
+function defaultRoleForComponentType(componentType: string): string {
+  switch (componentType) {
+    case "retrieval":
+      return "research";
+    case "model":
+      return "solver";
+    case "verifier":
+      return "verifier";
+    case "multimodal":
+      return "multimodal";
+    case "calculator":
+      return "calculator";
+    default:
+      return componentType || "execution";
+  }
 }
 
 export interface DerivedEdgeState {
@@ -195,10 +214,12 @@ export function deriveExecutionState(
         nodeId: n.node_id,
         component: n.component,
         componentType: n.component_type,
+        agentRole: n.agent_role || defaultRoleForComponentType(n.component_type),
         dependsOn: Array.isArray(n.depends_on) ? n.depends_on : [],
         status: "pending",
         retries: 0,
         isEscalated: false,
+        isSuperseded: false,
         durationMs: null,
         costUsd: null,
         error: null,
@@ -209,14 +230,20 @@ export function deriveExecutionState(
     for (const d of planPayloadDeps) {
       const nodeId = String(d.node_id || "");
       if (!nodeId) continue;
+      const compType = String(d.component_type || "unknown");
       nodeMap.set(nodeId, {
         nodeId,
         component: String(d.component || nodeId),
-        componentType: String(d.component_type || "unknown"),
+        componentType: compType,
+        agentRole:
+          typeof d.agent_role === "string" && d.agent_role
+            ? d.agent_role
+            : defaultRoleForComponentType(compType),
         dependsOn: Array.isArray(d.depends_on) ? d.depends_on.map(String) : [],
         status: "pending",
         retries: 0,
         isEscalated: false,
+        isSuperseded: false,
         durationMs: null,
         costUsd: null,
         error: null,
@@ -228,6 +255,11 @@ export function deriveExecutionState(
   // Track escalations & replay ordered events strictly
   const escalations: DerivedEscalation[] = [];
   const escalatedNodeIds = new Set<string>();
+  const supersededNodeIds = new Set<string>(
+    Array.isArray(plan?.dependencies?.escalation_decision?.superseded_node_ids)
+      ? plan!.dependencies.escalation_decision.superseded_node_ids.map(String)
+      : []
+  );
   let validationCompleted = false;
   let validationFailed = false;
   let abstainedReason: string | null = null;
@@ -249,6 +281,11 @@ export function deriveExecutionState(
       const addedComponents: string[] = Array.isArray(ev.payload?.added_components)
         ? ev.payload.added_components.map(String)
         : [];
+      if (Array.isArray(ev.payload?.superseded_nodes)) {
+        for (const sid of ev.payload.superseded_nodes) {
+          supersededNodeIds.add(String(sid));
+        }
+      }
       const round = Number(ev.payload?.round || escalations.length + 1);
       const reason = String(ev.payload?.reason || "Verification triggered escalation");
       escalations.push({ round, reason, addedNodes, addedComponents });
@@ -259,14 +296,21 @@ export function deriveExecutionState(
         if (existing) {
           existing.isEscalated = true;
         } else {
+          const inferredType = (addedComponents[i] || "").includes("verifier")
+            ? "verifier"
+            : (addedComponents[i] || "").includes("retrieval")
+            ? "retrieval"
+            : "model";
           nodeMap.set(nid, {
             nodeId: nid,
             component: addedComponents[i] || nid,
-            componentType: (addedComponents[i] || "").includes("verifier") ? "verifier" : "model",
+            componentType: inferredType,
+            agentRole: defaultRoleForComponentType(inferredType),
             dependsOn: [],
             status: "pending",
             retries: 0,
             isEscalated: true,
+            isSuperseded: false,
             durationMs: null,
             costUsd: null,
             error: null,
@@ -282,6 +326,9 @@ export function deriveExecutionState(
     } else if (ev.node_id) {
       const node = nodeMap.get(ev.node_id);
       if (!node) continue;
+      if (typeof ev.payload?.agent_role === "string" && ev.payload.agent_role) {
+        node.agentRole = ev.payload.agent_role;
+      }
       if (ev.event_type === "node.started") {
         node.status = maxStatus(node.status, "running");
       } else if (ev.event_type === "node.completed") {
@@ -351,6 +398,15 @@ export function deriveExecutionState(
       if (node.componentType === "multimodal" && node.status === "completed") {
         node.status = "unsupported";
       }
+    }
+  }
+
+  for (const node of nodeMap.values()) {
+    if (supersededNodeIds.has(node.nodeId)) {
+      node.isSuperseded = true;
+    }
+    if (escalatedNodeIds.has(node.nodeId)) {
+      node.isEscalated = true;
     }
   }
 

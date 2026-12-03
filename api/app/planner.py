@@ -12,11 +12,12 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from packages.shared_schemas.schemas import (
+    AgentRole,
     Node,
     Plan,
     RunRequest,
 )
-from api.app.gateway import validate_and_process_files
+from api.app.gateway import extract_media_payloads, store_run_media, validate_and_process_files
 from api.app.router_enhanced import EnhancedAnalyzer, RouteDecision
 from api.app.validator import GraphValidator, ValidationError
 
@@ -39,6 +40,8 @@ def plan_run(
     """Build a validated bounded DAG Plan from a RunRequest."""
     raw_files = files if files is not None else (request.files or [])
     sanitized_files, extracted_docs = validate_and_process_files(raw_files)
+    media_payloads = extract_media_payloads(raw_files)
+    store_run_media(run_id, media_payloads)
 
     effective_mode = request.mode
     if not bypass_active_policy:
@@ -82,6 +85,7 @@ def plan_run(
         calc_node = Node(
             component_type="calculator",
             component="calculator",
+            agent_role=AgentRole.TOOL,
             input={"expression": expr, "original_query": request.query},
             depends_on=[],
             timeout_ms=5000,
@@ -99,6 +103,7 @@ def plan_run(
             mm_node = Node(
                 component_type="multimodal",
                 component="multimodal-processor",
+                agent_role=AgentRole.MULTIMODAL,
                 input={
                     "query": request.query,
                     "files": sanitized_files,
@@ -120,6 +125,7 @@ def plan_run(
             logs_node = Node(
                 component_type="retrieval",
                 component="mock-retrieval",
+                agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,
                     "collection": "logs",
@@ -134,6 +140,7 @@ def plan_run(
             docs_node = Node(
                 component_type="retrieval",
                 component="mock-retrieval",
+                agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,
                     "collection": "docs",
@@ -157,6 +164,7 @@ def plan_run(
             ret_node = Node(
                 component_type="retrieval",
                 component="mock-retrieval",
+                agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,
                     "uploaded_docs": extracted_docs,
@@ -190,9 +198,12 @@ def plan_run(
             m_node = Node(
                 component_type="model",
                 component=model_comp,
+                agent_role=AgentRole.SOLVER,
                 input={
                     "prompt": request.query,
                     "sources": [],
+                    "task_type": task_type,
+                    "evidence_required": analysis.evidence_required,
                     "clarification_needed": analysis.clarification_needed,
                 },
                 depends_on=list(parallel_deps),
@@ -220,9 +231,12 @@ def plan_run(
             v_node = Node(
                 component_type="verifier",
                 component="verifier",
+                agent_role=AgentRole.VERIFIER,
                 input={
                     "prompt": request.query,
                     "risk": risk,
+                    "task_type": task_type,
+                    "evidence_required": analysis.evidence_required,
                     "sources": [],
                 },
                 depends_on=v_deps,
@@ -276,6 +290,7 @@ def plan_run(
             "rationale": analysis.rationale,
             "constraints_applied": analysis.constraints_applied,
             "risk_separate_from_complexity": analysis.risk_separate_from_complexity,
+            "distinct_stronger_available": analysis.distinct_stronger_available,
         },
         "node_reasons": node_reasons,
         "task_type": task_type,

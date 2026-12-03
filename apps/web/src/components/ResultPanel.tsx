@@ -23,6 +23,7 @@ import {
   buildRouteExplanation,
   copyTextToClipboard,
   extractAdvancedTraceSummary,
+  extractDecisionTrail,
   extractEvidenceSummary,
   formatPerformanceSummary,
   formatVerificationSummary,
@@ -72,7 +73,8 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const answerText = receipt.answer?.trim() || "";
-  const routeWhy = buildRouteExplanation(run.plan, receipt);
+  const routeWhy = buildRouteExplanation(run.plan, receipt, events);
+  const decisionTrail = extractDecisionTrail(run.plan, receipt, events);
   const evidence = extractEvidenceSummary(run, receipt);
   const verification = formatVerificationSummary(receipt, run.status);
   const perf = formatPerformanceSummary(receipt);
@@ -161,6 +163,21 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
             </h3>
           </div>
           <p className="text-sm text-zinc-800 leading-relaxed">{routeWhy}</p>
+          {decisionTrail.length > 0 && (
+            <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 text-xs">
+              {decisionTrail.map((item) => (
+                <div
+                  key={item.label}
+                  className="rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5"
+                >
+                  <dt className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    {item.label}
+                  </dt>
+                  <dd className="text-zinc-800 mt-0.5 break-words">{item.detail}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
         </section>
 
         {/* 3. EVIDENCE */}

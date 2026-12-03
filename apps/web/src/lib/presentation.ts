@@ -1,4 +1,4 @@
-import type { Plan, Receipt, Run } from "@/types";
+import type { Plan, Receipt, Run, RunEvent } from "@/types";
 import { componentLabel, formatCost, formatMs } from "@/lib/utils";
 
 export type VerificationLabel =
@@ -45,11 +45,14 @@ export interface PerformanceSummary {
 export interface BenchmarkComparisonSummary {
   hasData: boolean;
   totalCases: number;
+  evaluatedPairs: number;
+  missingOrFailedPairs: number;
   datasetVersion: string;
   policyVersion: string;
-  executionProvenance: "live_only" | "mock_only" | "mixed" | "unknown";
+  executionProvenance: "live_only" | "mock_only" | "mixed" | "deterministic_only" | "unknown";
   liveCases: number;
   mockCases: number;
+  deterministicCases: number;
   baselineAccuracyPct: string;
   adaptiveAccuracyPct: string;
   baselineLatencyDisplay: string;
@@ -63,6 +66,9 @@ export interface BenchmarkComparisonSummary {
   losses: number;
   ci95Display: string | null;
   statisticallySignificant: boolean;
+  smallSample: boolean;
+  sampleSizeWarning: string | null;
+  provenanceLimitationNote: string;
   significanceNote: string;
   plainLanguageSummary: string;
 }
@@ -121,25 +127,150 @@ export function sanitizeExternalUrl(url: unknown): string | null {
   return null;
 }
 
+export interface DecisionTrailItem {
+  label: string;
+  detail: string;
+}
+
 export function buildRouteExplanation(
   plan: Plan | null | undefined,
-  receipt: Receipt | null | undefined
+  receipt: Receipt | null | undefined,
+  events: RunEvent[] = []
 ): string {
   const analysis = (plan?.dependencies?.analysis || {}) as Record<string, unknown>;
-  const rationale = typeof analysis.rationale === "string" ? analysis.rationale.trim() : "";
-  if (rationale) return rationale;
+  const rawRationale = typeof analysis.rationale === "string" ? analysis.rationale.trim() : "";
 
-  const nodeReasons = (plan?.dependencies?.node_reasons || {}) as Record<string, string>;
-  const reasons = Object.values(nodeReasons).filter((r) => typeof r === "string" && r.trim());
-  if (reasons.length > 0) return reasons.join(" ");
+  const executed = receipt?.executed_components?.length
+    ? receipt.executed_components
+    : [];
+  const planned = receipt?.route?.length ? receipt.route : plan?.route || [];
+  const effectiveRoute = executed.length > 0 ? executed : planned;
 
-  const route = receipt?.executed_components?.length
+  const parts: string[] = [];
+
+  // Never repeat a stale planner claim that contradicts what actually ran
+  const contradictsCalc =
+    /calculator/i.test(rawRationale) && !effectiveRoute.includes("calculator");
+  const contradictsRetrieval =
+    /retrieval selected/i.test(rawRationale) &&
+    !effectiveRoute.some((c) => c.includes("retrieval"));
+
+  if (rawRationale && !contradictsCalc && !contradictsRetrieval) {
+    parts.push(rawRationale);
+  } else {
+    const nodeReasons = (plan?.dependencies?.node_reasons || {}) as Record<string, string>;
+    const reasons = Object.values(nodeReasons).filter((r) => typeof r === "string" && r.trim());
+    if (reasons.length > 0 && !contradictsCalc && !contradictsRetrieval) {
+      parts.push(reasons.join(" "));
+    } else if (effectiveRoute.length > 0) {
+      parts.push(
+        `Executed ${effectiveRoute.map(componentLabel).join(" → ")} from allowlisted components.`
+      );
+    }
+  }
+
+  const escFromReceipt =
+    receipt?.escalation_history?.length ??
+    receipt?.evidence?.[0]?.escalation_rounds ??
+    0;
+  const escEvents = events.filter((e) => e.event_type === "escalation.triggered");
+  const escCount = Math.max(escFromReceipt, escEvents.length);
+
+  const abstainedEvent = events.find((e) => e.event_type === "run.abstained");
+  const stopReason =
+    receipt?.stop_reason ||
+    (typeof abstainedEvent?.payload?.stop_reason === "string"
+      ? abstainedEvent.payload.stop_reason
+      : "");
+  const verifOutcome = receipt?.verification_outcome || receipt?.validation_status || "";
+
+  if (escCount > 0) {
+    if (stopReason === "budget_exhausted" || verifOutcome === "failed") {
+      parts.push("Verification failed; recovery was attempted within the configured budget.");
+    } else {
+      parts.push(
+        `Verification flagged an issue; bounded recovery ran (${escCount} round${escCount === 1 ? "" : "s"}).`
+      );
+    }
+  }
+
+  if (stopReason === "budget_exhausted") {
+    parts.push("Execution stopped because the remaining budget was insufficient.");
+  } else if (stopReason === "max_escalations_reached") {
+    parts.push("Execution stopped after reaching the maximum recovery limit.");
+  } else if (stopReason === "global_timeout") {
+    parts.push("Execution stopped because the global timeout limit was reached.");
+  } else if (stopReason === "cancelled_by_user") {
+    parts.push("Execution stopped cleanly after user cancellation.");
+  } else if (verifOutcome === "failed" && escCount === 0) {
+    parts.push("Verification checks failed before completion.");
+  }
+
+  return parts.length > 0
+    ? parts.join(" ")
+    : "No planner rationale was recorded for this run.";
+}
+
+export function extractDecisionTrail(
+  plan: Plan | null | undefined,
+  receipt: Receipt | null | undefined,
+  events: RunEvent[] = []
+): DecisionTrailItem[] {
+  const items: DecisionTrailItem[] = [];
+  const analysis = (plan?.dependencies?.analysis || {}) as Record<string, unknown>;
+  const taskType = typeof analysis.task_type === "string" ? analysis.task_type : null;
+  const risk = typeof analysis.risk === "string" ? analysis.risk : null;
+  const complexity = typeof analysis.complexity === "string" ? analysis.complexity : null;
+
+  if (taskType || complexity || risk) {
+    items.push({
+      label: "Triage signals",
+      detail: [
+        taskType ? taskType.replace(/_/g, " ") : null,
+        complexity ? `${complexity} complexity` : null,
+        risk ? `${risk} risk` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    });
+  }
+
+  const executed = receipt?.executed_components?.length
     ? receipt.executed_components
     : receipt?.route || plan?.route || [];
-  if (route.length > 0) {
-    return `Executed ${route.map(componentLabel).join(" → ")} based on the recorded execution plan.`;
+  if (executed.length > 0) {
+    items.push({
+      label: "Observable actions",
+      detail: executed.map(componentLabel).join(" → "),
+    });
   }
-  return "No planner rationale was recorded for this run.";
+
+  const citationsCount = receipt?.citations?.length ?? 0;
+  const retrievalRan = executed.some((c) => c.includes("retrieval"));
+  if (retrievalRan) {
+    items.push({
+      label: "Evidence",
+      detail:
+        citationsCount > 0
+          ? `${citationsCount} retrieved source(s) attached`
+          : "Retrieval ran; no matching passages returned",
+    });
+  }
+
+  const verifOutcome = receipt?.verification_outcome || receipt?.validation_status;
+  if (verifOutcome) {
+    items.push({
+      label: "Verification",
+      detail: `${verifOutcome.replace(/_/g, " ")}${receipt?.stop_reason ? ` (stop: ${receipt.stop_reason})` : ""}`,
+    });
+  } else if (events.some((e) => e.event_type === "run.abstained")) {
+    items.push({
+      label: "Stopping decision",
+      detail: "Abstained within guardrails",
+    });
+  }
+
+  return items;
 }
 
 export function extractEvidenceSummary(
@@ -244,7 +375,33 @@ export function formatVerificationSummary(
   }));
 
   const outcome = receipt?.verification_outcome || receipt?.validation_status;
-  const checkNames = Array.from(new Set(checks.flatMap((c) => c.checks)));
+  const passedCheckNames: string[] = [];
+  const inconclusiveCheckNames: string[] = [];
+  const unsupportedCheckNames: string[] = [];
+
+  for (const v of verificationList) {
+    const evList = Array.isArray((v as any).evidence) ? ((v as any).evidence as Array<Record<string, unknown>>) : [];
+    if (evList.length > 0) {
+      for (const item of evList) {
+        const name = typeof item.check === "string" ? item.check : "";
+        if (!name) continue;
+        const st = typeof item.status === "string" ? item.status : item.passed ? "passed" : "failed";
+        if (st === "inconclusive") {
+          inconclusiveCheckNames.push(name);
+        } else if (st === "unsupported") {
+          unsupportedCheckNames.push(name);
+        } else if (st === "passed") {
+          passedCheckNames.push(name);
+        }
+      }
+    } else if (v.passed) {
+      passedCheckNames.push(...(v.checks || []));
+    }
+  }
+
+  const checkNames = Array.from(new Set(passedCheckNames.length > 0 ? passedCheckNames : checks.flatMap((c) => c.checks)));
+  const uniqueInconclusive = Array.from(new Set(inconclusiveCheckNames));
+  const uniqueUnsupported = Array.from(new Set(unsupportedCheckNames));
   const isMock =
     (receipt?.simulated_model_calls ?? 0) > 0 ||
     outcome === "demo" ||
@@ -288,26 +445,35 @@ export function formatVerificationSummary(
     };
   }
 
-  if (outcome === "verified") {
-    return {
-      label: "Verified",
-      tone: "verified",
-      explanation:
-        checkNames.length > 0
-          ? `Checked and passed: ${checkNames.join(", ")}.`
-          : "All required verification checks passed.",
-      checks,
-    };
-  }
-
-  if (outcome === "partially_verified") {
+  if (outcome === "partially_verified" || (outcome === "verified" && uniqueInconclusive.length > 0)) {
+    const parts: string[] = [];
+    if (checkNames.length > 0) parts.push(`Passed: ${checkNames.join(", ")}.`);
+    if (uniqueInconclusive.length > 0) parts.push(`Inconclusive: ${uniqueInconclusive.join(", ")}.`);
+    if (uniqueUnsupported.length > 0) parts.push(`Unsupported: ${uniqueUnsupported.join(", ")}.`);
     return {
       label: "Partially verified",
       tone: "partial",
       explanation:
-        checkNames.length > 0
-          ? `Partial checks passed (${checkNames.join(", ")}), without full independent grounding.`
+        parts.length > 0
+          ? parts.join(" ")
           : "Only partial checks completed under fast/bounded policy.",
+      checks,
+    };
+  }
+
+  if (outcome === "verified") {
+    const baseMsg =
+      checkNames.length > 0
+        ? `Checked and passed: ${checkNames.join(", ")}.`
+        : "All required verification checks passed.";
+    const note =
+      uniqueUnsupported.length > 0
+        ? ` (Unsupported checks: ${uniqueUnsupported.join(", ")}.)`
+        : "";
+    return {
+      label: "Verified",
+      tone: "verified",
+      explanation: baseMsg + note,
       checks,
     };
   }
@@ -348,7 +514,12 @@ export function formatPerformanceSummary(receipt: Receipt | null | undefined): P
     receipt?.execution_mode === "demo_mock" ||
     receipt?.execution_mode === "mixed";
 
-  let executionModeLabel = "Live provider";
+  let executionModeLabel =
+    receipt?.execution_mode === "live_gemini_multimodal"
+      ? "Live provider (multimodal inlineData)"
+      : receipt?.execution_mode?.endsWith("_error")
+      ? "Live provider error"
+      : "Live provider";
   if (liveCalls === 0 && simCalls === 0 && toolCalls > 0) {
     executionModeLabel = "Deterministic tool (0 LLM calls)";
   } else if (liveCalls > 0 && simCalls > 0) {
@@ -446,11 +617,14 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
     return {
       hasData: false,
       totalCases: 0,
+      evaluatedPairs: 0,
+      missingOrFailedPairs: 0,
       datasetVersion: "—",
       policyVersion: "—",
       executionProvenance: "unknown",
       liveCases: 0,
       mockCases: 0,
+      deterministicCases: 0,
       baselineAccuracyPct: "—",
       adaptiveAccuracyPct: "—",
       baselineLatencyDisplay: "—",
@@ -464,6 +638,9 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
       losses: 0,
       ci95Display: null,
       statisticallySignificant: false,
+      smallSample: false,
+      sampleSizeWarning: null,
+      provenanceLimitationNote: "Run the benchmark suite to inspect paired results.",
       significanceNote: "Run the benchmark suite to inspect paired results.",
       plainLanguageSummary: "No benchmark report is currently loaded.",
     };
@@ -472,26 +649,33 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
   const b = report.baseline_summary ?? report.baseline ?? {};
   const a = report.adaptive_summary ?? report.adaptive ?? {};
   const c = report.comparison ?? {};
+  const execSummary = report.execution_mode_summary ?? {};
 
   const totalCases = Number(report.total_cases ?? a.total_cases ?? c.sample_size ?? 0);
+  const evaluatedPairs = Number(c.evaluated_pairs ?? totalCases);
+  const missingOrFailedPairs = Number(c.missing_or_failed_pairs ?? 0);
   const datasetVersion = String(report.dataset_version ?? "unknown");
   const policyVersion = String(report.policy_version ?? "default");
 
-  const liveCases = Number(a.live_case_count ?? 0);
-  const mockCases = Number(a.mock_case_count ?? 0);
+  const liveCases = Number(a.live_case_count ?? execSummary.live_cases ?? 0);
+  const mockCases = Number(a.mock_case_count ?? execSummary.mock_cases ?? 0);
+  const deterministicCases = Number(
+    a.deterministic_case_count ?? execSummary.deterministic_cases ?? 0
+  );
   let executionProvenance: BenchmarkComparisonSummary["executionProvenance"] = "unknown";
-  if (liveCases > 0 && mockCases > 0) executionProvenance = "mixed";
+  if (liveCases > 0 && (mockCases > 0 || deterministicCases > 0)) executionProvenance = "mixed";
   else if (liveCases > 0) executionProvenance = "live_only";
   else if (mockCases > 0) executionProvenance = "mock_only";
+  else if (deterministicCases > 0) executionProvenance = "deterministic_only";
 
-  const bAcc = typeof b.accuracy === "number" ? `${(b.accuracy * 100).toFixed(1)}%` : "—";
-  const aAcc = typeof a.accuracy === "number" ? `${(a.accuracy * 100).toFixed(1)}%` : "—";
-  const bLat = typeof b.p50_latency_ms === "number" ? `${b.p50_latency_ms.toFixed(1)} ms` : "—";
-  const aLat = typeof a.p50_latency_ms === "number" ? `${a.p50_latency_ms.toFixed(1)} ms` : "—";
-  const bCost = typeof b.mean_cost_usd === "number" ? `$${b.mean_cost_usd.toFixed(4)}` : "—";
-  const aCost = typeof a.mean_cost_usd === "number" ? `$${a.mean_cost_usd.toFixed(4)}` : "—";
-  const bFail = typeof b.failure_rate === "number" ? `${(b.failure_rate * 100).toFixed(1)}%` : "0.0%";
-  const aFail = typeof a.failure_rate === "number" ? `${(a.failure_rate * 100).toFixed(1)}%` : "0.0%";
+  const bAcc = typeof b.accuracy === "number" ? `${(b.accuracy * 100).toFixed(1)}%` : "N/A";
+  const aAcc = typeof a.accuracy === "number" ? `${(a.accuracy * 100).toFixed(1)}%` : "N/A";
+  const bLat = typeof b.p50_latency_ms === "number" ? `${b.p50_latency_ms.toFixed(1)} ms` : "N/A";
+  const aLat = typeof a.p50_latency_ms === "number" ? `${a.p50_latency_ms.toFixed(1)} ms` : "N/A";
+  const bCost = typeof b.mean_cost_usd === "number" ? `$${b.mean_cost_usd.toFixed(4)}` : "N/A";
+  const aCost = typeof a.mean_cost_usd === "number" ? `$${a.mean_cost_usd.toFixed(4)}` : "N/A";
+  const bFail = typeof b.failure_rate === "number" ? `${(b.failure_rate * 100).toFixed(1)}%` : "N/A";
+  const aFail = typeof a.failure_rate === "number" ? `${(a.failure_rate * 100).toFixed(1)}%` : "N/A";
 
   const wins = Number(c.adaptive_wins ?? 0);
   const ties = Number(c.ties ?? 0);
@@ -504,14 +688,25 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
     ? `[${(ci[0] * 100).toFixed(1)}%, ${(ci[1] * 100).toFixed(1)}%]`
     : null;
 
+  const smallSample = Boolean(c.small_sample ?? execSummary.small_sample ?? evaluatedPairs < 10);
+  const sampleSizeWarning =
+    typeof execSummary.sample_size_warning === "string"
+      ? execSummary.sample_size_warning
+      : smallSample
+      ? `Small sample size (n=${evaluatedPairs}): treat results as preliminary; avoid strong statistical conclusions.`
+      : null;
+
   const statisticallySignificant =
     typeof c.statistically_significant === "boolean"
       ? c.statistically_significant
-      : Boolean(ci && totalCases >= 10 && (ci[0] > 0 || ci[1] < 0));
-  let significanceNote = "Statistical significance was not computed (insufficient sample size).";
+      : Boolean(ci && evaluatedPairs >= 10 && (ci[0] > 0 || ci[1] < 0));
+  let significanceNote =
+    typeof c.sample_size_note === "string"
+      ? c.sample_size_note
+      : "Statistical significance was not computed (insufficient sample size).";
   if (ci) {
-    if (totalCases < 10) {
-      significanceNote = `Sample size (n=${totalCases}) is too small for reliable normal/t significance claims even though 95% CI is ${ci95Display}.`;
+    if (evaluatedPairs < 10) {
+      significanceNote = `Sample size (n=${evaluatedPairs}) is too small for reliable statistical conclusions even though 95% CI is ${ci95Display}.`;
     } else if (ci[0] > 0) {
       significanceNote = `95% paired CI (${ci95Display}) lies strictly above 0, indicating a statistically reliable accuracy advantage under this test configuration.`;
     } else if (ci[1] < 0) {
@@ -521,25 +716,34 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
     }
   }
 
-  const provenanceText =
-    executionProvenance === "mock_only"
-      ? `All ${mockCases} cases used local mock/deterministic adapters (no live external LLM calls).`
+  const provenanceLimitationNote =
+    typeof execSummary.limitation_note === "string" && execSummary.limitation_note
+      ? execSummary.limitation_note
+      : executionProvenance === "mock_only"
+      ? `Mock/local evaluation (${mockCases} mock cases): estimated mock costs do not represent actual provider billing.`
       : executionProvenance === "live_only"
       ? `All ${liveCases} cases used live provider inference.`
       : executionProvenance === "mixed"
-      ? `${liveCases} cases used live inference and ${mockCases} used mock/deterministic adapters.`
+      ? deterministicCases > 0
+        ? `${liveCases} cases used live inference, ${deterministicCases} deterministic (0-LLM), and ${mockCases} used mock adapters (mock costs are estimates, not actual provider billing).`
+        : `${liveCases} cases used live inference and ${mockCases} used mock/deterministic adapters (mock costs are estimates, not actual provider billing).`
+      : executionProvenance === "deterministic_only"
+      ? `All ${deterministicCases} cases used deterministic 0-LLM tools.`
       : "Execution provenance breakdown unavailable.";
 
-  const plainLanguageSummary = `Across ${totalCases} paired tasks (dataset v${datasetVersion}, policy ${policyVersion}), Adaptive NeuroRoute achieved ${aAcc} accuracy at ${aCost} mean cost and ${aLat} median latency, compared to ${bAcc} accuracy at ${bCost} mean cost and ${bLat} median latency for the Fixed Baseline. ${provenanceText}`;
+  const plainLanguageSummary = `Across ${totalCases} paired tasks (dataset v${datasetVersion}, policy ${policyVersion}), Adaptive NeuroRoute achieved ${aAcc} accuracy at ${aCost} mean cost and ${aLat} median latency, compared to ${bAcc} accuracy at ${bCost} mean cost and ${bLat} median latency for the Fixed Baseline. ${provenanceLimitationNote}`;
 
   return {
     hasData: totalCases > 0,
     totalCases,
+    evaluatedPairs,
+    missingOrFailedPairs,
     datasetVersion,
     policyVersion,
     executionProvenance,
     liveCases,
     mockCases,
+    deterministicCases,
     baselineAccuracyPct: bAcc,
     adaptiveAccuracyPct: aAcc,
     baselineLatencyDisplay: bLat,
@@ -553,6 +757,9 @@ export function buildBenchmarkComparisonSummary(report: any): BenchmarkCompariso
     losses,
     ci95Display,
     statisticallySignificant,
+    smallSample,
+    sampleSizeWarning,
+    provenanceLimitationNote,
     significanceNote,
     plainLanguageSummary,
   };

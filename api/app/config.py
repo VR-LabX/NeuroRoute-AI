@@ -17,6 +17,7 @@ _API_KEY_PATTERNS = [
     re.compile(r"AQ\.[0-9A-Za-z\-_]{20,}"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
     re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE),
+    re.compile(r"\b((?:api[_-]?key|password|secret|access[_-]?token|gemini_api_key|hf_token)\s*[:=]\s*)([^\s,;\"']+)", re.IGNORECASE),
 ]
 
 
@@ -86,6 +87,41 @@ def redact_secrets(text: str) -> str:
         else:
             cleaned = pat.sub("[REDACTED]", cleaned)
     return cleaned
+
+
+def sanitize_trace_data(obj: Any, *, max_str_len: int = 1200) -> Any:
+    """Recursively redact secrets, raw media bytes, and sensitive prompt/doc dumps from trace payloads."""
+    if isinstance(obj, str):
+        cleaned = redact_secrets(obj)
+        if len(cleaned) > max_str_len:
+            return cleaned[:max_str_len] + "… [truncated]"
+        return cleaned
+    if isinstance(obj, list):
+        return [sanitize_trace_data(item, max_str_len=max_str_len) for item in obj]
+    if isinstance(obj, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_lower = str(k).lower()
+            if key_lower in ("base64_content", "media_attachments"):
+                sanitized[k] = "[OMITTED_MEDIA_BYTES]"
+            elif key_lower in ("api_key", "token", "hf_token", "gemini_api_key", "password"):
+                sanitized[k] = "[REDACTED]"
+            elif key_lower == "uploaded_docs" and isinstance(v, list):
+                sanitized[k] = [
+                    {
+                        "document_id": d.get("document_id"),
+                        "title": d.get("title"),
+                        "mime_type": d.get("mime_type"),
+                        "content_chars": len(str(d.get("content") or "")),
+                    }
+                    if isinstance(d, dict)
+                    else "[doc]"
+                    for d in v
+                ]
+            else:
+                sanitized[k] = sanitize_trace_data(v, max_str_len=max_str_len)
+        return sanitized
+    return obj
 
 
 @dataclass(frozen=True)

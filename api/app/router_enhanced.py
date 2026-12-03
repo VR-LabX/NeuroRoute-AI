@@ -40,6 +40,7 @@ class RouteDecision:
     constraints_applied: list[str] = field(default_factory=list)
     feasible: bool = True
     risk_separate_from_complexity: bool = True
+    distinct_stronger_available: bool = True
 
 
 # Cost estimates per component (in USD, labeled as estimates)
@@ -125,6 +126,9 @@ class EnhancedAnalyzer:
         estimated_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in components)
         estimated_latency = self._estimate_latency(components)
         quality_threshold = QUALITY_THRESHOLDS.get(suggested_mode, 0.75)
+        has_mm = "vision" in modalities or "audio" in modalities
+        light_tier, strong_tier = self._select_model_tiers(require_media=has_mm)
+        distinct_stronger = self._models_are_distinct(light_tier, strong_tier)
 
         rationale = self._build_rationale(
             task_type=task_type,
@@ -137,6 +141,7 @@ class EnhancedAnalyzer:
             modalities=modalities,
             freshness=freshness_needed,
             constraints_applied=constraints_applied,
+            distinct_stronger_available=distinct_stronger,
         )
 
         return RouteDecision(
@@ -158,7 +163,21 @@ class EnhancedAnalyzer:
             constraints_applied=constraints_applied,
             feasible=feasible,
             risk_separate_from_complexity=True,
+            distinct_stronger_available=distinct_stronger,
         )
+
+    @staticmethod
+    def _models_are_distinct(light_comp: str, strong_comp: str) -> bool:
+        """Check that light and stronger components actually map to distinct model IDs."""
+        if light_comp == strong_comp:
+            return False
+        light_ad = adapter_registry.get(light_comp)
+        strong_ad = adapter_registry.get(strong_comp)
+        light_id = getattr(light_ad, "model", None) or getattr(adapter_registry.get_spec(light_comp), "model", None)
+        strong_id = getattr(strong_ad, "model", None) or getattr(adapter_registry.get_spec(strong_comp), "model", None)
+        if light_id and strong_id and str(light_id) == str(strong_id):
+            return False
+        return True
 
     def _model_tiers(self) -> tuple[str, str]:
         """Return (light_component, strong_component) using active live provider tiers when enabled."""
@@ -194,6 +213,22 @@ class EnhancedAnalyzer:
                         )
         return "mock-model", "mock-model-stronger"
 
+    def _select_model_tiers(self, *, require_media: bool = False) -> tuple[str, str]:
+        """Prefer media-capable Gemini tiers for multimodal requests when configured."""
+        if require_media and not os.environ.get("PYTEST_CURRENT_TEST"):
+            from api.app.config import get_settings
+
+            cfg = get_settings()
+            if cfg.use_live_gemini:
+                g_light = adapter_registry.get("gemini-model-light")
+                g_strong = adapter_registry.get("gemini-model")
+                if (g_light and g_light.health_check()) or (g_strong and g_strong.health_check()):
+                    return (
+                        "gemini-model-light" if (g_light and g_light.health_check()) else "mock-model",
+                        "gemini-model" if (g_strong and g_strong.health_check()) else "mock-model-stronger",
+                    )
+        return self._model_tiers()
+
     def _select_components(
         self,
         task_type: str,
@@ -204,10 +239,10 @@ class EnhancedAnalyzer:
         clarification_needed: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Select minimum sufficient components for the task."""
-        light_model, strong_model = self._model_tiers()
+        has_multimodal = "vision" in modalities or "audio" in modalities
+        light_model, strong_model = self._select_model_tiers(require_media=has_multimodal)
         components: list[str] = []
         parts: list[str] = []
-        has_multimodal = "vision" in modalities or "audio" in modalities
 
         if clarification_needed:
             return [light_model], ["lightweight model to ask a clarifying question instead of guessing"]
@@ -414,17 +449,79 @@ class EnhancedAnalyzer:
         modalities: list[str],
         freshness: bool,
         constraints_applied: list[str],
+        distinct_stronger_available: bool = True,
     ) -> str:
-        parts = [
-            f"Task: {task_type} (complexity: {complexity}, risk: {risk})",
-            f"Mode: {mode} (quality threshold ≥{int(100 * QUALITY_THRESHOLDS.get(mode, 0.75))}%)",
-            f"Route: {' → '.join(components) if components else 'none'}",
-            f"Est. cost: ${cost:.4f} | Est. latency: {latency}ms",
-        ]
-        if modalities != ["text"]:
-            parts.append(f"Modalities: {', '.join(modalities)}")
-        if freshness:
-            parts.append("Freshness needed: current facts retrieval")
+        """Construct a concise, factual rationale grounded strictly in selected components."""
+        if not components:
+            detail = "; ".join(constraints_applied) if constraints_applied else "no eligible components matched constraints"
+            return f"No route selected: {detail}."
+
+        sentences: list[str] = []
+        has_calc = "calculator" in components
+        ret_count = sum(1 for c in components if c == "mock-retrieval")
+        has_mm = "multimodal-processor" in components
+        has_verifier = "verifier" in components
+        has_stronger = any(
+            c in ("mock-model-stronger", "hf-model", "gemini-model")
+            for c in components
+        )
+
+        if components == ["calculator"] or has_calc:
+            sentences.append(
+                "Exact arithmetic detected; selected deterministic calculator to avoid an LLM call."
+            )
+        else:
+            prefix = (
+                f"Non-text attachment ({', '.join(m for m in modalities if m != 'text')}) detected; metadata extraction included. "
+                if has_mm
+                else ""
+            )
+            if task_type == "document_qa" and ret_count >= 1:
+                sentences.append(
+                    f"{prefix}Document question detected; retrieval selected to provide grounded context."
+                )
+            elif task_type == "technical_diagnosis" and ret_count >= 2:
+                sentences.append(
+                    f"{prefix}Technical diagnosis detected; parallel log and documentation retrieval selected for grounded synthesis."
+                )
+            elif task_type == "technical_diagnosis" and ret_count >= 1:
+                sentences.append(
+                    f"{prefix}Technical diagnosis detected; retrieval selected for diagnostic context."
+                )
+            elif task_type == "current_facts" and ret_count >= 1:
+                sentences.append(
+                    f"{prefix}Current-facts query detected; retrieval selected for dated context."
+                )
+            elif task_type in ("document_qa", "technical_diagnosis", "current_facts"):
+                sentences.append(
+                    f"{prefix}{task_type.replace('_', ' ').capitalize()} detected; routed directly to synthesis because retrieval was excluded."
+                )
+            elif has_stronger:
+                sentences.append(
+                    f"{prefix}{mode.replace('_', '-').capitalize()} request (complexity={complexity}, risk={risk}); stronger synthesis tier selected."
+                )
+            else:
+                sentences.append(
+                    f"{prefix}Lightweight route selected (complexity={complexity}, risk={risk}) to minimize cost and latency."
+                )
+
+        if has_verifier:
+            if mode == "high_assurance":
+                sentences.append(
+                    "High-assurance request; selected verification before returning the result."
+                )
+            else:
+                sentences.append(
+                    f"Selected independent verification before returning the result ({risk} risk)."
+                )
+
+        if not distinct_stronger_available and any(
+            c in components for c in ("gemini-model", "hf-model")
+        ):
+            sentences.append(
+                "Note: configured stronger component shares underlying model ID with lightweight tier."
+            )
         if constraints_applied:
-            parts.append(f"Constraints: {'; '.join(constraints_applied)}")
-        return " | ".join(parts)
+            sentences.append(f"Constraints applied: {'; '.join(constraints_applied)}.")
+
+        return " ".join(sentences)

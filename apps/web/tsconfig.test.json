@@ -17,8 +17,11 @@
   },
   "include": [
     "src/lib/presentation.ts",
+    "src/lib/executionState.ts",
+    "src/lib/graphLayout.ts",
     "src/lib/utils.ts",
     "src/components/ResultPanel.tsx",
+    "src/components/ReceiptCard.tsx",
     "src/components/MarkdownRenderer.tsx",
     "src/components/TracePanel.tsx",
     "src/types/index.ts"

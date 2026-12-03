@@ -25,26 +25,44 @@ import {
 } from "lucide-react";
 
 interface BenchmarkMetrics {
-  total_cases: number;
-  correct_count: number;
-  incorrect_count: number;
-  accuracy: number;
-  abstention_rate: number;
-  escalation_rate: number;
-  failure_rate: number;
-  verification_pass_rate: number | null;
-  p50_latency_ms: number | null;
-  p95_latency_ms: number | null;
-  mean_latency_ms: number | null;
-  mean_cost_usd: number | null;
-  mean_model_calls: number | null;
-  cost_basis_distribution: Record<string, number>;
-  evidence_support_rate: number | null;
-  budget_violation_count?: number;
+  total_cases?: number;
+  correct_count?: number;
+  incorrect_count?: number;
+  missing_correctness_count?: number;
+  accuracy?: number | null;
+  abstention_rate?: number | null;
+  escalation_rate?: number | null;
+  failure_rate?: number | null;
+  verification_pass_rate?: number | null;
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  mean_latency_ms?: number | null;
+  mean_cost_usd?: number | null;
+  mean_model_calls?: number | null;
+  total_tool_executions?: number | null;
+  mean_tool_executions?: number | null;
+  cost_basis_distribution?: Record<string, number>;
+  evidence_support_rate?: number | null;
+  budget_violation_count?: number | null;
   mock_case_count?: number;
   live_case_count?: number;
+  deterministic_case_count?: number;
   mean_confidence_correct?: number | null;
   mean_confidence_incorrect?: number | null;
+}
+
+function nullableDelta(
+  a: number | null | undefined,
+  b: number | null | undefined
+): number | null {
+  if (typeof a !== "number" || typeof b !== "number") return null;
+  return a - b;
+}
+
+function formatOptionalCaseCost(cost: number | null | undefined, basis?: string): string {
+  if (typeof cost !== "number") return "Cost N/A";
+  const suffix = basis === "metered" ? " metered" : basis === "estimated" ? " est." : "";
+  return `$${cost.toFixed(4)}${suffix}`;
 }
 
 export default function BenchmarkPage() {
@@ -101,7 +119,7 @@ export default function BenchmarkPage() {
 
   if (!report) {
     return (
-      <div className="min-h-screen bg-grid-pattern text-zinc-950">
+      <div className="min-h-screen bg-grid-pattern text-zinc-950 overflow-x-hidden">
         <Navbar
           activeRoute="benchmark"
           rightSlot={
@@ -144,7 +162,7 @@ export default function BenchmarkPage() {
   const summary = buildBenchmarkComparisonSummary(report);
 
   return (
-    <div className="min-h-screen bg-grid-pattern text-zinc-950">
+    <div className="min-h-screen bg-grid-pattern text-zinc-950 overflow-x-hidden">
       <Navbar
         activeRoute="benchmark"
         wide
@@ -211,6 +229,12 @@ export default function BenchmarkPage() {
             </div>
           </div>
           <p className="text-sm text-zinc-800 leading-relaxed">{summary.plainLanguageSummary}</p>
+          {summary.sampleSizeWarning && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex items-start gap-2">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+              <span>{summary.sampleSizeWarning}</span>
+            </div>
+          )}
           <p className="text-xs text-zinc-600 flex items-start gap-1.5">
             <Info className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
             <span>{summary.significanceNote}</span>
@@ -222,9 +246,9 @@ export default function BenchmarkPage() {
           <ComparisonCard
             title="Accuracy"
             tooltip="Share of benchmark cases passing deterministic answer checks on identical tasks."
-            baseline={b.accuracy ?? 0}
-            adaptive={a.accuracy ?? 0}
-            delta={c.accuracy_delta ?? 0}
+            baseline={b.accuracy}
+            adaptive={a.accuracy}
+            delta={c.accuracy_delta ?? nullableDelta(a.accuracy, b.accuracy)}
             icon={<CheckCircle className="w-5 h-5 text-emerald-600" />}
             format="pct"
             lowerIsBetter={false}
@@ -232,19 +256,19 @@ export default function BenchmarkPage() {
           <ComparisonCard
             title="p50 Latency"
             tooltip="Median end-to-end execution duration across benchmark cases."
-            baseline={b.p50_latency_ms ?? 0}
-            adaptive={a.p50_latency_ms ?? 0}
-            delta={(a.p50_latency_ms ?? 0) - (b.p50_latency_ms ?? 0)}
+            baseline={b.p50_latency_ms}
+            adaptive={a.p50_latency_ms}
+            delta={nullableDelta(a.p50_latency_ms, b.p50_latency_ms)}
             icon={<Clock className="w-5 h-5 text-zinc-700" />}
             format="ms"
             lowerIsBetter
           />
           <ComparisonCard
             title="Mean Cost"
-            tooltip="Average cost per request in USD (estimated unless metered by a live provider)."
-            baseline={b.mean_cost_usd ?? 0}
-            adaptive={a.mean_cost_usd ?? 0}
-            delta={c.cost_delta_usd ?? 0}
+            tooltip="Average cost per request in USD (estimated for mock runs, metered only when live provider pricing is reported)."
+            baseline={b.mean_cost_usd}
+            adaptive={a.mean_cost_usd}
+            delta={c.cost_delta_usd ?? nullableDelta(a.mean_cost_usd, b.mean_cost_usd)}
             icon={<DollarSign className="w-5 h-5 text-emerald-600" />}
             format="usd"
             lowerIsBetter
@@ -252,9 +276,9 @@ export default function BenchmarkPage() {
           <ComparisonCard
             title="Failure Rate"
             tooltip="Percentage of requests that failed or timed out without returning a valid answer."
-            baseline={b.failure_rate ?? 0}
-            adaptive={a.failure_rate ?? 0}
-            delta={(a.failure_rate ?? 0) - (b.failure_rate ?? 0)}
+            baseline={b.failure_rate}
+            adaptive={a.failure_rate}
+            delta={nullableDelta(a.failure_rate, b.failure_rate)}
             icon={<AlertTriangle className="w-5 h-5 text-amber-600" />}
             format="pct"
             lowerIsBetter
@@ -262,9 +286,9 @@ export default function BenchmarkPage() {
           <ComparisonCard
             title="Model Calls"
             tooltip="Average number of LLM calls per request; 0-LLM deterministic tool routes reduce this average."
-            baseline={b.mean_model_calls ?? 0}
-            adaptive={a.mean_model_calls ?? 0}
-            delta={c.model_calls_delta ?? 0}
+            baseline={b.mean_model_calls}
+            adaptive={a.mean_model_calls}
+            delta={c.model_calls_delta ?? nullableDelta(a.mean_model_calls, b.mean_model_calls)}
             icon={<TrendingUp className="w-5 h-5 text-zinc-800" />}
             format="num"
             lowerIsBetter
@@ -278,7 +302,7 @@ export default function BenchmarkPage() {
               <span>Paired Outcome (W / T / L)</span>
               <InfoTooltip
                 label="Paired Win/Tie/Loss"
-                description="Pairwise case comparison where Adaptive scored higher (W), tied (T), or lower (L) than Fixed Baseline."
+                description="Pairwise case comparison where Adaptive scored higher (W), tied (T), or lower (L) than Fixed Baseline on matching case IDs."
               />
             </p>
             <p className="font-mono text-zinc-900 mt-0.5">
@@ -287,6 +311,11 @@ export default function BenchmarkPage() {
               <span className="text-zinc-600">{summary.ties}</span>
               {" / "}
               <span className="text-rose-700 font-semibold">{summary.losses}</span>
+              {summary.missingOrFailedPairs > 0 && (
+                <span className="text-[10px] text-zinc-500 ml-1">
+                  ({summary.missingOrFailedPairs} incomplete)
+                </span>
+              )}
             </p>
           </div>
           <div>
@@ -294,7 +323,7 @@ export default function BenchmarkPage() {
               <span>Accuracy Delta (95% CI)</span>
               <InfoTooltip
                 label="95% Confidence Interval"
-                description="Normal-approximation 95% confidence interval for paired accuracy delta. Excludes 0 only when difference is statistically consistent."
+                description="Paired Student-t 95% confidence interval for paired accuracy delta (requires n>=10 for statistical claims)."
               />
             </p>
             <p className="font-mono text-zinc-900 mt-0.5">{summary.ci95Display ?? "N/A"}</p>
@@ -308,7 +337,7 @@ export default function BenchmarkPage() {
               />
             </p>
             <p className="font-mono text-zinc-900 mt-0.5">
-              Adaptive: {a.budget_violation_count ?? 0} · Baseline: {b.budget_violation_count ?? 0}
+              Adaptive: {a.budget_violation_count ?? "N/A"} · Baseline: {b.budget_violation_count ?? "N/A"}
             </p>
           </div>
           <div>
@@ -320,7 +349,7 @@ export default function BenchmarkPage() {
               />
             </p>
             <p className="font-mono text-zinc-900 mt-0.5">
-              {summary.liveCases} live / {(a as any).deterministic_case_count ?? 0} det / {summary.mockCases} mock
+              {summary.liveCases} live / {summary.deterministicCases} det / {summary.mockCases} mock
             </p>
           </div>
         </div>
@@ -333,18 +362,21 @@ export default function BenchmarkPage() {
                 title: "Live Inference Subset",
                 bucket: (a as any).live_summary,
                 costNote: "provider metered / configured",
+                zeroCostFallback: false,
               },
               {
                 title: "Deterministic Tools Subset (0 LLM)",
                 bucket: (a as any).deterministic_summary,
-                costNote: "zero model cost",
+                costNote: "zero LLM cost",
+                zeroCostFallback: true,
               },
               {
                 title: "Mock / Simulated Subset",
                 bucket: (a as any).mock_summary,
-                costNote: "estimated simulation cost only",
+                costNote: "estimated simulation only — not provider billing",
+                zeroCostFallback: false,
               },
-            ].map(({ title, bucket, costNote }) => (
+            ].map(({ title, bucket, costNote, zeroCostFallback }) => (
               <div key={title} className="rounded-xl border border-zinc-200 bg-white p-4 shadow-2xs space-y-1.5">
                 <div className="flex items-center justify-between">
                   <h4 className="font-bold text-zinc-700 uppercase text-[10px] tracking-wider">{title}</h4>
@@ -362,7 +394,9 @@ export default function BenchmarkPage() {
                         ? `$${bucket.metered_mean_cost_usd.toFixed(4)} metered`
                         : bucket.estimated_mean_cost_usd != null
                         ? `$${bucket.estimated_mean_cost_usd.toFixed(4)} est.`
-                        : "$0.0000"}
+                        : zeroCostFallback
+                        ? "$0.0000"
+                        : "Unavailable"}
                     </div>
                   </div>
                 ) : (
@@ -381,23 +415,31 @@ export default function BenchmarkPage() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <ComparisonBar
               label="Task Accuracy"
-              baselineVal={(b.accuracy ?? 0) * 100}
-              adaptiveVal={(a.accuracy ?? 0) * 100}
+              baselineVal={typeof b.accuracy === "number" ? b.accuracy * 100 : null}
+              adaptiveVal={typeof a.accuracy === "number" ? a.accuracy * 100 : null}
               maxVal={100}
               unit="%"
             />
             <ComparisonBar
               label="Evidence Support (Doc/Facts)"
-              baselineVal={(b.evidence_support_rate ?? 0) * 100}
-              adaptiveVal={(a.evidence_support_rate ?? 0) * 100}
+              baselineVal={
+                typeof b.evidence_support_rate === "number" ? b.evidence_support_rate * 100 : null
+              }
+              adaptiveVal={
+                typeof a.evidence_support_rate === "number" ? a.evidence_support_rate * 100 : null
+              }
               maxVal={100}
               unit="%"
             />
             <ComparisonBar
               label="Mean Cost (USD × 1000)"
-              baselineVal={(b.mean_cost_usd ?? 0) * 1000}
-              adaptiveVal={(a.mean_cost_usd ?? 0) * 1000}
-              maxVal={Math.max((b.mean_cost_usd ?? 0) * 1000, (a.mean_cost_usd ?? 0) * 1000, 1)}
+              baselineVal={typeof b.mean_cost_usd === "number" ? b.mean_cost_usd * 1000 : null}
+              adaptiveVal={typeof a.mean_cost_usd === "number" ? a.mean_cost_usd * 1000 : null}
+              maxVal={Math.max(
+                (typeof b.mean_cost_usd === "number" ? b.mean_cost_usd : 0) * 1000,
+                (typeof a.mean_cost_usd === "number" ? a.mean_cost_usd : 0) * 1000,
+                1
+              )}
               unit="m$"
             />
           </div>
@@ -422,7 +464,7 @@ export default function BenchmarkPage() {
           <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden shadow-2xs">
             <div className="px-5 py-3.5 border-b border-zinc-200 flex items-center justify-between">
               <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-                Per-Case Execution Comparison ({cases.length} cases)
+                Per-Case Execution Comparison ({cases.length} matched cases)
               </h3>
             </div>
             <div className="overflow-x-auto">
@@ -434,6 +476,7 @@ export default function BenchmarkPage() {
                     <th className="px-4 py-2.5">Query</th>
                     <th className="px-4 py-2.5">Baseline</th>
                     <th className="px-4 py-2.5">NeuroRoute Adaptive</th>
+                    <th className="px-4 py-2.5">Calls / Mode</th>
                     <th className="px-4 py-2.5">Adaptive Route</th>
                   </tr>
                 </thead>
@@ -456,7 +499,7 @@ export default function BenchmarkPage() {
                           {row.baseline?.correctness ?? "—"}
                         </span>{" "}
                         <span className="text-zinc-500 font-mono">
-                          (${Number(row.baseline?.cost_usd ?? 0).toFixed(4)})
+                          ({formatOptionalCaseCost(row.baseline?.cost_usd, row.baseline?.cost_basis)})
                         </span>
                       </td>
                       <td className="px-4 py-2.5">
@@ -470,8 +513,22 @@ export default function BenchmarkPage() {
                           {row.adaptive?.correctness ?? "—"}
                         </span>{" "}
                         <span className="text-zinc-500 font-mono">
-                          (${Number(row.adaptive?.cost_usd ?? 0).toFixed(4)})
+                          ({formatOptionalCaseCost(row.adaptive?.cost_usd, row.adaptive?.cost_basis)})
                         </span>
+                        {row.adaptive?.escalated && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-medium">
+                            escalated
+                          </span>
+                        )}
+                        {row.adaptive?.abstained && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded bg-zinc-200 text-zinc-800 text-[10px] font-medium">
+                            abstained
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-600">
+                        {row.adaptive?.model_calls ?? "N/A"} LLM · {row.adaptive?.tool_executions ?? "N/A"} tool ·{" "}
+                        {row.adaptive?.execution_mode ?? "unknown"}
                       </td>
                       <td className="px-4 py-2.5 font-mono text-[11px] text-zinc-800">
                         {(row.adaptive?.components_used ?? []).map(componentLabel).join(" → ")}
@@ -565,14 +622,17 @@ export default function BenchmarkPage() {
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3">
                 <p className="text-[10px] uppercase text-zinc-500">Held-Out Cost Delta</p>
                 <p className="font-mono text-emerald-700 mt-1">
-                  ${Number(policyReport.promotion_gates.deltas?.cost_delta_usd ?? 0).toFixed(4)}
+                  {typeof policyReport.promotion_gates.deltas?.cost_delta_usd === "number"
+                    ? `$${policyReport.promotion_gates.deltas.cost_delta_usd.toFixed(4)}`
+                    : "N/A"}
                 </p>
               </div>
               <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3">
                 <p className="text-[10px] uppercase text-zinc-500">Utility Score Delta</p>
                 <p className="font-mono text-zinc-950 mt-1">
-                  {Number(policyReport.promotion_gates.deltas?.utility_delta ?? 0) >= 0 ? "+" : ""}
-                  {Number(policyReport.promotion_gates.deltas?.utility_delta ?? 0).toFixed(4)}
+                  {typeof policyReport.promotion_gates.deltas?.utility_delta === "number"
+                    ? `${policyReport.promotion_gates.deltas.utility_delta >= 0 ? "+" : ""}${policyReport.promotion_gates.deltas.utility_delta.toFixed(4)}`
+                    : "N/A"}
                 </p>
               </div>
             </div>
@@ -635,13 +695,19 @@ function ComparisonBar({
   unit,
 }: {
   label: string;
-  baselineVal: number;
-  adaptiveVal: number;
+  baselineVal: number | null | undefined;
+  adaptiveVal: number | null | undefined;
   maxVal: number;
   unit: string;
 }) {
-  const bPct = Math.min(100, (baselineVal / Math.max(maxVal, 1e-6)) * 100);
-  const aPct = Math.min(100, (adaptiveVal / Math.max(maxVal, 1e-6)) * 100);
+  const bPct =
+    typeof baselineVal === "number"
+      ? Math.min(100, (baselineVal / Math.max(maxVal, 1e-6)) * 100)
+      : 0;
+  const aPct =
+    typeof adaptiveVal === "number"
+      ? Math.min(100, (adaptiveVal / Math.max(maxVal, 1e-6)) * 100)
+      : 0;
 
   return (
     <div className="space-y-2">
@@ -649,14 +715,18 @@ function ComparisonBar({
       <div className="space-y-1.5 text-[11px]">
         <div className="flex items-center justify-between text-zinc-500">
           <span>Baseline</span>
-          <span className="font-mono">{baselineVal.toFixed(1)}{unit}</span>
+          <span className="font-mono">
+            {typeof baselineVal === "number" ? `${baselineVal.toFixed(1)}${unit}` : "N/A"}
+          </span>
         </div>
         <div className="h-2 bg-zinc-200 rounded-full overflow-hidden">
           <div className="h-full bg-zinc-400" style={{ width: `${bPct}%` }} />
         </div>
         <div className="flex items-center justify-between text-zinc-950 font-medium">
           <span>NeuroRoute</span>
-          <span className="font-mono">{adaptiveVal.toFixed(1)}{unit}</span>
+          <span className="font-mono">
+            {typeof adaptiveVal === "number" ? `${adaptiveVal.toFixed(1)}${unit}` : "N/A"}
+          </span>
         </div>
         <div className="h-2 bg-zinc-200 rounded-full overflow-hidden">
           <div className="h-full bg-zinc-950" style={{ width: `${aPct}%` }} />
@@ -678,17 +748,24 @@ function ComparisonCard({
 }: {
   title: string;
   tooltip?: string;
-  baseline: number;
-  adaptive: number;
-  delta: number;
+  baseline: number | null | undefined;
+  adaptive: number | null | undefined;
+  delta: number | null | undefined;
   icon: React.ReactNode;
   format: "pct" | "ms" | "usd" | "num";
   lowerIsBetter: boolean;
 }) {
-  const isBetter = lowerIsBetter ? delta <= 0 : delta >= 0;
-  const deltaColor = isBetter ? "text-emerald-700" : "text-rose-700";
+  const isBetter =
+    typeof delta === "number" ? (lowerIsBetter ? delta <= 0 : delta >= 0) : true;
+  const deltaColor =
+    typeof delta !== "number"
+      ? "text-zinc-500"
+      : isBetter
+      ? "text-emerald-700"
+      : "text-rose-700";
 
-  const fmt = (v: number) => {
+  const fmt = (v: number | null | undefined) => {
+    if (typeof v !== "number") return "N/A";
     switch (format) {
       case "pct":
         return `${(v * 100).toFixed(1)}%`;
@@ -713,8 +790,7 @@ function ComparisonCard({
       <div className="flex items-baseline gap-2">
         <span className="text-2xl font-bold text-zinc-950">{fmt(adaptive)}</span>
         <span className={`text-xs font-bold ${deltaColor}`}>
-          {delta >= 0 ? "+" : ""}
-          {fmt(delta)}
+          {typeof delta === "number" ? `${delta >= 0 ? "+" : ""}${fmt(delta)}` : "—"}
         </span>
       </div>
       <div className="mt-1 text-[11px] text-zinc-500">baseline: {fmt(baseline)}</div>
@@ -785,8 +861,14 @@ function PipelineTable({
             <td className="text-zinc-950 font-mono text-right">{fmtPct(data.verification_pass_rate)}</td>
           </tr>
           <tr>
+            <td className="text-zinc-600 py-1.5">Mean Tool Executions</td>
+            <td className="text-zinc-950 font-mono text-right">{fmtNum(data.mean_tool_executions)}</td>
+          </tr>
+          <tr>
             <td className="text-zinc-600 py-1.5">Budget Violations</td>
-            <td className="text-zinc-950 font-mono text-right">{data.budget_violation_count ?? 0}</td>
+            <td className="text-zinc-950 font-mono text-right">
+              {data.budget_violation_count != null ? data.budget_violation_count : "N/A"}
+            </td>
           </tr>
           <tr>
             <td className="text-zinc-600 py-1.5">Confidence (Correct / Incorrect)</td>

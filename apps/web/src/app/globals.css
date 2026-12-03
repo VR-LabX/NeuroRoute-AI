@@ -39,7 +39,12 @@ body {
   background: #a1a1aa;
 }
 
-/* React Flow controls override for light surface */
+/* React Flow controls override for light surface (even under OS dark mode) */
+.react-flow {
+  color-scheme: light !important;
+  --xy-background-color-default: #fafafa !important;
+}
+
 .react-flow__controls {
   background: #ffffff !important;
   border: 1px solid #e4e4e7 !important;
@@ -50,7 +55,12 @@ body {
 .react-flow__controls-button {
   background: transparent !important;
   border-bottom: 1px solid #e4e4e7 !important;
+  color: #18181b !important;
   fill: #18181b !important;
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor !important;
 }
 
 .react-flow__controls-button:last-child {

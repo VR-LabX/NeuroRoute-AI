@@ -1,0 +1,428 @@
+{
+  "generated_at": "2026-12-02T15:38:55.153324Z",
+  "dataset_version": "test-mini",
+  "baseline_version": "fixed-stronger-v1",
+  "policy_version": "v1_incumbent (routing-policy-v1.2)",
+  "model_config": {
+    "baseline": "fixed-stronger-v1 (mock-model-stronger)",
+    "adaptive": "calculator + mock-retrieval + multimodal-processor + active model tiers + verifier"
+  },
+  "execution_mode_summary": {
+    "live_cases": 0,
+    "mock_cases": 1,
+    "deterministic_cases": 1,
+    "baseline_live_cases": 0,
+    "baseline_mock_cases": 2,
+    "live_inference_available": false,
+    "small_sample": true,
+    "sample_size_warning": "Small sample size (n=2): insufficient for strong statistical conclusions.",
+    "limitation_note": "Mock/local evaluation only: no live external LLM inference ran, and estimated mock costs do not represent actual provider billing."
+  },
+  "evaluation_methodology": "Paired evaluation on identical cases and case IDs with identical permitted attachments and zero ground-truth leakage. Arithmetic uses exact numeric comparison; open-ended/document answers use normalized substring/token-overlap checks (a heuristic substitute for human/LLM grading, whose limitations are preserved in the report). Confidence intervals use paired Student-t (95%); live metered, estimated mock, and deterministic 0-LLM executions are separated.",
+  "baseline": {
+    "total_cases": 2,
+    "correct_count": 1,
+    "incorrect_count": 1,
+    "missing_correctness_count": 0,
+    "failure_count": 0,
+    "accuracy": 0.5,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.0,
+    "failure_rate": 0.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "total_retries": 0,
+    "mean_retries": 0,
+    "total_tool_executions": 0,
+    "mean_tool_executions": 0,
+    "verification_pass_rate": null,
+    "p50_latency_ms": 19.0,
+    "p95_latency_ms": 19.0,
+    "mean_latency_ms": 19,
+    "mean_cost_usd": 0.01,
+    "mean_model_calls": 1,
+    "cost_basis_distribution": {
+      "estimated": 2
+    },
+    "execution_mode_distribution": {
+      "mock": 2
+    },
+    "mock_case_count": 2,
+    "live_case_count": 0,
+    "deterministic_case_count": 0,
+    "live_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mock_summary": {
+      "count": 2,
+      "accuracy": 0.5,
+      "mean_latency_ms": 19,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": 0.01
+    },
+    "deterministic_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mean_confidence_correct": null,
+    "mean_confidence_incorrect": null,
+    "evidence_support_rate": 0.0
+  },
+  "adaptive": {
+    "total_cases": 2,
+    "correct_count": 2,
+    "incorrect_count": 0,
+    "missing_correctness_count": 0,
+    "failure_count": 0,
+    "accuracy": 1.0,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.0,
+    "failure_rate": 0.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "total_retries": 0,
+    "mean_retries": 0,
+    "total_tool_executions": 2,
+    "mean_tool_executions": 1,
+    "verification_pass_rate": 1.0,
+    "p50_latency_ms": 7.0,
+    "p95_latency_ms": 12.4,
+    "mean_latency_ms": 7,
+    "mean_cost_usd": 0.00115,
+    "mean_model_calls": 0.5,
+    "cost_basis_distribution": {
+      "estimated": 2
+    },
+    "execution_mode_distribution": {
+      "deterministic": 1,
+      "mock": 1
+    },
+    "mock_case_count": 1,
+    "live_case_count": 0,
+    "deterministic_case_count": 1,
+    "live_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mock_summary": {
+      "count": 1,
+      "accuracy": 1.0,
+      "mean_latency_ms": 13,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": 0.0023
+    },
+    "deterministic_summary": {
+      "count": 1,
+      "accuracy": 1.0,
+      "mean_latency_ms": 1,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": 0.0
+    },
+    "mean_confidence_correct": 0.94,
+    "mean_confidence_incorrect": null,
+    "evidence_support_rate": 1.0
+  },
+  "comparison": {
+    "accuracy_delta": 0.5,
+    "latency_delta_ms": -12.0,
+    "cost_delta_usd": -0.00885,
+    "model_calls_delta": -0.5,
+    "escalation_rate_delta": 0.0,
+    "abstention_rate_delta": 0.0,
+    "sample_size": 2,
+    "evaluated_pairs": 2,
+    "missing_or_failed_pairs": 0,
+    "adaptive_wins": 1,
+    "ties": 1,
+    "losses": 0,
+    "accuracy_delta_ci95": [
+      -5.853,
+      6.853
+    ],
+    "cost_delta_ci95": [
+      -0.023462,
+      0.005762
+    ],
+    "latency_delta_ci95_ms": [
+      -88.236,
+      64.236
+    ],
+    "ci_method": "paired_student_t_95",
+    "statistically_significant": false,
+    "small_sample": true,
+    "sample_size_note": "Small sample size (n=2 < 10): results are preliminary and not sufficient for strong statistical claims.",
+    "assumptions": "Paired Student-t 95% confidence interval assumes independent benchmark items; statistical significance is only flagged when evaluated_pairs >= 10 and the 95% CI excludes 0."
+  },
+  "case_comparisons": [
+    {
+      "case_id": "case_calc_1",
+      "baseline_case_id": "case_calc_1",
+      "adaptive_case_id": "case_calc_1",
+      "category": "arithmetic",
+      "query": "What is 6 * 7?",
+      "mode": "fast",
+      "baseline": {
+        "case_id": "case_calc_1",
+        "correctness": "incorrect",
+        "correctness_method": "exact_string",
+        "cost_usd": 0.01,
+        "cost_basis": "estimated",
+        "elapsed_ms": 19,
+        "model_calls": 1,
+        "tool_executions": 0,
+        "escalated": false,
+        "abstained": false,
+        "components_used": [
+          "mock-model-stronger"
+        ],
+        "evidence_support": null,
+        "execution_mode": "mock",
+        "provider": "mock",
+        "status": "completed",
+        "error": null
+      },
+      "adaptive": {
+        "case_id": "case_calc_1",
+        "correctness": "correct",
+        "correctness_method": "exact_numeric",
+        "cost_usd": 0.0,
+        "cost_basis": "estimated",
+        "elapsed_ms": 1,
+        "model_calls": 0,
+        "tool_executions": 1,
+        "escalated": false,
+        "abstained": false,
+        "verification_outcome": "verified",
+        "stop_reason": "completed",
+        "components_used": [
+          "calculator"
+        ],
+        "evidence_support": null,
+        "confidence_level": "high",
+        "execution_mode": "deterministic",
+        "provider": "deterministic",
+        "retries": 0,
+        "status": "completed",
+        "error": null
+      }
+    },
+    {
+      "case_id": "case_doc_1",
+      "baseline_case_id": "case_doc_1",
+      "adaptive_case_id": "case_doc_1",
+      "category": "document_qa",
+      "query": "Verify from uploaded doc: what port does the service listen on?",
+      "mode": "balanced",
+      "baseline": {
+        "case_id": "case_doc_1",
+        "correctness": "correct",
+        "correctness_method": "normalized_substring",
+        "cost_usd": 0.01,
+        "cost_basis": "estimated",
+        "elapsed_ms": 19,
+        "model_calls": 1,
+        "tool_executions": 0,
+        "escalated": false,
+        "abstained": false,
+        "components_used": [
+          "mock-model-stronger"
+        ],
+        "evidence_support": "unsupported",
+        "execution_mode": "mock",
+        "provider": "mock",
+        "status": "completed",
+        "error": null
+      },
+      "adaptive": {
+        "case_id": "case_doc_1",
+        "correctness": "correct",
+        "correctness_method": "normalized_substring",
+        "cost_usd": 0.0023,
+        "cost_basis": "estimated",
+        "elapsed_ms": 13,
+        "model_calls": 1,
+        "tool_executions": 1,
+        "escalated": false,
+        "abstained": false,
+        "verification_outcome": "demo",
+        "stop_reason": "completed",
+        "components_used": [
+          "mock-retrieval",
+          "mock-model"
+        ],
+        "evidence_support": "supported",
+        "confidence_level": "high",
+        "execution_mode": "mock",
+        "provider": "mock",
+        "retries": 0,
+        "status": "completed",
+        "error": null
+      }
+    }
+  ],
+  "cases": {
+    "baseline": [
+      {
+        "baseline_version": "fixed-stronger-v1",
+        "output": "Demo/Mock Mode: Live LLM inference is not active for this open-ended request (either USE_LIVE_HF is disabled or the configured Hugging Face account lacks Inference Providers credits). Deterministic math, document retrieval over uploaded/seeded files, and bounded routing trace remain active.",
+        "error": null,
+        "elapsed_ms": 19,
+        "cost_usd": 0.01,
+        "cost_basis": "estimated",
+        "model_calls": 1,
+        "live_model_calls": 0,
+        "simulated_model_calls": 1,
+        "tool_executions": 0,
+        "retries": 0,
+        "components_used": [
+          "mock-model-stronger"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": null,
+        "provider": "mock",
+        "model": "mock-model-stronger",
+        "execution_mode": "mock",
+        "status": "completed",
+        "correctness": "incorrect",
+        "correctness_method": "exact_string",
+        "evidence_support": null,
+        "stop_reason": null,
+        "confidence_level": null,
+        "confidence_score": null,
+        "budget_violation": false,
+        "case_id": "case_calc_1"
+      },
+      {
+        "baseline_version": "fixed-stronger-v1",
+        "output": "According to [cfg.txt]: The HTTP service listens on TCP port 8080.",
+        "error": null,
+        "elapsed_ms": 19,
+        "cost_usd": 0.01,
+        "cost_basis": "estimated",
+        "model_calls": 1,
+        "live_model_calls": 0,
+        "simulated_model_calls": 1,
+        "tool_executions": 0,
+        "retries": 0,
+        "components_used": [
+          "mock-model-stronger"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": null,
+        "provider": "mock",
+        "model": "mock-model-stronger",
+        "execution_mode": "mock",
+        "status": "completed",
+        "correctness": "correct",
+        "correctness_method": "normalized_substring",
+        "evidence_support": "unsupported",
+        "stop_reason": null,
+        "confidence_level": null,
+        "confidence_score": null,
+        "budget_violation": false,
+        "case_id": "case_doc_1"
+      }
+    ],
+    "adaptive": [
+      {
+        "run_id": "eval_1796225935116357",
+        "output": "42",
+        "error": null,
+        "elapsed_ms": 1,
+        "cost_usd": 0.0,
+        "cost_basis": "estimated",
+        "model_calls": 0,
+        "live_model_calls": 0,
+        "simulated_model_calls": 0,
+        "tool_executions": 1,
+        "retries": 0,
+        "components_used": [
+          "calculator"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": true,
+        "verification_outcome": "verified",
+        "stop_reason": "completed",
+        "confidence_level": "high",
+        "confidence_score": 0.98,
+        "sources": [],
+        "provider": "deterministic",
+        "model": "adaptive",
+        "execution_mode": "deterministic",
+        "status": "completed",
+        "correctness": "correct",
+        "correctness_method": "exact_numeric",
+        "evidence_support": null,
+        "budget_violation": false,
+        "case_id": "case_calc_1"
+      },
+      {
+        "run_id": "eval_1796225935138697",
+        "output": "According to [cfg.txt]: The HTTP service listens on TCP port 8080.\n\nAdditional context from [Introduction to Neuroscience]: Neuroscience is the scientific study of the nervous system. It combines biology, chemistry, and physics to understand how neurons communicate and how the brain produces behavior. The field encompasses molecular, cellular, developmental, functional, and computational approaches to understanding the brain and nervous system.",
+        "error": null,
+        "elapsed_ms": 13,
+        "cost_usd": 0.0023,
+        "cost_basis": "estimated",
+        "model_calls": 1,
+        "live_model_calls": 0,
+        "simulated_model_calls": 1,
+        "tool_executions": 1,
+        "retries": 0,
+        "components_used": [
+          "mock-retrieval",
+          "mock-model"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": true,
+        "verification_outcome": "demo",
+        "stop_reason": "completed",
+        "confidence_level": "high",
+        "confidence_score": 0.9,
+        "sources": [
+          {
+            "source_id": "upload_0_cfg_txt",
+            "title": "cfg.txt",
+            "url": "upload://cfg.txt",
+            "timestamp": "2026-12-01T00:00:00Z"
+          },
+          {
+            "source_id": "neuroscience_intro",
+            "title": "Introduction to Neuroscience",
+            "url": "https://example.org/neuroscience-intro",
+            "timestamp": "2026-12-01T00:00:00Z"
+          },
+          {
+            "source_id": "ai_inference",
+            "title": "AI Inference Basics",
+            "url": "https://example.org/ai-inference",
+            "timestamp": "2026-12-01T00:00:00Z"
+          }
+        ],
+        "provider": "mock",
+        "model": "adaptive",
+        "execution_mode": "mock",
+        "status": "completed",
+        "correctness": "correct",
+        "correctness_method": "normalized_substring",
+        "evidence_support": "supported",
+        "budget_violation": false,
+        "case_id": "case_doc_1"
+      }
+    ]
+  },
+  "report_id": "eval_20261202_153855"
+}

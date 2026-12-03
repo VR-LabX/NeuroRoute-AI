@@ -12,13 +12,18 @@ from packages.shared_schemas.schemas import (
     Plan,
     Receipt,
     Run,
+    default_role_for_component_type,
 )
 from api.app.adapters.base import AdapterResult, registry as adapter_registry
 from api.app.budget import BudgetController
 from api.app.confidence import ConfidenceChecker
+from api.app.config import sanitize_trace_data
 from api.app.escalation import EscalationController
 from api.app.events import event_bus
+from api.app.gateway import clear_run_media, get_run_media
+from api.app.router_enhanced import COST_ESTIMATES
 from api.app.tools.calculator import run_calculator
+from api.app.validator import GraphValidator, ValidationError
 from api.app.verification import Verifier
 
 
@@ -54,6 +59,59 @@ def extract_clean_answer(
     return None
 
 
+def build_execution_decision_summary(
+    plan: Optional[Plan], receipt: Optional[Receipt]
+) -> str:
+    """Build a concise, factual explanation grounded strictly in executed components and runtime events."""
+    deps = (plan.dependencies or {}) if plan else {}
+    analysis = deps.get("analysis") or {}
+    raw_rationale = str(analysis.get("rationale") or "").strip()
+
+    executed = list(receipt.executed_components) if receipt and receipt.executed_components else []
+    planned = list(receipt.route) if receipt and receipt.route else (list(plan.route) if plan else [])
+    effective = executed if executed else planned
+
+    parts: List[str] = []
+    # Only reuse pre-execution rationale if it matches the actual route
+    contradicts_calc = "calculator" in raw_rationale.lower() and "calculator" not in effective
+    contradicts_ret = (
+        "retrieval selected" in raw_rationale.lower()
+        and not any("retrieval" in c for c in effective)
+    )
+    if raw_rationale and not contradicts_calc and not contradicts_ret:
+        parts.append(raw_rationale)
+    elif effective:
+        parts.append(f"Selected and executed {' → '.join(effective)} from allowed components.")
+
+    esc_rounds = 0
+    if receipt and receipt.escalation_history:
+        esc_rounds = len(receipt.escalation_history)
+    elif receipt and receipt.evidence:
+        esc_rounds = int((receipt.evidence[0] or {}).get("escalation_rounds") or 0)
+
+    stop_reason = receipt.stop_reason if receipt else ""
+    verif_outcome = receipt.verification_outcome if receipt else ""
+
+    if esc_rounds > 0:
+        if stop_reason == "budget_exhausted" or verif_outcome == "failed":
+            parts.append("Verification failed; recovery was attempted within the configured budget.")
+        else:
+            parts.append("Initial verification flagged issues; recovery succeeded within the configured budget.")
+
+    if stop_reason == "budget_exhausted":
+        parts.append("Execution stopped because the remaining budget was insufficient.")
+    elif stop_reason == "max_escalations_reached":
+        parts.append("Execution stopped after reaching the maximum recovery limit.")
+    elif stop_reason == "global_timeout":
+        parts.append("Execution stopped because the global timeout limit was reached.")
+    elif stop_reason == "cancelled_by_user":
+        parts.append("Execution stopped cleanly after user cancellation.")
+    elif verif_outcome == "failed" and esc_rounds == 0:
+        parts.append("Verification checks flagged failures before completion.")
+
+    return " ".join(parts) if parts else "No routing rationale was recorded."
+
+
 class BoundedExecutor:
     """Executes a Plan as a bounded DAG with hard budgets, cancellation, and escalation."""
 
@@ -68,9 +126,10 @@ class BoundedExecutor:
         self._cancelled = False
         self._cancel_event = asyncio.Event()
         self._escalation_rounds = 0
-        self._max_escalation_rounds = plan.max_retries or 2
+        self._max_escalation_rounds = plan.max_retries if plan.max_retries is not None else 2
         self._retry_count = 0
         self._escalation_history: List[Dict[str, Any]] = []
+        self._superseded_model_ids: set[str] = set()
 
         deps = plan.dependencies or {}
         max_cost = deps.get("max_cost_usd")
@@ -98,12 +157,13 @@ class BoundedExecutor:
         node_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
     ) -> None:
+        sanitized_payload = sanitize_trace_data(payload) if payload is not None else None
         event = Event(
             run_id=self.run.run_id,
             node_id=node_id,
             event_type=event_type,
             status=status,
-            payload=payload,
+            payload=sanitized_payload,
         )
         await event_bus.publish(event)
         if self.store:
@@ -114,12 +174,15 @@ class BoundedExecutor:
     def _enrich_node_input(
         self, node: Node, prior_results: Dict[str, NodeResult]
     ) -> Dict[str, Any]:
-        """Inject upstream passages, sources, multimodal context, and candidate answers."""
+        """Inject upstream passages, sources, research coverage, multimodal context, and candidate answers."""
         enriched = dict(node.input)
         passages: List[Dict[str, Any]] = list(enriched.get("passages") or [])
         sources: List[Dict[str, Any]] = list(enriched.get("sources") or [])
         multimodal_ctx = enriched.get("multimodal_context")
         candidate_answer = enriched.get("candidate_answer")
+        research_findings = enriched.get("research_findings")
+        coverage_rank = {"empty": 0, "partial": 1, "sufficient": 2}
+        best_coverage: Optional[str] = enriched.get("research_coverage")
 
         for dep_id in node.depends_on:
             dep_res = prior_results.get(dep_id)
@@ -134,6 +197,16 @@ class BoundedExecutor:
                     if isinstance(src, dict) and src.get("source_id") not in existing_ids:
                         sources.append(src)
                         existing_ids.add(src.get("source_id"))
+            dep_cov = dep_out.get("research_coverage")
+            if dep_cov is None and isinstance(dep_out.get("research_findings"), dict):
+                dep_cov = dep_out["research_findings"].get("coverage")
+            if dep_cov is None and "passages_retrieved" in dep_out:
+                dep_cov = "partial" if int(dep_out.get("passages_retrieved") or 0) > 0 else "empty"
+            if dep_cov in coverage_rank:
+                if best_coverage is None or coverage_rank[dep_cov] > coverage_rank.get(best_coverage, -1):
+                    best_coverage = dep_cov
+            if isinstance(dep_out.get("research_findings"), dict) and node.component_type in ("model", "verifier"):
+                research_findings = dep_out["research_findings"]
             if "multimodal_context" in dep_out and isinstance(dep_out["multimodal_context"], dict):
                 incoming_mm = dep_out["multimodal_context"]
                 if not isinstance(multimodal_ctx, dict):
@@ -161,10 +234,25 @@ class BoundedExecutor:
             enriched["passages"] = passages
         if sources:
             enriched["sources"] = sources
+        if best_coverage is not None:
+            enriched["research_coverage"] = best_coverage
+        if research_findings is not None:
+            enriched["research_findings"] = research_findings
         if multimodal_ctx is not None:
             enriched["multimodal_context"] = multimodal_ctx
         if candidate_answer is not None:
             enriched["candidate_answer"] = candidate_answer
+
+        analysis = (self.plan.dependencies or {}).get("analysis") or {}
+        if "task_type" not in enriched and analysis.get("task_type"):
+            enriched["task_type"] = analysis["task_type"]
+        if "evidence_required" not in enriched and "evidence_required" in analysis:
+            enriched["evidence_required"] = bool(analysis["evidence_required"])
+
+        if node.component_type in ("multimodal", "model") and "media_attachments" not in enriched:
+            media_attachments = get_run_media(self.run.run_id)
+            if media_attachments:
+                enriched["media_attachments"] = media_attachments
 
         return enriched
 
@@ -207,7 +295,11 @@ class BoundedExecutor:
             EventType.NODE_STARTED,
             "running",
             node.node_id,
-            {"component": node.component, "component_type": node.component_type},
+            {
+                "component": node.component,
+                "component_type": node.component_type,
+                "agent_role": node.agent_role or default_role_for_component_type(node.component_type),
+            },
         )
 
         last_error: Optional[str] = None
@@ -254,6 +346,7 @@ class BoundedExecutor:
                     {
                         "component": node.component,
                         "component_type": node.component_type,
+                        "agent_role": node.agent_role or default_role_for_component_type(node.component_type),
                         "model": result.output.get("model") if isinstance(result.output, dict) else None,
                         "depends_on": node.depends_on,
                         "duration_ms": result.duration_ms,
@@ -464,10 +557,17 @@ class BoundedExecutor:
             self.store.update_run_status(self.run.run_id, "running")
 
         if len(self.plan.nodes) > self.plan.max_nodes:
+            clear_run_media(self.run.run_id)
             raise ExecutionError(
                 f"Plan has {len(self.plan.nodes)} nodes > max_nodes {self.plan.max_nodes}"
             )
 
+        try:
+            return await self._execute_internal()
+        finally:
+            clear_run_media(self.run.run_id)
+
+    async def _execute_internal(self) -> Dict[str, NodeResult]:
         analysis = self.plan.dependencies or {}
         task_type = analysis.get("task_type", "general")
         mode = analysis.get("mode", "balanced")
@@ -481,6 +581,9 @@ class BoundedExecutor:
             )
             self.plan.dependencies["escalation_decision"] = {
                 "action": "abstain",
+                "trigger": "empty_plan",
+                "selected_action": "abstain_no_route",
+                "rejected_actions": [],
                 "reason": "no route matches request",
                 "stop_reason": "abstained_no_route",
             }
@@ -499,180 +602,75 @@ class BoundedExecutor:
             self.plan.dependencies["verification"] = []
             self.plan.dependencies["escalation_decision"] = {
                 "action": "abstain",
+                "trigger": "cancelled",
+                "selected_action": "cancelled_by_user",
+                "rejected_actions": [],
                 "reason": "cancelled by user",
                 "stop_reason": "cancelled_by_user",
             }
             return self.results
 
         verifier = Verifier()
-        plan_deps = self.plan.dependencies or {}
-        verification_results = verifier.verify(
-            task_type=task_type,
-            node_results=self.results,
-            plan_dependencies=plan_deps,
-        )
-
-        for vr in verification_results:
-            await self._emit(
-                EventType.VALIDATION_COMPLETED,
-                "completed" if vr.passed else "failed",
-                node_id=vr.node_id,
-                payload={
-                    "checks": [c.name for c in vr.checks],
-                    "all_passed": vr.passed,
-                    "evidence": [e for e in vr.evidence],
-                },
-            )
-
-        any_failed = any(r.status == "failed" for r in self.results.values())
-        all_verifications_passed = all(vr.passed for vr in verification_results)
-        validation_passed = not any_failed and len(self.results) > 0 and all_verifications_passed
-
-        sources = self._extract_sources(self.results)
-
         checker = ConfidenceChecker(mode=mode)
-        confidence = checker.check(
-            task_type=task_type,
-            results={k: v.model_dump() for k, v in self.results.items()},
-            validation_passed=validation_passed,
-            sources=sources,
-        )
-
-        confidence["evidence"].extend(
-            [
-                f"verification: {vr.node_id} checks={[c.name for c in vr.checks]} passed={vr.passed}"
-                for vr in verification_results
-            ]
-        )
-
-        await self._emit(
-            EventType.VALIDATION_COMPLETED,
-            "completed" if validation_passed else "failed",
-            payload={
-                "confidence_level": confidence["level"],
-                "confidence_score": confidence["score"],
-                "evidence": confidence["evidence"],
-                "passes_threshold": confidence["passes_threshold"],
-                "verification_results": [
-                    {
-                        "node_id": vr.node_id,
-                        "passed": vr.passed,
-                        "checks": [c.name for c in vr.checks],
-                    }
-                    for vr in verification_results
-                ],
-            },
-        )
-
-        # Stage 6: Escalation / Termination
-        current_cost = self.budget.cost_used_usd
+        validator = GraphValidator()
+        plan_deps = self.plan.dependencies or {}
         controller = EscalationController(
             max_retries=self._max_escalation_rounds,
             max_cost_usd=self.budget.max_cost_usd,
-            current_cost_usd=current_cost,
+            current_cost_usd=self.budget.cost_used_usd,
         )
 
-        decision = controller.decide(
-            confidence=confidence,
-            results={k: v.model_dump() for k, v in self.results.items()},
-            plan=self.plan,
-            task_type=task_type,
-        )
+        verification_results = []
+        confidence: Dict[str, Any] = {}
+        decision: Dict[str, Any] = {"action": "terminate", "stop_reason": "completed", "rejected_actions": []}
+        validation_passed = False
+        all_verifications_passed = False
 
-        if decision["action"] == "terminate" and not all_verifications_passed:
-            controller.escalation_count += 1
-            allowed_tools = plan_deps.get("allowed_tools")
-            include_verifier = not allowed_tools or "verifier" in allowed_tools
-            decision = {
-                "action": "escalate",
-                "reason": "verification failed — escalating for stronger synthesis & verification",
-                "additional_nodes": controller._build_stronger_and_verifier_nodes(
-                    self.plan,
-                    query=plan_deps.get("query", ""),
-                    include_verifier=include_verifier,
-                ),
-                "stop_reason": "escalation_verification_failure",
+        while True:
+            active_results = {
+                nid: res
+                for nid, res in self.results.items()
+                if nid not in self._superseded_model_ids
+                and not (isinstance(res.output, dict) and res.output.get("simulated_low_confidence"))
             }
-
-        # Enforce remaining model_calls budget before escalating
-        if decision["action"] == "escalate" and decision["additional_nodes"]:
-            add_models = sum(1 for n in decision["additional_nodes"] if n.component_type == "model")
-            if self.budget.model_calls_used + add_models > self.budget.max_model_calls:
-                decision = {
-                    "action": "abstain",
-                    "reason": "max_model_calls budget reached before escalation could run",
-                    "additional_nodes": [],
-                    "stop_reason": "budget_exhausted",
-                }
-
-        if decision["action"] == "escalate" and decision["additional_nodes"]:
-            self._escalation_rounds += 1
-            self._escalation_history.append(
-                {
-                    "round": self._escalation_rounds,
-                    "reason": decision["reason"],
-                    "added_components": [n.component for n in decision["additional_nodes"]],
-                    "added_nodes": [n.node_id for n in decision["additional_nodes"]],
-                }
-            )
-            await self._emit(
-                EventType.ESCALATION_TRIGGERED,
-                "triggered",
-                payload={
-                    "reason": decision["reason"],
-                    "round": self._escalation_rounds,
-                    "added_nodes": [n.node_id for n in decision["additional_nodes"]],
-                    "added_components": [n.component for n in decision["additional_nodes"]],
-                },
-            )
-
-            new_nodes = decision["additional_nodes"]
-            has_replacement_model = any(n.component_type == "model" for n in new_nodes)
-            superseded_model_ids = (
-                {
-                    n.node_id
-                    for n in self.plan.nodes
-                    if n.component_type == "model"
-                    and self.results.get(n.node_id)
-                    and self.results[n.node_id].status == "completed"
-                }
-                if has_replacement_model
-                else set()
-            )
-            self.plan.nodes.extend(new_nodes)
-            self.plan.route.extend([n.component for n in new_nodes])
-            self.plan.max_nodes = min(
-                self.plan.max_nodes + len(new_nodes), self.plan.max_nodes * 2
-            )
-            if self.store:
-                self.store.save_plan(self.run.run_id, self.plan)
-
-            new_results = await self._execute_dag(new_nodes, existing_results=self.results)
-            self.results.update(new_results)
+            # Fallback to full results if every node was a simulated draft prior to recovery
+            eval_results = active_results if active_results else self.results
 
             verification_results = verifier.verify(
                 task_type=task_type,
-                node_results={
-                    nid: res
-                    for nid, res in self.results.items()
-                    if nid not in superseded_model_ids
-                    and not (isinstance(res.output, dict) and res.output.get("simulated_low_confidence"))
-                },
+                node_results=eval_results,
                 plan_dependencies=plan_deps,
             )
+
+            for vr in verification_results:
+                await self._emit(
+                    EventType.VALIDATION_COMPLETED,
+                    "completed" if vr.passed else "failed",
+                    node_id=vr.node_id,
+                    payload={
+                        "checks": [c.name for c in vr.checks],
+                        "all_passed": vr.passed,
+                        "evidence": [e for e in vr.evidence],
+                        "has_inconclusive": vr.has_inconclusive,
+                        "unsupported_checks": vr.unsupported_checks,
+                    },
+                )
+
+            any_active_failed = any(r.status == "failed" for r in eval_results.values())
             all_verifications_passed = all(vr.passed for vr in verification_results)
-            any_failed = any(r.status == "failed" for r in self.results.values())
             validation_passed = (
-                not any_failed and len(self.results) > 0 and all_verifications_passed
+                not any_active_failed and len(eval_results) > 0 and all_verifications_passed
             )
 
             sources = self._extract_sources(self.results)
             confidence = checker.check(
                 task_type=task_type,
-                results={k: v.model_dump() for k, v in self.results.items()},
+                results={k: v.model_dump() for k, v in eval_results.items()},
                 validation_passed=validation_passed,
                 sources=sources,
+                verification_results=verification_results,
             )
+
             confidence["evidence"].extend(
                 [
                     f"verification: {vr.node_id} checks={[c.name for c in vr.checks]} passed={vr.passed}"
@@ -696,27 +694,338 @@ class BoundedExecutor:
                         }
                         for vr in verification_results
                     ],
-                    "escalation_round": self._escalation_rounds,
+                    **({"escalation_round": self._escalation_rounds} if self._escalation_rounds > 0 else {}),
                 },
             )
 
-        # Determine final stop reason
+            if self._cancelled:
+                break
+
+            elapsed_ms = int((time.monotonic() - self._started) * 1000)
+            if self._aborted or elapsed_ms >= self.plan.timeout_ms:
+                self._aborted = True
+                decision = {
+                    "action": "abstain",
+                    "trigger": "timeout",
+                    "selected_action": "abstain_global_timeout",
+                    "rejected_actions": [{"action": "escalate", "reason": "global timeout reached before recovery"}],
+                    "reason": f"global timeout ({self.plan.timeout_ms}ms) reached",
+                    "additional_nodes": [],
+                    "stop_reason": "global_timeout",
+                }
+                break
+
+            controller.current_cost_usd = self.budget.cost_used_usd
+            decision = controller.decide(
+                confidence=confidence,
+                results={k: v.model_dump() for k, v in eval_results.items()},
+                plan=self.plan,
+                task_type=task_type,
+                verification_results=verification_results,
+            )
+
+            # Never terminate as completed when verification explicitly failed
+            if decision["action"] == "terminate" and not all_verifications_passed:
+                if controller.escalation_count < controller.max_retries and "escalate_stronger_model" not in controller.attempted_strategies:
+                    allowed_tools = plan_deps.get("allowed_tools")
+                    include_verifier = not allowed_tools or "verifier" in allowed_tools
+                    eval_dicts = {k: v.model_dump() for k, v in eval_results.items()}
+                    strong_comp = controller._strong_model_component(
+                        self.plan,
+                        allowed_tools=allowed_tools,
+                        exclude_components=controller.attempted_components,
+                    )
+                    shares_model = bool(
+                        strong_comp and controller._shares_underlying_model_id(self.plan, eval_dicts, strong_comp)
+                    )
+                    if strong_comp and not shares_model:
+                        controller.escalation_count += 1
+                        controller.attempted_strategies.add("escalate_stronger_model")
+                        controller.attempted_components.add(strong_comp)
+                        model_ids = [
+                            n.node_id for n in self.plan.nodes
+                            if n.component_type == "model" and n.node_id not in self._superseded_model_ids
+                        ]
+                        verif_dicts = [
+                            {
+                                "node_id": vr.node_id,
+                                "task_type": vr.task_type,
+                                "passed": vr.passed,
+                                "checks": [
+                                    {
+                                        "name": c.name,
+                                        "passed": c.passed,
+                                        "status": c.status,
+                                        "reason": c.reason,
+                                    }
+                                    for c in vr.checks
+                                ],
+                            }
+                            for vr in verification_results
+                        ]
+                        recovery_feedback = controller.build_recovery_feedback(
+                            round_num=controller.escalation_count,
+                            trigger="verification_failed",
+                            verif_dicts=verif_dicts,
+                            results=eval_dicts,
+                            confidence=confidence,
+                            plan=self.plan,
+                        )
+                        evidence_required = bool(
+                            plan_deps.get("analysis", {}).get(
+                                "evidence_required",
+                                task_type in ("document_qa", "current_facts", "technical_diagnosis"),
+                            )
+                        )
+                        decision = {
+                            "action": "escalate",
+                            "trigger": "verification_failed",
+                            "selected_action": "escalate_stronger_model",
+                            "rejected_actions": [],
+                            "reason": "verification failed — escalating for stronger synthesis & verification",
+                            "additional_nodes": controller._build_stronger_and_verifier_nodes(
+                                self.plan,
+                                query=plan_deps.get("query", ""),
+                                include_verifier=include_verifier,
+                                strong_component=strong_comp,
+                                source_node_ids=model_ids,
+                                task_type=task_type,
+                                evidence_required=evidence_required,
+                                recovery_feedback=recovery_feedback,
+                            ),
+                            "superseded_node_ids": model_ids,
+                            "stop_reason": "escalation_verification_failure",
+                        }
+                    else:
+                        reject_reason = (
+                            f"{strong_comp} shares underlying model ID with executed model"
+                            if shares_model
+                            else "no eligible stronger model available"
+                        )
+                        decision = {
+                            "action": "abstain",
+                            "trigger": "verification_failed",
+                            "selected_action": "abstain_no_safe_path",
+                            "rejected_actions": [{"action": "escalate_stronger_model", "reason": reject_reason}],
+                            "reason": "verification failed and no eligible distinct stronger model remains",
+                            "additional_nodes": [],
+                            "stop_reason": "escalation_incomplete" if self._escalation_rounds > 0 else "abstained_insufficient_evidence",
+                        }
+                else:
+                    decision = {
+                        "action": "abstain",
+                        "trigger": "verification_failed",
+                        "selected_action": "abstain_max_escalations",
+                        "rejected_actions": [{"action": "escalate", "reason": "max escalation rounds or strategy limit reached"}],
+                        "reason": "verification failed after recovery limits were exhausted",
+                        "additional_nodes": [],
+                        "stop_reason": "escalation_incomplete" if self._escalation_rounds > 0 else "max_escalations_reached",
+                    }
+
+            if decision["action"] != "escalate" or not decision.get("additional_nodes"):
+                break
+
+            new_nodes: List[Node] = list(decision["additional_nodes"])
+            rejected_actions = list(decision.get("rejected_actions") or [])
+
+            # Enforce duplicate-node and duplicate-component+dependency protection
+            existing_ids = {n.node_id for n in self.plan.nodes}
+            existing_sigs = {(n.component, tuple(sorted(n.depends_on))) for n in self.plan.nodes}
+            if any(n.node_id in existing_ids for n in new_nodes) or all(
+                (n.component, tuple(sorted(n.depends_on))) in existing_sigs for n in new_nodes
+            ):
+                rejected_actions.append(
+                    {"action": decision.get("selected_action", "escalate"), "reason": "duplicate recovery step prevented"}
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "duplicate_prevented"),
+                    "selected_action": "abstain_duplicate_prevented",
+                    "rejected_actions": rejected_actions,
+                    "reason": "prevented duplicate recovery action",
+                    "additional_nodes": [],
+                    "stop_reason": "escalation_incomplete" if (not all_verifications_passed and self._escalation_rounds > 0) else "abstained_insufficient_evidence",
+                }
+                break
+
+            # Enforce remaining model_calls budget
+            add_models = sum(1 for n in new_nodes if n.component_type == "model")
+            if self.budget.model_calls_used + add_models > self.budget.max_model_calls:
+                rejected_actions.append(
+                    {
+                        "action": decision.get("selected_action", "escalate"),
+                        "reason": f"max_model_calls reached ({self.budget.model_calls_used} + {add_models} > {self.budget.max_model_calls})",
+                    }
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "budget"),
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": rejected_actions,
+                    "reason": "max_model_calls budget reached before escalation could run",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+                break
+
+            # Enforce remaining cost budget (including $0.00 ceiling against paid recovery nodes)
+            est_add_cost = sum(COST_ESTIMATES.get(n.component, 0.0) for n in new_nodes)
+            if (
+                self.budget.cost_used_usd > self.budget.max_cost_usd
+                or (self.budget.max_cost_usd > 0 and self.budget.cost_used_usd >= self.budget.max_cost_usd)
+                or (est_add_cost > 0 and self.budget.cost_used_usd + est_add_cost > self.budget.max_cost_usd)
+            ):
+                rejected_actions.append(
+                    {
+                        "action": decision.get("selected_action", "escalate"),
+                        "reason": f"remaining cost budget insufficient (${self.budget.cost_used_usd:.4f} + ${est_add_cost:.4f} > ${self.budget.max_cost_usd:.4f})",
+                    }
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "budget"),
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": rejected_actions,
+                    "reason": "remaining cost budget insufficient for recovery step",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+                break
+
+            # Validate expanded DAG against hard node/depth/tool caps outside the LLM
+            combined_nodes = list(self.plan.nodes) + new_nodes
+            if len(combined_nodes) > validator.MAX_NODES:
+                rejected_actions.append(
+                    {
+                        "action": decision.get("selected_action", "escalate"),
+                        "reason": f"hard graph node cap reached ({len(combined_nodes)} > {validator.MAX_NODES})",
+                    }
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "graph_bounds"),
+                    "selected_action": "abstain_graph_bounds",
+                    "rejected_actions": rejected_actions,
+                    "reason": f"adding recovery nodes would exceed hard max_nodes limit ({validator.MAX_NODES})",
+                    "additional_nodes": [],
+                    "stop_reason": "graph_bounds_reached",
+                }
+                break
+
+            try:
+                candidate_plan = self.plan.model_copy(
+                    update={"nodes": combined_nodes, "max_nodes": validator.MAX_NODES}
+                )
+                validator.validate(
+                    candidate_plan,
+                    allowed_tools=plan_deps.get("allowed_tools"),
+                    max_cost_usd=plan_deps.get("max_cost_usd"),
+                )
+            except ValidationError as exc:
+                rejected_actions.append(
+                    {"action": decision.get("selected_action", "escalate"), "reason": str(exc)}
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "validation"),
+                    "selected_action": "abstain_policy_blocked",
+                    "rejected_actions": rejected_actions,
+                    "reason": f"recovery blocked by GraphValidator: {exc}",
+                    "additional_nodes": [],
+                    "stop_reason": "policy_blocked",
+                }
+                break
+
+            # Commit bounded recovery round
+            self._escalation_rounds += 1
+            superseded_now = list(decision.get("superseded_node_ids") or [])
+            if not superseded_now:
+                # Mark superseded completed/failed model nodes replaced by new model nodes
+                has_replacement_model = any(n.component_type == "model" for n in new_nodes)
+                if has_replacement_model:
+                    superseded_now = [
+                        n.node_id
+                        for n in self.plan.nodes
+                        if n.component_type == "model"
+                        and self.results.get(n.node_id)
+                        and self.results[n.node_id].status in ("completed", "failed")
+                    ]
+            self._superseded_model_ids.update(superseded_now)
+
+            round_record = {
+                "round": self._escalation_rounds,
+                "trigger": decision.get("trigger"),
+                "selected_action": decision.get("selected_action"),
+                "reason": decision["reason"],
+                "added_components": [n.component for n in new_nodes],
+                "added_nodes": [n.node_id for n in new_nodes],
+                "superseded_nodes": superseded_now,
+                "rejected_actions": rejected_actions,
+                "remaining_budget_usd": round(max(0.0, self.budget.max_cost_usd - self.budget.cost_used_usd), 6),
+                "remaining_model_calls": max(0, self.budget.max_model_calls - self.budget.model_calls_used),
+            }
+            self._escalation_history.append(round_record)
+            await self._emit(
+                EventType.ESCALATION_TRIGGERED,
+                "triggered",
+                payload=round_record,
+            )
+
+            self.plan.nodes.extend(new_nodes)
+            self.plan.route.extend([n.component for n in new_nodes])
+            self.plan.max_nodes = min(validator.MAX_NODES, max(self.plan.max_nodes, len(self.plan.nodes)))
+            if self.store:
+                self.store.save_plan(self.run.run_id, self.plan)
+
+            new_results = await self._execute_dag(new_nodes, existing_results=self.results)
+            self.results.update(new_results)
+
+            if self._cancelled:
+                self._stop_reason = "cancelled_by_user"
+                await self._emit(
+                    EventType.RUN_CANCELLED,
+                    "cancelled",
+                    payload={"reason": "cancelled during recovery"},
+                )
+                self.plan.dependencies["verification"] = []
+                self.plan.dependencies["escalation_decision"] = {
+                    "action": "abstain",
+                    "trigger": "cancelled",
+                    "selected_action": "cancelled_by_user",
+                    "rejected_actions": [],
+                    "reason": "cancelled by user during recovery",
+                    "stop_reason": "cancelled_by_user",
+                }
+                return self.results
+
+        # Determine final stop reason cleanly
+        active_final_results = {
+            nid: r for nid, r in self.results.items() if nid not in self._superseded_model_ids
+        }
         if self._cancelled:
             self._stop_reason = "cancelled_by_user"
         elif self._aborted:
             self._stop_reason = "global_timeout"
+        elif decision["action"] == "terminate":
+            self._stop_reason = "completed_after_escalation" if self._escalation_rounds > 0 else "completed"
         elif decision["action"] == "abstain":
             self._stop_reason = decision["stop_reason"]
-            await self._emit(
-                EventType.RUN_ABSTAINED,
-                "abstained",
-                payload={"reason": decision["reason"], "stop_reason": self._stop_reason},
-            )
-        elif decision["action"] == "terminate":
-            self._stop_reason = "completed"
+            if self._stop_reason != "escalation_incomplete":
+                await self._emit(
+                    EventType.RUN_ABSTAINED,
+                    "abstained",
+                    payload={
+                        "reason": decision["reason"],
+                        "stop_reason": self._stop_reason,
+                        "rejected_actions": decision.get("rejected_actions", []),
+                        "budget_consumption": self.budget.summary(
+                            int((time.monotonic() - self._started) * 1000)
+                        ),
+                    },
+                )
         elif decision["action"] == "escalate":
             self._stop_reason = "completed_after_escalation" if validation_passed else "escalation_incomplete"
-        elif any(r.status == "failed" for r in self.results.values()):
+        elif any(r.status == "failed" for r in active_final_results.values()):
             self._stop_reason = "node_failure"
         elif not self.results and not self.plan.nodes:
             self._stop_reason = "abstained_no_route"
@@ -730,8 +1039,10 @@ class BoundedExecutor:
                 "checks": [c.name for c in vr.checks],
                 "evidence": vr.evidence,
                 "decision": "pass" if vr.passed else ("escalate" if self._escalation_rounds == 0 else "abstain"),
-                "failed_checks": [c.reason or c.name for c in vr.checks if not c.passed],
-                "supported_claims": [c.name for c in vr.checks if c.passed],
+                "failed_checks": [c.reason or c.name for c in vr.checks if c.status == "failed" or not c.passed],
+                "supported_claims": [c.name for c in vr.checks if c.status == "passed"],
+                "inconclusive_checks": [c.name for c in vr.checks if c.status == "inconclusive"],
+                "unsupported_checks": [c.name for c in vr.checks if c.status == "unsupported"],
             }
             for vr in verification_results
         ]
@@ -767,7 +1078,10 @@ class BoundedExecutor:
         total_cost = sum(
             (r.cost_usd or 0.0) for r in self.results.values() if r.cost_usd is not None
         )
-        any_failed = any(r.status == "failed" for r in self.results.values())
+        active_results = {
+            nid: r for nid, r in self.results.items() if nid not in self._superseded_model_ids
+        }
+        any_failed = any(r.status == "failed" for r in active_results.values())
         confidence = self.plan.dependencies.get("confidence", {})
         escalation = self.plan.dependencies.get("escalation_decision", {})
 
@@ -784,6 +1098,8 @@ class BoundedExecutor:
             "budget_exhausted",
             "max_escalations_reached",
             "computation_failed",
+            "graph_bounds_reached",
+            "policy_blocked",
         ):
             validation_status = "abstained"
         elif self._stop_reason in (
@@ -791,6 +1107,8 @@ class BoundedExecutor:
             "provider_rate_limited",
             "provider_auth_failed",
             "provider_unavailable",
+            "unsupported_media",
+            "escalation_incomplete",
         ):
             validation_status = "failed"
         elif not self.results and not self.plan.nodes:
@@ -836,34 +1154,70 @@ class BoundedExecutor:
         verification = self.plan.dependencies.get("verification", [])
         citations = self._extract_sources(self.results)
 
-        has_unsupported_multimodal = any(
-            isinstance(r.output, dict)
-            and isinstance(r.output.get("multimodal_context"), dict)
-            and r.output["multimodal_context"].get("semantic_vision_audio_supported") is False
+        media_analyzed_live = any(
+            r.status == "completed"
+            and r.provider == "gemini"
+            and isinstance(r.output, dict)
+            and r.output.get("semantic_media_analyzed") is True
             for r in self.results.values()
-            if r.status == "completed"
+        )
+        has_simulated_multimodal = any(
+            r.status == "completed"
+            and isinstance(r.output, dict)
+            and r.output.get("simulated_multimodal") is True
+            for r in self.results.values()
+        )
+        has_unsupported_multimodal = (
+            any(
+                isinstance(r.output, dict)
+                and isinstance(r.output.get("multimodal_context"), dict)
+                and r.output["multimodal_context"].get("semantic_vision_audio_supported") is False
+                for r in self.results.values()
+                if r.status == "completed"
+            )
+            and not media_analyzed_live
+        )
+        has_inconclusive = any(
+            isinstance(chk, dict) and chk.get("status") == "inconclusive"
+            for v in verification
+            for chk in (v.get("evidence") or [])
+        )
+        has_unsupported_grounding = any(
+            isinstance(chk, dict)
+            and chk.get("status") == "unsupported"
+            and chk.get("check") in ("document_grounding", "source_support")
+            for v in verification
+            for chk in (v.get("evidence") or [])
         )
 
-        # Distinct verification outcome classification (§5)
+        # Distinct verification outcome classification
         task_type = self.plan.dependencies.get("task_type", "general")
         if self._cancelled:
             verification_outcome = "cancelled"
         elif self._aborted:
             verification_outcome = "timeout"
+        elif self._stop_reason == "unsupported_media":
+            verification_outcome = "unsupported"
         elif validation_status == "abstained":
             verification_outcome = "abstained"
         elif any_failed or (verification and any(not v.get("passed", True) for v in verification)):
             verification_outcome = "failed"
-        elif has_unsupported_multimodal and not citations:
+        elif (has_unsupported_multimodal or has_simulated_multimodal) and not citations:
             verification_outcome = "unsupported"
         elif uses_mock and task_type != "arithmetic":
             # Mock execution never claims real model inference or independent verification
             verification_outcome = "demo"
         elif verification and all(v.get("passed", False) for v in verification):
-            if task_type == "arithmetic":
+            if has_inconclusive or has_unsupported_multimodal or has_unsupported_grounding:
+                verification_outcome = "partially_verified"
+            elif task_type == "arithmetic":
                 verification_outcome = "verified"
             elif task_type in ("document_qa", "current_facts", "technical_diagnosis"):
                 verification_outcome = "verified" if citations else "unsupported"
+            elif media_analyzed_live:
+                verification_outcome = (
+                    "verified" if "verifier" in executed_components else "partially_verified"
+                )
             elif "verifier" in executed_components:
                 verification_outcome = "verified"
             elif self.plan.dependencies.get("mode") == "fast":
@@ -886,31 +1240,42 @@ class BoundedExecutor:
         limitations: List[str] = []
         if verification_outcome == "demo":
             limitations.append("Executed in DEMO/MOCK mode — no external LLM inference was performed.")
+        if has_simulated_multimodal:
+            limitations.append("Simulated mock adapter cannot perform live semantic vision/audio analysis; structural metadata only.")
         if verification_outcome == "unverified":
             limitations.append("Schema check passed, but no independent factual verifier ran for this query.")
-        if not citations and task_type in ("general", "current_facts"):
+        if has_inconclusive:
+            limitations.append("Cross-model wording differed without objective contradiction; semantic equivalence is inconclusive without an external judge.")
+        if not citations and task_type in ("general", "current_facts") and not media_analyzed_live:
             limitations.append("Response synthesized without external live web search.")
         if cost_basis == "estimated":
-            limitations.append("Costs are estimated from component tier pricing (demo/mock mode).")
+            limitations.append("Costs are estimated from component tier pricing (demo/mock or configured rate estimate).")
         if self._escalation_rounds > 0:
             limitations.append(
                 f"Triggered {self._escalation_rounds} bounded escalation round(s) to satisfy verification."
             )
-        if verification_outcome == "partially_verified":
-            limitations.append("Fast mode skipped independent verifier; schema checks passed.")
-        for res in self.results.values():
-            if isinstance(res.output, dict):
-                mm = res.output.get("multimodal_context")
-                if isinstance(mm, dict) and mm.get("unsupported_reason"):
-                    reason = str(mm["unsupported_reason"])
-                    if reason not in limitations:
-                        limitations.append(reason)
+        if verification_outcome == "partially_verified" and not has_inconclusive:
+            limitations.append(
+                "Schema/media delivery checks passed cleanly without an independent factual verifier."
+                if media_analyzed_live
+                else "Fast mode skipped independent verifier; schema checks passed."
+            )
+        if not media_analyzed_live:
+            for res in self.results.values():
+                if isinstance(res.output, dict):
+                    mm = res.output.get("multimodal_context")
+                    if isinstance(mm, dict) and mm.get("unsupported_reason"):
+                        reason = str(mm["unsupported_reason"])
+                        if reason not in limitations:
+                            limitations.append(reason)
 
-        usage_summary = {
+        usage_summary: Dict[str, Any] = {
             "prompt_tokens": self.budget.prompt_tokens_used,
             "completion_tokens": self.budget.completion_tokens_used,
             "total_tokens": self.budget.total_tokens_used,
         }
+        if media_analyzed_live:
+            usage_summary["media_analyzed"] = True
         resolved_answer = answer if answer is not None else extract_clean_answer(self.plan, self.results)
 
         models_used: List[str] = []
@@ -932,7 +1297,7 @@ class BoundedExecutor:
         has_mock_llm = simulated_model_calls > 0
         has_det = any(r.provider == "deterministic" for r in self.results.values())
         if has_live_gemini and not has_mock_llm:
-            execution_mode = "live_gemini"
+            execution_mode = "live_gemini_multimodal" if media_analyzed_live else "live_gemini"
         elif has_live_hf and not has_mock_llm:
             execution_mode = "live_hf"
         elif any(r.provider == "gemini" and r.status == "failed" for r in self.results.values()):
@@ -950,7 +1315,7 @@ class BoundedExecutor:
         failed_provider_res = next(
             (
                 r
-                for r in self.results.values()
+                for r in active_results.values()
                 if r.status == "failed"
                 and isinstance(r.output, dict)
                 and r.output.get("provider_error")

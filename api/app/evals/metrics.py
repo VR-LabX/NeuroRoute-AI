@@ -228,6 +228,12 @@ def compute_paired_comparison(
         and evaluated_pairs >= 10
         and (acc_ci[0] > 0 or acc_ci[1] < 0)
     )
+    small_sample = evaluated_pairs < 10
+    sample_size_note = (
+        f"Small sample size (n={evaluated_pairs} < 10): results are preliminary and not sufficient for strong statistical claims."
+        if small_sample
+        else f"Evaluated on n={evaluated_pairs} paired benchmark cases using paired Student-t (95%)."
+    )
 
     return {
         "sample_size": len(baseline_results),
@@ -241,6 +247,8 @@ def compute_paired_comparison(
         "latency_delta_ci95_ms": _paired_ci95(latency_diffs),
         "ci_method": "paired_student_t_95",
         "statistically_significant": statistically_significant,
+        "small_sample": small_sample,
+        "sample_size_note": sample_size_note,
         "assumptions": (
             "Paired Student-t 95% confidence interval assumes independent benchmark items; "
             "statistical significance is only flagged when evaluated_pairs >= 10 and the 95% CI excludes 0."
@@ -350,6 +358,7 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "total_retries": sum(retries),
         "mean_retries": round(statistics.mean(retries), 3) if retries else 0.0,
         "total_tool_executions": sum(tool_execs),
+        "mean_tool_executions": round(statistics.mean(tool_execs), 3) if results else 0.0,
         "verification_pass_rate": (
             verification_passed_count / verification_total
             if verification_total

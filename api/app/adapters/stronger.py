@@ -74,8 +74,17 @@ class StrongerMockModelAdapter(ModelAdapter):
             output = "This is an arithmetic question. Use the calculator tool for an exact result."
         elif multimodal_ctx:
             kb_text, is_fix = _knowledge_response(prompt, self.tier)
-            output = f"[Demo Fixture] Multimodal analysis ({multimodal_ctx.get('summary', 'media')}): {kb_text}"
-            extra_meta = {"multimodal_context": multimodal_ctx, "is_mock": True, "is_fixture": is_fix}
+            summary = multimodal_ctx.get("summary", "media")
+            output = (
+                f"[Simulated Multimodal analysis — no live vision/audio model active] "
+                f"({summary}): {kb_text}"
+            )
+            extra_meta = {
+                "multimodal_context": multimodal_ctx,
+                "is_mock": True,
+                "is_fixture": is_fix,
+                "simulated_multimodal": True,
+            }
         else:
             output, is_fix = _knowledge_response(prompt, self.tier)
             extra_meta = {"is_mock": True, "is_fixture": is_fix, "unsupported_mock_prompt": not is_fix}

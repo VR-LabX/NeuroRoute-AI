@@ -31,6 +31,21 @@ def generate_report(
     adaptive_live = adaptive_agg.get("live_case_count", 0)
     adaptive_mock = adaptive_agg.get("mock_case_count", 0)
     adaptive_det = adaptive_agg.get("deterministic_case_count", 0)
+    baseline_live = baseline_agg.get("live_case_count", 0)
+    baseline_mock = baseline_agg.get("mock_case_count", 0)
+
+    def _delta(a_val: Any, b_val: Any) -> float | None:
+        if a_val is None or b_val is None:
+            return None
+        return float(a_val) - float(b_val)
+
+    total_n = max(len(baseline_results), len(adaptive_results))
+    small_sample = bool(paired.get("small_sample", total_n < 10))
+    sample_size_warning = (
+        f"Small sample size (n={total_n}): insufficient for strong statistical conclusions."
+        if small_sample
+        else None
+    )
 
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -45,28 +60,32 @@ def generate_report(
             "live_cases": adaptive_live,
             "mock_cases": adaptive_mock,
             "deterministic_cases": adaptive_det,
-            "live_inference_available": adaptive_live > 0,
+            "baseline_live_cases": baseline_live,
+            "baseline_mock_cases": baseline_mock,
+            "live_inference_available": adaptive_live > 0 or baseline_live > 0,
+            "small_sample": small_sample,
+            "sample_size_warning": sample_size_warning,
             "limitation_note": (
-                "Live LLM inference ran for live cases; mock/deterministic costs remain estimated."
-                if adaptive_live > 0
-                else "No live external LLM inference ran in this benchmark execution; model answers and costs reflect local mock/deterministic execution only."
+                "Live LLM inference ran for live cases (provider-metered only when usage/pricing is known); mock/estimated costs are simulated estimates, not actual provider billing."
+                if (adaptive_live > 0 or baseline_live > 0)
+                else "Mock/local evaluation only: no live external LLM inference ran, and estimated mock costs do not represent actual provider billing."
             ),
         },
         "evaluation_methodology": (
-            "Paired evaluation on identical cases with identical permitted attachments and zero ground-truth leakage. "
+            "Paired evaluation on identical cases and case IDs with identical permitted attachments and zero ground-truth leakage. "
             "Arithmetic uses exact numeric comparison; open-ended/document answers use normalized substring/token-overlap checks "
             "(a heuristic substitute for human/LLM grading, whose limitations are preserved in the report). "
-            "Confidence intervals use paired Student-t (95%); live, mock, and deterministic executions are reported separately."
+            "Confidence intervals use paired Student-t (95%); live metered, estimated mock, and deterministic 0-LLM executions are separated."
         ),
         "baseline": baseline_agg,
         "adaptive": adaptive_agg,
         "comparison": {
-            "accuracy_delta": adaptive_agg.get("accuracy", 0) - baseline_agg.get("accuracy", 0),
-            "latency_delta_ms": (adaptive_agg.get("mean_latency_ms") or 0) - (baseline_agg.get("mean_latency_ms") or 0),
-            "cost_delta_usd": (adaptive_agg.get("mean_cost_usd") or 0) - (baseline_agg.get("mean_cost_usd") or 0),
-            "model_calls_delta": (adaptive_agg.get("mean_model_calls") or 0) - (baseline_agg.get("mean_model_calls") or 0),
-            "escalation_rate_delta": adaptive_agg.get("escalation_rate", 0) - baseline_agg.get("escalation_rate", 0),
-            "abstention_rate_delta": adaptive_agg.get("abstention_rate", 0) - baseline_agg.get("abstention_rate", 0),
+            "accuracy_delta": _delta(adaptive_agg.get("accuracy"), baseline_agg.get("accuracy")),
+            "latency_delta_ms": _delta(adaptive_agg.get("mean_latency_ms"), baseline_agg.get("mean_latency_ms")),
+            "cost_delta_usd": _delta(adaptive_agg.get("mean_cost_usd"), baseline_agg.get("mean_cost_usd")),
+            "model_calls_delta": _delta(adaptive_agg.get("mean_model_calls"), baseline_agg.get("mean_model_calls")),
+            "escalation_rate_delta": _delta(adaptive_agg.get("escalation_rate"), baseline_agg.get("escalation_rate")),
+            "abstention_rate_delta": _delta(adaptive_agg.get("abstention_rate"), baseline_agg.get("abstention_rate")),
             **paired,
         },
         "case_comparisons": case_comparisons or [],
@@ -103,12 +122,14 @@ def _write_markdown(report: dict[str, Any], path: str) -> None:
     a = report["adaptive"]
     c = report["comparison"]
 
+    exec_summary = report.get("execution_mode_summary", {})
     lines = [
         "# NeuroRoute Benchmark Report",
         "",
         f"**Generated:** {report['generated_at']}",
         f"**Dataset:** {report['dataset_version']}",
         f"**Report ID:** {report['report_id']}",
+        f"**Execution Provenance:** live={exec_summary.get('live_cases', 0)}, deterministic={exec_summary.get('deterministic_cases', 0)}, mock={exec_summary.get('mock_cases', 0)}",
         "",
         "## Summary",
         "",
@@ -119,16 +140,22 @@ def _write_markdown(report: dict[str, Any], path: str) -> None:
         f"| p95 Latency (ms) | {b.get('p95_latency_ms', 'N/A')} | {a.get('p95_latency_ms', 'N/A')} | — |",
         f"| Mean Cost (USD) | {_fmt_usd(b.get('mean_cost_usd'))} | {_fmt_usd(a.get('mean_cost_usd'))} | {_fmt_delta_usd(c.get('cost_delta_usd'))} |",
         f"| Mean Model Calls | {b.get('mean_model_calls', 'N/A')} | {a.get('mean_model_calls', 'N/A')} | {_fmt_delta(c.get('model_calls_delta'))} |",
+        f"| Total Tool Executions | {b.get('total_tool_executions', 0)} | {a.get('total_tool_executions', 0)} | — |",
         f"| Escalation Rate | {_fmt_pct(b.get('escalation_rate'))} | {_fmt_pct(a.get('escalation_rate'))} | {_fmt_delta(c.get('escalation_rate_delta'))} |",
         f"| Abstention Rate | {_fmt_pct(b.get('abstention_rate'))} | {_fmt_pct(a.get('abstention_rate'))} | {_fmt_delta(c.get('abstention_rate_delta'))} |",
         f"| Failure Rate | {_fmt_pct(b.get('failure_rate'))} | {_fmt_pct(a.get('failure_rate'))} | — |",
         "",
         "## Notes",
         "",
+        f"- {exec_summary.get('limitation_note', 'No live billing claimed for mock runs.')}",
+        *(
+            [f"- **Sample size notice:** {exec_summary['sample_size_warning']}"]
+            if exec_summary.get("sample_size_warning")
+            else []
+        ),
         "- Baseline = fixed pipeline (stronger model only, no routing/adaptation)",
         "- Adaptive = NeuroRoute dynamic routing with verification and bounded execution",
-        "- Cost values labeled as 'estimated' unless metered by provider",
-        "- No metrics are fabricated; unavailable values are shown as N/A",
+        "- Estimated mock costs never represent actual provider billing; unavailable values are shown as N/A",
         "",
     ]
 

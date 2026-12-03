@@ -1,164 +1,217 @@
 "use client";
 
-import { formatMs, formatCost, componentLabel } from "@/lib/utils";
-import type { Receipt } from "@/types";
-import { FileText, ArrowRight, Clock, DollarSign, Cpu, RotateCcw } from "lucide-react";
 import React from "react";
+import { Shield, Gauge, AlertCircle, Layers } from "lucide-react";
+import type { Receipt, Run } from "@/types";
+import { formatPerformanceSummary, formatVerificationSummary } from "@/lib/presentation";
+import { cn, componentLabel, confidenceColor, formatMs } from "@/lib/utils";
 
 interface ReceiptCardProps {
   receipt: Receipt;
-  analysis?: any;
+  run?: Run;
+  analysis?: Record<string, any> | null;
 }
 
-export default function ReceiptCard({ receipt }: ReceiptCardProps) {
-  const outcome = receipt.verification_outcome || receipt.validation_status;
-  const outcomeStyle =
-    outcome === "verified" || outcome === "passed"
-      ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-      : outcome === "partially_verified"
-      ? "bg-amber-50 text-amber-800 border border-amber-200"
-      : outcome === "demo"
-      ? "bg-zinc-100 text-zinc-700 border border-zinc-300"
-      : outcome === "failed"
-      ? "bg-rose-50 text-rose-700 border border-rose-200"
-      : "bg-zinc-100 text-zinc-700 border border-zinc-200";
-
-  const liveCalls = receipt.live_model_calls ?? 0;
-  const simCalls = receipt.simulated_model_calls ?? 0;
-  const toolCalls = receipt.tool_executions ?? 0;
-  const callsLabel = `${liveCalls} live · ${simCalls} sim · ${toolCalls} tool`;
-
+export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps) {
   const budget = receipt.budget_consumption;
-  const usage = receipt.usage_summary;
+  const confidenceLevel = receipt.evidence?.[0]?.confidence_level ?? "—";
+  const confidenceScore = receipt.evidence?.[0]?.confidence_score ?? null;
+  const escalationReason = receipt.evidence?.[0]?.escalation_reason;
+
+  const verif = formatVerificationSummary(receipt, run?.status);
+  const perf = formatPerformanceSummary(receipt);
+
+  const costUnavailable =
+    receipt.cost_usd == null && receipt.cost_basis === "unavailable";
+  const maxCost = Number(budget?.max_cost_usd ?? 1.0);
+  const costUsed =
+    receipt.cost_usd != null
+      ? Number(receipt.cost_usd)
+      : budget?.cost_used_usd != null
+      ? Number(budget.cost_used_usd)
+      : null;
+  const costPct =
+    !costUnavailable && costUsed != null && maxCost > 0
+      ? Math.min(100, Math.round((costUsed / maxCost) * 100))
+      : 0;
+
+  const maxCalls = Number(budget?.max_model_calls ?? 5);
+  const callsUsed = Number(budget?.model_calls_used ?? receipt.model_calls ?? 0);
+  const callsPct = maxCalls > 0 ? Math.min(100, Math.round((callsUsed / maxCalls) * 100)) : 0;
+
+  const timeoutMs = Number(budget?.timeout_ms ?? 30000);
+  const elapsedMs = Number(budget?.elapsed_ms ?? receipt.elapsed_ms ?? 0);
+  const timePct = timeoutMs > 0 ? Math.min(100, Math.round((elapsedMs / timeoutMs) * 100)) : 0;
+
+  const executedCount = receipt.executed_components?.length ?? receipt.route.length;
+  const plannedCount = receipt.route.length;
 
   return (
-    <div className="rounded-2xl border border-zinc-200 bg-white shadow-xs p-5 space-y-4">
+    <div className="rounded-2xl border border-zinc-200 bg-white shadow-xs p-5 space-y-5">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider flex items-center gap-2">
-          <FileText className="w-3.5 h-3.5 text-zinc-900" /> Execution Receipt
+        <h3 className="text-xs font-bold text-zinc-600 uppercase tracking-wider flex items-center gap-2">
+          <Gauge className="w-3.5 h-3.5 text-zinc-900" /> Guardrails &amp; Receipt
         </h3>
-        <span className={`${outcomeStyle} px-2 py-0.5 rounded text-[10px] font-semibold uppercase`}>
-          {outcome.replace(/_/g, " ")}
+        <span className="px-2 py-0.5 rounded bg-zinc-100 border border-zinc-200 text-[10px] font-mono text-zinc-700">
+          {executedCount}/{plannedCount} steps run
         </span>
       </div>
 
-      {/* Route Visualization */}
-      <div>
-        <div className="flex items-center justify-between text-xs text-zinc-500 mb-2">
-          <span>Executed Route</span>
-          <span>
-            {(receipt.executed_components?.length ?? receipt.route.length)} executed /{" "}
-            {receipt.route.length} planned
+      {/* Compact Run Accounting Summary */}
+      <dl className="grid grid-cols-2 gap-2.5 text-[11px] rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Verification</dt>
+          <dd className="font-semibold text-zinc-950 mt-0.5">{verif.label}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Cost Basis</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5 truncate">{perf.costBasisLabel}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Model Calls</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5">{perf.modelCallsDisplay}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Tool Steps</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5">{receipt.tool_executions ?? 0}</dd>
+        </div>
+      </dl>
+
+      {/* Confidence Rubric (non-probabilistic) */}
+      <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="font-semibold text-zinc-700 flex items-center gap-1.5">
+            <Shield className="w-3.5 h-3.5 text-zinc-600" /> Evidence Rubric
+          </span>
+          <span className={cn("font-semibold capitalize", confidenceColor(confidenceLevel))}>
+            {confidenceLevel}
+            {confidenceScore !== null ? ` (${confidenceScore.toFixed(2)})` : ""}
           </span>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {receipt.route.map((comp, i) => {
-            const isLast = i === receipt.route.length - 1;
-            return (
-              <React.Fragment key={`${comp}-${i}`}>
-                <div
-                  className={
-                    "flex items-center justify-center px-2.5 py-1 rounded-lg text-[11px] font-mono font-semibold border transition-all" +
-                    (isLast
-                      ? " bg-zinc-950 text-white border-zinc-950"
-                      : " bg-zinc-100 text-zinc-800 border-zinc-200")
-                  }
-                >
-                  {componentLabel(comp)}
-                </div>
-                {!isLast && <ArrowRight className="w-3 h-3 text-zinc-400 shrink-0" />}
-              </React.Fragment>
-            );
-          })}
+        <div className="w-full bg-zinc-200 h-1.5 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-zinc-900 transition-all duration-300 motion-reduce:transition-none"
+            style={{
+              width: `${
+                confidenceScore !== null
+                  ? Math.max(0, Math.min(100, confidenceScore * 100))
+                  : 0
+              }%`,
+            }}
+          />
         </div>
+        {analysis && (
+          <div className="flex items-center justify-between text-[11px] text-zinc-600 pt-0.5">
+            <span>Risk ≠ Complexity</span>
+            <span className="font-medium text-zinc-900 capitalize">
+              {analysis.risk ?? "low"} risk / {analysis.complexity ?? "low"} complexity
+            </span>
+          </div>
+        )}
       </div>
 
-      {/* Key Metrics */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-        <StatItem label="Elapsed" value={formatMs(receipt.elapsed_ms)} icon={<Clock className="w-3 h-3 text-zinc-500" />} />
-        <StatItem label="Cost" value={formatCost(receipt.cost_usd)} icon={<DollarSign className="w-3 h-3 text-zinc-500" />} />
-        <StatItem label="Calls" value={callsLabel} icon={<Cpu className="w-3 h-3 text-zinc-500" />} />
-        <StatItem label="Retries" value={String(receipt.retry_count ?? 0)} icon={<RotateCcw className="w-3 h-3 text-zinc-500" />} />
-      </div>
+      {/* Hard Budget Consumption */}
+      {budget && (
+        <div className="space-y-3">
+          <div className="text-[11px] font-bold text-zinc-600 uppercase tracking-wider">
+            External Budget Caps
+          </div>
+          <div className="space-y-2.5 text-[11px]">
+            <div>
+              <div className="flex justify-between text-zinc-600 mb-1">
+                <span>Cost ceiling</span>
+                <span className="font-mono text-zinc-900">
+                  {costUnavailable || costUsed == null
+                    ? `Unavailable / $${maxCost.toFixed(2)}`
+                    : `$${costUsed.toFixed(4)} / $${maxCost.toFixed(2)}`}
+                </span>
+              </div>
+              <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+                <div className="h-full bg-emerald-600" style={{ width: `${costPct}%` }} />
+              </div>
+            </div>
 
-      {/* Usage & Budget Consumption */}
-      {(budget || usage) && (
-        <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 space-y-1.5 text-[11px]">
-          <div className="flex items-center justify-between text-zinc-500">
-            <span>Execution Mode</span>
-            <span className="font-mono text-zinc-900">{receipt.execution_mode ?? "demo_mock"}</span>
-          </div>
-          {receipt.models_used && receipt.models_used.length > 0 && (
-            <div className="flex items-center justify-between gap-2 text-zinc-500">
-              <span>Model(s)</span>
-              <span className="font-mono text-zinc-900 truncate">{receipt.models_used.join(", ")}</span>
+            <div>
+              <div className="flex justify-between text-zinc-600 mb-1">
+                <span>Model call limit</span>
+                <span className="font-mono text-zinc-900">
+                  {callsUsed} / {maxCalls} calls
+                </span>
+              </div>
+              <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+                <div className="h-full bg-zinc-800" style={{ width: `${callsPct}%` }} />
+              </div>
             </div>
-          )}
-          <div className="flex items-center justify-between text-zinc-500">
-            <span>Cost Basis</span>
-            <span className="font-mono text-zinc-900 capitalize">{receipt.cost_basis}</span>
-          </div>
-          {usage && (usage.total_tokens ?? 0) > 0 && (
-            <div className="flex items-center justify-between text-zinc-500">
-              <span>Token Usage</span>
-              <span className="font-mono text-zinc-900">
-                {usage.prompt_tokens ?? 0} in / {usage.completion_tokens ?? 0} out ({usage.total_tokens} total)
-              </span>
+
+            <div>
+              <div className="flex justify-between text-zinc-600 mb-1">
+                <span>Timeout ceiling</span>
+                <span className="font-mono text-zinc-900">
+                  {formatMs(elapsedMs)} / {formatMs(timeoutMs)}
+                </span>
+              </div>
+              <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+                <div className="h-full bg-zinc-600" style={{ width: `${timePct}%` }} />
+              </div>
             </div>
-          )}
-          {budget && (
-            <div className="flex items-center justify-between text-zinc-500">
-              <span>Budget Consumed</span>
-              <span className="font-mono text-zinc-900">
-                ${Number(budget.cost_used_usd ?? 0).toFixed(4)} / ${Number(budget.max_cost_usd ?? 1).toFixed(2)} •{" "}
-                {budget.model_calls_used ?? 0}/{budget.max_model_calls ?? 5} calls
-              </span>
-            </div>
-          )}
-          <div className="flex items-center justify-between text-zinc-500">
-            <span>Termination</span>
-            <span className="font-mono text-zinc-900">{receipt.stop_reason}</span>
           </div>
         </div>
       )}
 
-      {/* Confidence & Escalation */}
-      {receipt.evidence.length > 0 && (
-        <div className="pt-3 border-t border-zinc-200 space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-zinc-500">Evidence Status</span>
-            <span className="font-mono text-zinc-900">
-              {receipt.evidence[0].confidence_level} ({receipt.evidence[0].confidence_score?.toFixed(2)})
+      {/* Executed Component Order */}
+      <div className="space-y-2 pt-1 border-t border-zinc-200">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="font-bold text-zinc-600 uppercase tracking-wider flex items-center gap-1.5">
+            <Layers className="w-3.5 h-3.5 text-zinc-600" /> Planned &amp; Executed Steps
+          </span>
+          <span className="font-mono text-[10px] text-zinc-600">{receipt.stop_reason}</span>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {receipt.route.map((comp, i) => (
+            <span
+              key={`${comp}-${i}`}
+              className="px-2 py-0.5 rounded-md border border-zinc-200 bg-zinc-50 text-[11px] font-mono text-zinc-800"
+            >
+              {componentLabel(comp)}
             </span>
-          </div>
-          {receipt.evidence[0].escalation_reason && (
-            <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
-              {receipt.evidence[0].escalation_reason}
+          ))}
+        </div>
+      </div>
+
+      {/* Escalations & Limitations */}
+      {(escalationReason ||
+        (receipt.escalation_history && receipt.escalation_history.length > 0) ||
+        (receipt.limitations && receipt.limitations.length > 0)) && (
+        <div className="pt-3 border-t border-zinc-200 space-y-2">
+          {escalationReason && (
+            <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+              <span className="font-semibold">Recovery: </span>
+              {escalationReason}
             </div>
           )}
           {receipt.escalation_history && receipt.escalation_history.length > 0 && (
-            <div className="text-[10px] text-zinc-500 space-y-1">
+            <div className="text-[10px] text-zinc-600 space-y-1 font-mono">
               {receipt.escalation_history.map((h) => (
-                <div key={h.round} className="font-mono">
+                <div key={h.round}>
                   Round {h.round}: added {h.added_components.map(componentLabel).join(" + ")}
                 </div>
               ))}
             </div>
           )}
+          {receipt.limitations && receipt.limitations.length > 0 && (
+            <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 space-y-1">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-600 flex items-center gap-1">
+                <AlertCircle className="w-3 h-3" /> Disclosures &amp; Limits
+              </div>
+              <ul className="space-y-1 text-[11px] text-zinc-700">
+                {receipt.limitations.map((lim, idx) => (
+                  <li key={idx}>• {lim}</li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       )}
-    </div>
-  );
-}
-
-function StatItem({ label, value, icon }: { label: string; value: string; icon: React.ReactNode }) {
-  return (
-    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-2">
-      <div className="flex items-center gap-1 mb-0.5">
-        {icon}
-        <span className="text-[9px] font-bold text-zinc-500 uppercase">{label}</span>
-      </div>
-      <div className="text-[11px] font-bold text-zinc-950 font-mono">{value}</div>
     </div>
   );
 }

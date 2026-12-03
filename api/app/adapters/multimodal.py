@@ -160,7 +160,7 @@ class MultimodalAdapter(ModelAdapter):
         start = time.monotonic()
         await asyncio.sleep(0.005)
 
-        files: List[Dict[str, Any]] = request.get("files") or []
+        files: List[Dict[str, Any]] = request.get("media_attachments") or request.get("files") or []
         modalities: List[str] = request.get("modalities") or ["text"]
         query = request.get("query", "") or request.get("prompt", "")
 
@@ -175,29 +175,31 @@ class MultimodalAdapter(ModelAdapter):
                 dur = f", {meta['duration_sec']}s" if "duration_sec" in meta else ""
                 descriptions.append(f"{meta['filename']} ({mime}, {meta['size']}B{dims}{dur})")
 
-        unsupported_semantic = False
+        unsupported_semantic = True
+        has_svg_text = False
         if not inspected:
             detected = [m for m in modalities if m in ("vision", "audio")]
             summary = f"no media bytes attached for {', '.join(detected) or 'multimodal'} query '{query[:60]}'"
-            unsupported_semantic = True
+            unsupported_reason: Optional[str] = (
+                "Structural file metadata extracted, but semantic vision/speech-to-text model is not configured."
+            )
         else:
             summary = "; ".join(descriptions)
-            # Semantic image captioning / speech-to-text requires a vision/audio LLM unless SVG text was extracted
             has_svg_text = any(bool(item.get("extracted_labels")) for item in inspected)
-            if not has_svg_text:
-                unsupported_semantic = True
+            unsupported_reason = (
+                "SVG XML text/structure extracted locally; visual rendering and semantic image interpretation are unsupported without a visual renderer/model."
+                if has_svg_text
+                else "Structural file metadata extracted, but semantic vision/speech-to-text model is not configured."
+            )
 
         multimodal_context = {
             "modalities": modalities,
             "media_count": len(inspected),
             "inspected_files": inspected,
             "summary": summary,
+            "svg_text_structure_only": has_svg_text,
             "semantic_vision_audio_supported": not unsupported_semantic,
-            "unsupported_reason": (
-                "Structural file metadata extracted, but semantic vision/speech-to-text model is not configured."
-                if unsupported_semantic
-                else None
-            ),
+            "unsupported_reason": unsupported_reason,
         }
 
         duration_ms = max(1, int((time.monotonic() - start) * 1000))

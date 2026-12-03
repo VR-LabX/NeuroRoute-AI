@@ -3,10 +3,15 @@
 Uses the documented Gemini REST API (`models/{model}:generateContent`) via
 ``httpx`` with ``GEMINI_API_KEY`` passed strictly in the ``x-goog-api-key``
 backend request header (never in URLs, frontend payloads, logs, or receipts).
+
+Supports text, retrieved evidence passages, and validated image/audio uploads
+sent via Gemini `inlineData` parts without ever logging raw media bytes.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import time
 from typing import Any, Dict, List, Optional
@@ -21,10 +26,29 @@ from api.app.adapters.base import (
     registry as _registry,
     resolve_configured_token_rate,
 )
+from api.app.gateway import MAX_FILE_SIZE_BYTES, canonical_mime_type
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_LIGHTWEIGHT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_STRONGER_MODEL = "gemini-3.1-flash-lite"
+
+SUPPORTED_GEMINI_INLINE_MIMES = {
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "audio/wav",
+    "audio/mp3",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/ogg",
+    "audio/flac",
+}
+
+
+class MediaValidationError(ValueError):
+    """Raised when an attached media payload cannot be safely transmitted."""
 
 
 def _classify_gemini_http_error(
@@ -68,6 +92,98 @@ def _classify_gemini_http_error(
     )
 
 
+def _extract_gemini_media_parts(
+    request: Dict[str, Any],
+) -> tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Build sanitized Gemini `inlineData` parts (plus decoded SVG text contexts).
+
+    Raises MediaValidationError rather than silently dropping corrupted or
+    unsupported binary media attachments.
+    """
+    candidates = request.get("media_attachments")
+    if candidates is None:
+        candidates = [
+            f
+            for f in (request.get("files") or [])
+            if isinstance(f, dict)
+            and (
+                str(f.get("mime_type") or "").lower().startswith("image/")
+                or str(f.get("mime_type") or "").lower().startswith("audio/")
+            )
+        ]
+
+    inline_parts: List[Dict[str, Any]] = []
+    svg_notes: List[str] = []
+    sent_mimes: List[str] = []
+
+    for item in candidates or []:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get("filename") or "attachment")
+        raw_mime = str(item.get("canonical_mime_type") or item.get("mime_type") or "").lower().split(";")[0].strip()
+        mime = canonical_mime_type(raw_mime, filename)
+        b64 = item.get("base64_content")
+
+        if not (mime.startswith("image/") or mime.startswith("audio/")):
+            continue
+
+        if not isinstance(b64, str) or not b64.strip():
+            # Attachment metadata exists without media bytes: do not fabricate semantic analysis
+            if item.get("has_bytes") is False or "size" in item:
+                raise MediaValidationError(
+                    f"Media attachment '{filename}' ({mime}) contains no image/audio byte payload."
+                )
+            continue
+
+        stripped = b64.strip()
+        if stripped.startswith("data:"):
+            if "," not in stripped:
+                raise MediaValidationError(f"Malformed media data URI for '{filename}'.")
+            stripped = stripped.split(",", 1)[1]
+        compact = "".join(stripped.split())
+
+        try:
+            raw_bytes = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise MediaValidationError(
+                f"Invalid base64 encoding for media attachment '{filename}'."
+            ) from exc
+
+        if not raw_bytes:
+            raise MediaValidationError(f"Media attachment '{filename}' decoded to 0 bytes.")
+        if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
+            raise MediaValidationError(
+                f"Media attachment '{filename}' exceeds max size limit ({MAX_FILE_SIZE_BYTES} bytes)."
+            )
+
+        if mime == "image/svg+xml":
+            svg_text = raw_bytes.decode("utf-8", errors="ignore").strip()[:8000]
+            if not svg_text:
+                raise MediaValidationError(f"Empty SVG document '{filename}'.")
+            svg_notes.append(
+                f"SVG XML text/structure (not raster-rendered) [{filename}]:\n{svg_text}"
+            )
+            continue
+
+        if mime not in SUPPORTED_GEMINI_INLINE_MIMES:
+            raise MediaValidationError(
+                f"Unsupported media MIME type '{mime}' for Gemini inlineData ('{filename}')."
+            )
+
+        clean_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        inline_parts.append(
+            {
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": clean_b64,
+                }
+            }
+        )
+        sent_mimes.append(mime)
+
+    return inline_parts, svg_notes, sent_mimes
+
+
 class GeminiAdapter(ModelAdapter):
     """Official REST adapter for Google Gemini Developer API."""
 
@@ -79,19 +195,19 @@ class GeminiAdapter(ModelAdapter):
         model: Optional[str] = None,
     ) -> None:
         super().__init__(name=name, tier=tier)
-        self.api_key = os.environ.get("GEMINI_API_KEY") or None
+        self.api_key = (os.environ.get("GEMINI_API_KEY") or "").strip() or None
         self.base_url = (
             base_url
             or os.environ.get("GEMINI_ENDPOINT")
             or DEFAULT_GEMINI_BASE_URL
-        ).rstrip("/")
+        ).strip().rstrip("/")
 
         if model:
-            self.model = model
+            self.model = model.strip()
         elif tier == "lightweight":
-            self.model = os.environ.get("GEMINI_LIGHTWEIGHT_MODEL") or DEFAULT_LIGHTWEIGHT_MODEL
+            self.model = (os.environ.get("GEMINI_LIGHTWEIGHT_MODEL") or DEFAULT_LIGHTWEIGHT_MODEL).strip()
         else:
-            self.model = os.environ.get("GEMINI_STRONGER_MODEL") or DEFAULT_STRONGER_MODEL
+            self.model = (os.environ.get("GEMINI_STRONGER_MODEL") or DEFAULT_STRONGER_MODEL).strip()
 
         raw_timeout = os.environ.get("GEMINI_TIMEOUT_S", "25")
         try:
@@ -110,8 +226,17 @@ class GeminiAdapter(ModelAdapter):
         return ComponentSpec(
             component_id=self.name,
             component_type="model",
-            capabilities=["chat_completions", "evidence_grounded_synthesis"],
-            input_schema={"prompt": "str", "passages": "list[dict]", "sources": "list[dict]"},
+            capabilities=[
+                "chat_completions",
+                "evidence_grounded_synthesis",
+                "multimodal_inline_media",
+            ],
+            input_schema={
+                "prompt": "str",
+                "passages": "list[dict]",
+                "sources": "list[dict]",
+                "media_attachments": "list[dict]",
+            },
             output_schema={"text": "str", "usage": "dict"},
             provider="gemini",
             model=self.model,
@@ -163,9 +288,13 @@ class GeminiAdapter(ModelAdapter):
 
     def _build_payload(
         self, request: Dict[str, Any], prompt: str, model_config: Dict[str, Any]
-    ) -> Dict[str, Any]:
+    ) -> tuple[Dict[str, Any], List[str], bool]:
         passages = request.get("passages") or []
         mm_ctx = request.get("multimodal_context")
+        research_cov = request.get("research_coverage")
+        task_type = request.get("task_type")
+        recovery_fb = request.get("recovery_feedback")
+
         context_parts: List[str] = []
         if passages:
             formatted = "\n".join(
@@ -173,30 +302,63 @@ class GeminiAdapter(ModelAdapter):
                 for p in passages[:4]
             )
             context_parts.append(f"Retrieved evidence:\n{formatted}")
+        elif research_cov == "empty" and task_type in ("document_qa", "technical_diagnosis", "current_facts"):
+            context_parts.append(
+                "Evidence status: empty (no retrieved passages or live search results matched this request)."
+            )
         if mm_ctx:
-            context_parts.append(f"Multimodal context: {mm_ctx.get('summary', '')}")
+            context_parts.append(f"Attached media metadata: {mm_ctx.get('summary', '')}")
+        if isinstance(recovery_fb, dict):
+            failed = recovery_fb.get("failed_checks") or []
+            uncert = recovery_fb.get("unresolved_uncertainty") or []
+            feedback_items = [str(x) for x in [*failed, *uncert] if x]
+            if feedback_items:
+                context_parts.append(
+                    f"Recovery feedback (address these specific issues): {'; '.join(feedback_items)}"
+                )
+
+        inline_parts, svg_notes, sent_mimes = _extract_gemini_media_parts(request)
+        if svg_notes:
+            context_parts.extend(svg_notes)
 
         user_text = (
             f"{'\n\n'.join(context_parts)}\n\nQuestion: {prompt}"
             if context_parts
             else prompt
         )
-        return {
+        content_parts: List[Dict[str, Any]] = [{"text": user_text}, *inline_parts]
+
+        has_evidence_scope = bool(
+            passages
+            or inline_parts
+            or svg_notes
+            or research_cov == "empty"
+            or task_type in ("document_qa", "technical_diagnosis", "current_facts")
+        )
+        system_instruction = (
+            "You are the NeuroRoute Solver. Answer clearly using ONLY the retrieved evidence, "
+            "attached media, and explicit context provided here. Do not invent citations or claim "
+            "missing sources were verified. If evidence status is empty for a document/source question, "
+            "explicitly disclose that no supporting sources were provided."
+            if has_evidence_scope
+            else "You are the NeuroRoute Solver. Answer the user's question clearly, accurately, and concisely. "
+            "Do not invent citations, fake URLs, or pretend unprovided files were inspected."
+        )
+
+        payload = {
             "systemInstruction": {
                 "parts": [
                     {
-                        "text": (
-                            "You are NeuroRoute. Answer clearly and concisely. When retrieved evidence is "
-                            "provided, ground your answer strictly in that evidence and cite sources."
-                        )
+                        "text": system_instruction
                     }
                 ]
             },
-            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "contents": [{"role": "user", "parts": content_parts}],
             "generationConfig": {
                 "maxOutputTokens": int(model_config.get("max_tokens", 512)),
             },
         }
+        return payload, sent_mimes, bool(svg_notes)
 
     async def generate(
         self, request: Dict[str, Any], model_config: Dict[str, Any]
@@ -217,12 +379,27 @@ class GeminiAdapter(ModelAdapter):
                 reachable=False,
             )
 
+        try:
+            payload, sent_mimes, svg_text_inspected = self._build_payload(
+                request, prompt, model_config
+            )
+        except MediaValidationError as exc:
+            return self._error_result(
+                message=str(exc),
+                model_id=model_id,
+                duration_ms=int((time.monotonic() - start) * 1000),
+                prompt=prompt,
+                retryable=False,
+                corrective_action="Upload a valid PNG, JPEG, WEBP, GIF, SVG, WAV, MP3, or M4A attachment within size limits.",
+                reachable=False,
+                error_type="UnsupportedMedia",
+            )
+
         url = f"{self.base_url}/models/{model_id}:generateContent"
         headers = {
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
         }
-        payload = self._build_payload(request, prompt, model_config)
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s) as client:
@@ -352,10 +529,19 @@ class GeminiAdapter(ModelAdapter):
         cost_usd: Optional[float] = None
         cost_basis = "unavailable"
         meta: Dict[str, Any] = {
+            "role": "solver",
             "configured": True,
             "model": data.get("modelVersion") or model_id,
             "usage_metered": usage_metered,
+            "context_sources_count": len(request.get("sources") or []),
+            "research_coverage": request.get("research_coverage"),
         }
+        if sent_mimes:
+            meta["semantic_media_analyzed"] = True
+            meta["media_parts_sent"] = len(sent_mimes)
+            meta["media_mime_types"] = sent_mimes
+        if svg_text_inspected:
+            meta["svg_text_structure_inspected"] = True
         if usage_metered and rate is not None:
             cost_usd = round((total_tokens / 1_000_000.0) * rate, 6)
             cost_basis = "estimated"

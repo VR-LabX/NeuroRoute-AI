@@ -89,6 +89,7 @@ export interface NodePlan {
   node_id: string;
   component_type: string;
   component: string;
+  agent_role?: string;
   input: Record<string, any>;
   depends_on: string[];
   timeout_ms: number;

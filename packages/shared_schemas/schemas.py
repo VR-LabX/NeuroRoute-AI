@@ -16,6 +16,28 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 
+class AgentRole(str, Enum):
+    TRIAGE = "triage"
+    PLANNER = "planner"
+    RESEARCH = "research"
+    SOLVER = "solver"
+    VERIFIER = "verifier"
+    MULTIMODAL = "multimodal"
+    TOOL = "calculator"
+    RECOVERY = "recovery"
+
+
+def default_role_for_component_type(component_type: str) -> str:
+    mapping = {
+        "retrieval": AgentRole.RESEARCH.value,
+        "model": AgentRole.SOLVER.value,
+        "verifier": AgentRole.VERIFIER.value,
+        "multimodal": AgentRole.MULTIMODAL.value,
+        "calculator": AgentRole.TOOL.value,
+    }
+    return mapping.get(component_type, component_type)
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -93,6 +115,26 @@ class RunRequest(BaseModel):
     files: Optional[List[Dict[str, Any]]] = Field(default_factory=list)
 
 
+class ResearchEvidenceContract(BaseModel):
+    """Typed output contract produced by the Research node and consumed by Solver & Verifier."""
+
+    passages: List[Dict[str, Any]] = Field(default_factory=list)
+    sources: List[Dict[str, Any]] = Field(default_factory=list)
+    coverage: Literal["sufficient", "partial", "empty"] = "empty"
+    live_web_search_executed: bool = False
+    collection: Optional[str] = None
+
+
+class RecoveryFeedback(BaseModel):
+    """Structured diagnostic passed from Recovery Controller into a repair Solver node."""
+
+    round: int = 1
+    trigger: str
+    failed_checks: List[str] = Field(default_factory=list)
+    unresolved_uncertainty: List[str] = Field(default_factory=list)
+    prior_node_ids: List[str] = Field(default_factory=list)
+
+
 class Node(BaseModel):
     """A single node in the execution graph."""
 
@@ -101,6 +143,7 @@ class Node(BaseModel):
     node_id: str = Field(default_factory=_new_id)
     component_type: ComponentType
     component: str  # registered component name, e.g. "calculator", "mock-model"
+    agent_role: Optional[AgentRole] = None
     input: Dict[str, Any] = Field(default_factory=dict)
     depends_on: List[str] = Field(default_factory=list)
     timeout_ms: int = Field(default=10000, ge=1)

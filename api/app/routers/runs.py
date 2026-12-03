@@ -9,16 +9,26 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
 from api.app.adapters.base import registry as adapter_registry
-from api.app.config import get_settings, redact_secrets
+from api.app.config import get_settings, redact_secrets, sanitize_trace_data
 from api.app.db import RunStore
 from api.app.evals.baseline import FixedBaselinePipeline
 from api.app.evals.metrics import compute_case_result
 from api.app.events import event_bus
-from api.app.executor import BoundedExecutor, extract_clean_answer
+from api.app.executor import (
+    BoundedExecutor,
+    build_execution_decision_summary,
+    extract_clean_answer,
+)
 from api.app.planner import plan_run
 from api.app.router_enhanced import EnhancedAnalyzer
 from api.app.security import SlidingWindowRateLimiter, extract_client_ip
-from packages.shared_schemas.schemas import Event, EventType, Run, RunRequest
+from packages.shared_schemas.schemas import (
+    Event,
+    EventType,
+    Run,
+    RunRequest,
+    default_role_for_component_type,
+)
 
 router = APIRouter()
 
@@ -142,21 +152,24 @@ async def create_run(request: RunRequest) -> Dict[str, Any]:
         run_id=run_id,
         event_type=EventType.PLAN_CREATED,
         status="created",
-        payload={
-            "nodes": [n.node_id for n in plan.nodes],
-            "route": plan.route,
-            "model_ids": [n.component for n in plan.nodes if n.component_type == "model"],
-            "dependencies": [
-                {
-                    "node_id": n.node_id,
-                    "component": n.component,
-                    "component_type": n.component_type,
-                    "depends_on": n.depends_on,
-                }
-                for n in plan.nodes
-            ],
-            "analysis": (plan.dependencies or {}).get("analysis", {}),
-        },
+        payload=sanitize_trace_data(
+            {
+                "nodes": [n.node_id for n in plan.nodes],
+                "route": plan.route,
+                "model_ids": [n.component for n in plan.nodes if n.component_type == "model"],
+                "dependencies": [
+                    {
+                        "node_id": n.node_id,
+                        "component": n.component,
+                        "component_type": n.component_type,
+                        "agent_role": n.agent_role or default_role_for_component_type(n.component_type),
+                        "depends_on": n.depends_on,
+                    }
+                    for n in plan.nodes
+                ],
+                "analysis": (plan.dependencies or {}).get("analysis", {}),
+            }
+        ),
     )
     _store.save_event(ev_created)
     _store.save_event(ev_plan)
@@ -184,6 +197,8 @@ async def _execute_background(run: Run, plan) -> None:
             final_status = "cancelled"
         elif receipt.validation_status == "abstained":
             final_status = "abstained"
+        elif receipt.validation_status == "failed" or receipt.validation_status == "timeout":
+            final_status = "failed"
         else:
             final_status = "completed"
         run.status = final_status
@@ -199,35 +214,39 @@ async def _execute_background(run: Run, plan) -> None:
             run_id=run.run_id,
             event_type=event_type,
             status=final_status,
-            payload={
-                "stop_reason": receipt.stop_reason,
-                "elapsed_ms": receipt.elapsed_ms,
-                "validation_status": receipt.validation_status,
-                "verification_outcome": receipt.verification_outcome,
-                "executed_components": receipt.executed_components,
-                "models_used": receipt.models_used,
-                "retry_count": receipt.retry_count,
-                "live_model_calls": receipt.live_model_calls,
-                "simulated_model_calls": receipt.simulated_model_calls,
-                "tool_executions": receipt.tool_executions,
-                "confidence": (
-                    plan.dependencies.get("confidence", {})
-                    if plan.dependencies
-                    else {}
-                ),
-            },
+            payload=sanitize_trace_data(
+                {
+                    "stop_reason": receipt.stop_reason,
+                    "elapsed_ms": receipt.elapsed_ms,
+                    "validation_status": receipt.validation_status,
+                    "verification_outcome": receipt.verification_outcome,
+                    "executed_components": receipt.executed_components,
+                    "models_used": receipt.models_used,
+                    "retry_count": receipt.retry_count,
+                    "live_model_calls": receipt.live_model_calls,
+                    "simulated_model_calls": receipt.simulated_model_calls,
+                    "tool_executions": receipt.tool_executions,
+                    "budget_consumption": receipt.budget_consumption,
+                    "confidence": (
+                        plan.dependencies.get("confidence", {})
+                        if plan.dependencies
+                        else {}
+                    ),
+                }
+            ),
         )
         _store.save_event(ev_done)
         await event_bus.publish(ev_done)
     except Exception as exc:  # noqa: BLE001
+        safe_err = redact_secrets(str(exc))
         run.status = "failed"
-        run.error = str(exc)
-        _store.update_run_status(run.run_id, "failed", error=str(exc))
+        run.error = safe_err
+        _store.update_run_status(run.run_id, "failed", error=safe_err)
         ev_fail = Event(
             run_id=run.run_id,
             event_type=EventType.RUN_COMPLETED,
             status="failed",
-            payload={"error": str(exc)},
+            payload={"error": safe_err},
         )
         _store.save_event(ev_fail)
         await event_bus.publish(ev_fail)
@@ -271,7 +290,7 @@ async def get_run(run_id: str) -> Dict[str, Any]:
         "plan": run.plan.model_dump() if run.plan else None,
         "results": results,
         "receipt": run.receipt.model_dump() if run.receipt else None,
-        "error": run.error,
+        "error": redact_secrets(run.error) if run.error else None,
     }
 
 
@@ -318,9 +337,9 @@ async def get_trace(run_id: str) -> Dict[str, Any]:
     return {
         "run_id": run.run_id,
         "status": run.status,
-        "events": [e.model_dump() for e in events],
-        "receipt": run.receipt.model_dump() if run.receipt else None,
-        "plan": run.plan.model_dump() if run.plan else None,
+        "events": [sanitize_trace_data(e.model_dump(), max_str_len=4000) for e in events],
+        "receipt": sanitize_trace_data(run.receipt.model_dump(), max_str_len=4000) if run.receipt else None,
+        "plan": sanitize_trace_data(run.plan.model_dump(), max_str_len=4000) if run.plan else None,
     }
 
 
@@ -381,7 +400,7 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
     proof_questions = [
         {
             "question": "Why did NeuroRoute choose this path?",
-            "answer": deps.get("analysis", {}).get("rationale") or f"Routed via {' → '.join(receipt.route if receipt else [])}.",
+            "answer": build_execution_decision_summary(run.plan, receipt),
         },
         {
             "question": "Did retrieval or deterministic tools improve trustworthiness?",

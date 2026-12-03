@@ -160,8 +160,17 @@ class MockModelAdapter(ModelAdapter):
             extra_meta = {"is_mock": True}
         elif multimodal_ctx:
             kb_text, is_fix = _knowledge_response(prompt, self.tier)
-            output = f"[Demo Fixture] Multimodal analysis ({multimodal_ctx.get('summary', 'media attached')}): {kb_text}"
-            extra_meta = {"multimodal_context": multimodal_ctx, "is_mock": True, "is_fixture": is_fix}
+            summary = multimodal_ctx.get("summary", "media attached")
+            output = (
+                f"[Simulated Multimodal analysis — no live vision/audio model active] "
+                f"({summary}): {kb_text}"
+            )
+            extra_meta = {
+                "multimodal_context": multimodal_ctx,
+                "is_mock": True,
+                "is_fixture": is_fix,
+                "simulated_multimodal": True,
+            }
         else:
             output, is_fix = _knowledge_response(prompt, self.tier)
             extra_meta = {"is_mock": True, "is_fixture": is_fix, "unsupported_mock_prompt": not is_fix}
