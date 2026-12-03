@@ -48,6 +48,8 @@ def _eval_node(node: ast.AST) -> Any:
             raise CalculatorError(f"Unsupported binary operator: {type(node.op).__name__}")
         left = _eval_node(node.left)
         right = _eval_node(node.right)
+        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
+            raise CalculatorError("Exponent exceeds safe limit (|exp| <= 1000)")
         return op(left, right)
     if isinstance(node, ast.UnaryOp):
         op = _UNARYOPS.get(type(node.op))

@@ -20,7 +20,7 @@ Module._resolveFilename = function (request, parent, isMain, options) {
   }
   try {
     return origResolve.call(this, request, parent, isMain, options);
-  } catch (err) {
+  } catch {
     return origResolve.call(
       this,
       path.join(WEB_NODE_MODULES, request),
@@ -905,4 +905,105 @@ test("Phase E benchmark summary preserves missing metrics as N/A, distinguishes 
   assert.equal(summary.statisticallySignificant, false);
   assert.match(summary.sampleSizeWarning ?? "", /Small sample size/i);
   assert.match(summary.provenanceLimitationNote, /not represent actual provider billing/i);
+});
+
+test("Test O: UI presentation strictly mirrors backend failed/partial outcomes, recovery rounds, and stop reasons", () => {
+  const failedRun = {
+    run_id: "r_ui_fail",
+    status: "abstained",
+    mode: "high_assurance",
+    created_at: "2026-12-03T10:00:00Z",
+    updated_at: "2026-12-03T10:00:02Z",
+    plan: {
+      plan_id: "p_ui",
+      run_id: "r_ui_fail",
+      nodes: [
+        {
+          node_id: "ret_1",
+          component_type: "retrieval",
+          component: "mock-retrieval",
+          input: {},
+          depends_on: [],
+          timeout_ms: 8000,
+          max_retries: 1,
+          validators: [],
+        },
+        {
+          node_id: "ver_1",
+          component_type: "verifier",
+          component: "verifier",
+          input: {},
+          depends_on: ["ret_1"],
+          timeout_ms: 6000,
+          max_retries: 1,
+          validators: [],
+        },
+      ],
+      dependencies: {
+        task_type: "general",
+        planned_route: ["mock-retrieval", "verifier"],
+        analysis: { task_type: "general", complexity: "moderate", risk: "low", evidence_required: "moderate" },
+      },
+      max_depth: 5,
+      max_nodes: 10,
+      timeout_ms: 20000,
+      max_retries: 2,
+      route: ["mock-retrieval", "verifier"],
+    },
+    results: {
+      ret_1: { node_id: "ret_1", status: "completed", output: { passages: [] }, error: null, duration_ms: 10, provider: "mock", usage: null, cost_basis: "estimated", cost_usd: 0.0015 },
+      ver_1: { node_id: "ver_1", status: "completed", output: { verified: false }, error: null, duration_ms: 5, provider: "verifier", usage: null, cost_basis: "estimated", cost_usd: 0.002 },
+    },
+    receipt: {
+      run_id: "r_ui_fail",
+      route: ["mock-retrieval", "verifier"],
+      executed_components: ["mock-retrieval", "verifier"],
+      execution_mode: "demo_mock",
+      elapsed_ms: 42,
+      cost_usd: 0.0035,
+      cost_basis: "estimated",
+      validation_status: "abstained",
+      verification_outcome: "failed",
+      stop_reason: "escalation_incomplete",
+      answer: null,
+      citations: [],
+      escalation_history: [
+        {
+          round: 1,
+          trigger: "verification_failed",
+          triggering_failure: "retrieval_irrelevant",
+          selected_action: "targeted_retrieval_recovery",
+          reason: "irrelevant sources rejected",
+          observed_result: "unresolved (evidence_relevance)",
+          resolved: false,
+          added_components: ["mock-retrieval", "verifier"],
+          added_nodes: ["retrieval-rewrite-esc-1", "verifier-esc-1"],
+        },
+      ],
+      evidence: [
+        {
+          confidence_level: "low",
+          confidence_score: 0.3,
+          confidence_evidence: ["evidence_relevance failed"],
+          escalation_action: "abstain",
+          escalation_reason: "no relevant evidence",
+          escalation_rounds: 1,
+          task_outcome: "verification_failed",
+          verification: [
+            { node_id: "ver_1", task_type: "general", passed: false, checks: ["evidence_relevance"], evidence: [{ check: "evidence_relevance", status: "failed", passed: false }] },
+          ],
+        },
+      ],
+      node_results: {},
+    },
+    error: null,
+  };
+
+  const ver = formatVerificationSummary(failedRun.receipt, failedRun.status);
+  assert.equal(ver.label, "Failed");
+  assert.equal(ver.tone, "failed");
+  assert.match(ver.explanation, /evidence_relevance/);
+
+  const explanation = presentation.buildRouteExplanation(failedRun.plan, failedRun.receipt, []);
+  assert.match(explanation, /1 recovery round|abstained|escalation_incomplete/i);
 });

@@ -49,22 +49,99 @@ def percentile(sorted_values: list[float], p: float) -> float | None:
     return values[f] * (1 - d) + values[c] * d
 
 
+_NEGATION_WORDS = {
+    "not", "never", "no", "without", "neither", "nor",
+    "isn't", "wasn't", "aren't", "weren't", "doesn't", "didn't",
+    "don't", "cannot", "can't", "won't", "wouldn't", "shouldn't",
+}
+_NEGATED_SPAN_RE = re.compile(
+    r"\b(?:not|never|no|without|neither|nor|isn't|wasn't|aren't|weren't|doesn't|didn't|don't|cannot|can't|won't|wouldn't|shouldn't)\b"
+)
+
+
+def _has_negation_conflict(expected_clean: str, output_clean: str) -> bool:
+    """Detect when output negates an expected affirmative substring."""
+    if _NEGATED_SPAN_RE.search(expected_clean):
+        return False
+    idx = 0
+    matched_any = False
+    while True:
+        pos = output_clean.find(expected_clean, idx)
+        if pos == -1:
+            break
+        matched_any = True
+        prefix = output_clean[max(0, pos - 40) : pos]
+        # Split on clause punctuation so negation in a previous sentence does not carry over
+        clause_prefix = re.split(r"[.!?;:\n]", prefix)[-1]
+        prefix_words = re.findall(r"[a-z0-9']+", clause_prefix)[-5:]
+        if not any(w in _NEGATION_WORDS for w in prefix_words):
+            return False
+        idx = pos + len(expected_clean)
+    return matched_any
+
+
+_ARITH_PROSE_CONCLUSION_RE = re.compile(
+    r"(?:(?:final\s+)?answer|result|total|value)\s*(?:is|=|:)\s*\*{0,2}(-?\d+(?:\.\d+)?)\*{0,2}"
+    r"|(?:=\s*\*{0,2}(-?\d+(?:\.\d+)?)\*{0,2})(?:[.,;\s\n]|$)",
+    re.IGNORECASE,
+)
+
+
+def _check_arithmetic_prose_match(
+    category: str, expected: str | None, output: str | None
+) -> bool | None:
+    """Check whether prose output contains the matching numerical arithmetic conclusion."""
+    if category != "arithmetic" or expected is None:
+        return None
+    if not output or not str(output).strip():
+        return False
+    try:
+        expected_val = float(expected.strip())
+    except (ValueError, TypeError):
+        return None
+    out_str = str(output).strip()
+    try:
+        return math.isclose(expected_val, float(out_str), rel_tol=1e-9, abs_tol=1e-9)
+    except (ValueError, TypeError):
+        pass
+    matches = _ARITH_PROSE_CONCLUSION_RE.findall(out_str)
+    extracted = [g1 or g2 for g1, g2 in matches if (g1 or g2)]
+    if extracted:
+        try:
+            return math.isclose(expected_val, float(extracted[-1]), rel_tol=1e-9, abs_tol=1e-9)
+        except (ValueError, TypeError):
+            return False
+    return False
+
+
 def compute_case_result(
     case_category: str,
     case_expected: str | None,
     pipeline_output: dict[str, Any],
+    expected_aliases: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute per-case metrics comparing output to expected answer honestly."""
     output = pipeline_output.get("output")
     status = pipeline_output.get("status", "completed")
+    out_lower = str(output).strip().lower() if output is not None else ""
+    is_simulated_multimodal = bool(pipeline_output.get("simulated_multimodal")) or (
+        "[simulated multimodal analysis" in out_lower
+    )
     if status == "failed" and case_expected is not None:
         correctness: str | None = "incorrect"
         correctness_method = "execution_failed"
+    elif (pipeline_output.get("abstained") or status == "abstained") and case_expected is not None:
+        correctness = "incorrect"
+        correctness_method = "abstained"
+    elif is_simulated_multimodal and case_expected is not None:
+        correctness = "incorrect"
+        correctness_method = "simulated_plumbing_only"
     else:
         correctness, correctness_method = _check_correctness_with_method(
-            case_category, case_expected, output
+            case_category, case_expected, output, expected_aliases=expected_aliases
         )
     evidence_support = _check_evidence_support(case_category, pipeline_output)
+    arith_semantic_match = _check_arithmetic_prose_match(case_category, case_expected, output)
 
     basis = pipeline_output.get("cost_basis", "unavailable")
     basis_str = str(getattr(basis, "value", basis))
@@ -85,6 +162,8 @@ def compute_case_result(
     return {
         "correctness": correctness,
         "correctness_method": correctness_method,
+        "simulated_plumbing_only": is_simulated_multimodal,
+        "arithmetic_semantic_correct": arith_semantic_match,
         "evidence_support": evidence_support,
         "elapsed_ms": pipeline_output.get("elapsed_ms"),
         "cost_usd": pipeline_output.get("cost_usd"),
@@ -109,7 +188,10 @@ def compute_case_result(
 
 
 def _check_correctness_with_method(
-    category: str, expected: str | None, output: str | None
+    category: str,
+    expected: str | None,
+    output: str | None,
+    expected_aliases: list[str] | None = None,
 ) -> tuple[str | None, str]:
     """Deterministic correctness check + recorded evaluation method."""
     if expected is None:
@@ -120,6 +202,15 @@ def _check_correctness_with_method(
     expected_clean = expected.strip().lower()
     output_clean = output.strip().lower()
 
+    if not output_clean:
+        return "incorrect", "missing_output"
+    if "[simulated multimodal analysis" in output_clean:
+        return "incorrect", "simulated_plumbing_only"
+    if output_clean.startswith("provider error") or (
+        "live llm inference is not active" in output_clean
+    ):
+        return "incorrect", "ungrounded_fallback_or_error"
+
     if category == "arithmetic":
         try:
             expected_val = float(expected_clean)
@@ -128,19 +219,35 @@ def _check_correctness_with_method(
         except (ValueError, TypeError):
             return ("correct" if expected_clean == output_clean else "incorrect"), "exact_string"
 
-    if expected_clean in output_clean:
-        return "correct", "normalized_substring"
-
-    exp_tokens = [
-        t for t in re.findall(r"\b\w+\b", expected_clean)
-        if len(t) > 2 and t not in _STOPWORDS
+    candidates = [expected_clean] + [
+        a.strip().lower() for a in (expected_aliases or []) if str(a).strip()
     ]
     out_tokens = set(re.findall(r"\b\w+\b", output_clean))
-    if exp_tokens:
-        overlap = sum(1 for t in exp_tokens if t in out_tokens) / len(exp_tokens)
-        if overlap >= 0.65:
-            return "correct", "token_overlap_heuristic"
+    saw_negation = False
 
+    for idx, cand in enumerate(candidates):
+        if cand in output_clean:
+            if _has_negation_conflict(cand, output_clean):
+                saw_negation = True
+                continue
+            return "correct", "normalized_substring" if idx == 0 else "alias_substring"
+
+        exp_tokens = [
+            t for t in re.findall(r"\b\w+\b", cand)
+            if len(t) > 2 and t not in _STOPWORDS
+        ]
+        if exp_tokens:
+            overlap = sum(1 for t in exp_tokens if t in out_tokens) / len(exp_tokens)
+            if overlap >= 0.65:
+                exp_has_neg = bool(_NEGATED_SPAN_RE.search(cand))
+                out_has_neg = bool(_NEGATED_SPAN_RE.search(output_clean))
+                if not exp_has_neg and out_has_neg and len(output_clean.split()) <= 25:
+                    saw_negation = True
+                    continue
+                return "correct", "token_overlap_heuristic" if idx == 0 else "alias_token_overlap"
+
+    if saw_negation:
+        return "incorrect", "negation_mismatch"
     return "incorrect", "token_overlap_heuristic"
 
 
@@ -295,7 +402,8 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
     latencies = sorted(
         [r["elapsed_ms"] for r in results if r["elapsed_ms"] is not None]
     )
-    costs = [r["cost_usd"] for r in results if r["cost_usd"] is not None]
+    costs = [r["cost_usd"] for r in results if r.get("cost_usd") is not None]
+    all_costs_known = len(costs) == len(results) and len(costs) > 0
     model_calls = [r["model_calls"] for r in results if r["model_calls"] is not None]
     retries = [int(r.get("retries") or 0) for r in results]
     tool_execs = [int(r.get("tool_executions") or 0) for r in results]
@@ -343,6 +451,35 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         if r.get("correctness") == "incorrect" and r.get("confidence_score") is not None
     ]
 
+    arith_rows = [r for r in results if r.get("arithmetic_semantic_correct") is not None]
+    arith_strict_acc = (
+        sum(1 for r in arith_rows if r.get("correctness") == "correct") / len(arith_rows)
+        if arith_rows
+        else None
+    )
+    arith_semantic_acc = (
+        sum(1 for r in arith_rows if r.get("arithmetic_semantic_correct") is True) / len(arith_rows)
+        if arith_rows
+        else None
+    )
+
+    plumbing_rows = [
+        r
+        for r in results
+        if r.get("simulated_plumbing_only") or r.get("correctness_method") == "simulated_plumbing_only"
+    ]
+    non_sim_corr = [
+        r["correctness"]
+        for r in results
+        if r.get("correctness") in ("correct", "incorrect")
+        and not (r.get("simulated_plumbing_only") or r.get("correctness_method") == "simulated_plumbing_only")
+    ]
+    non_sim_acc = (
+        sum(1 for c in non_sim_corr if c == "correct") / len(non_sim_corr)
+        if non_sim_corr
+        else None
+    )
+
     return {
         "total_cases": total,
         "correct_count": correct_count,
@@ -350,6 +487,10 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "missing_correctness_count": missing_correctness,
         "failure_count": failed_count,
         "accuracy": correct_count / len(correctness_vals) if correctness_vals else 0.0,
+        "non_simulated_accuracy": non_sim_acc,
+        "simulated_plumbing_count": len(plumbing_rows),
+        "arithmetic_strict_accuracy": arith_strict_acc,
+        "arithmetic_semantic_accuracy": arith_semantic_acc,
         "abstention_rate": abstained_count / total if total else 0.0,
         "escalation_rate": escalated_count / total if total else 0.0,
         "failure_rate": failed_count / total if total else 0.0,
@@ -366,8 +507,12 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "p50_latency_ms": percentile(latencies, 50) if latencies else None,
         "p95_latency_ms": percentile(latencies, 95) if latencies else None,
+        "p95_sample_adequate": len(latencies) >= 20,
         "mean_latency_ms": statistics.mean(latencies) if latencies else None,
-        "mean_cost_usd": statistics.mean(costs) if costs else None,
+        "mean_cost_usd": statistics.mean(costs) if all_costs_known else None,
+        "total_cost_usd": round(sum(costs), 6) if all_costs_known else None,
+        "known_cost_case_count": len(costs),
+        "missing_cost_case_count": total - len(costs),
         "mean_model_calls": statistics.mean(model_calls) if model_calls else None,
         "cost_basis_distribution": _distribution(
             [str(getattr(r["cost_basis"], "value", r["cost_basis"])) for r in results]

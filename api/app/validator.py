@@ -83,7 +83,13 @@ class GraphValidator:
                 f"Plan max_retries {plan.max_retries} > limit {self.MAX_RETRIES}"
             )
 
-        # 2. Tool allowlist + permissions
+        # 2. Duplicate node_id & tool allowlist + permissions
+        seen_ids: set[str] = set()
+        for node in plan.nodes:
+            if node.node_id in seen_ids:
+                raise ValidationError(f"Duplicate node_id '{node.node_id}' in plan")
+            seen_ids.add(node.node_id)
+
         effective_tools = set(allowed_tools or [])
         if not effective_tools:
             effective_tools = set(self.ALLOWLISTED_COMPONENTS.keys())
@@ -152,6 +158,12 @@ class GraphValidator:
                         f"Node {node.node_id} depends on unknown node {dep}"
                     )
         self._check_no_cycles(plan.nodes)
+        actual_depth = self._compute_dag_depth(plan.nodes)
+        effective_max_depth = min(plan.max_depth, self.MAX_DEPTH)
+        if actual_depth > effective_max_depth:
+            raise ValidationError(
+                f"Plan execution depth {actual_depth} > limit {effective_max_depth}"
+            )
 
         # 6. Budget check
         effective_max_cost = max_cost_usd if max_cost_usd is not None else self.MAX_COST_USD
@@ -182,3 +194,20 @@ class GraphValidator:
             if color[nid] == WHITE:
                 if dfs(nid):
                     raise ValidationError("Plan contains a dependency cycle")
+
+    def _compute_dag_depth(self, nodes: List[Any]) -> int:
+        """Compute longest dependency chain length in an acyclic plan."""
+        if not nodes:
+            return 0
+        node_map = {n.node_id: n for n in nodes}
+        memo: Dict[str, int] = {}
+
+        def depth(nid: str) -> int:
+            if nid in memo:
+                return memo[nid]
+            deps = [d for d in node_map[nid].depends_on if d in node_map]
+            d_val = 1 + (max((depth(d) for d in deps), default=0))
+            memo[nid] = d_val
+            return d_val
+
+        return max(depth(n.node_id) for n in nodes)

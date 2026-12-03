@@ -44,7 +44,7 @@ import {
   ChevronDown,
   ChevronRight,
 } from "lucide-react";
-import type { Run, RunEvent, RunMode, ReplayProofResponse } from "@/types";
+import type { AnalysisSummary, ReplayProofResponse, Run, RunEvent, RunMode } from "@/types";
 
 const MODE_LABELS: Record<RunMode, string> = {
   fast: "Fast",
@@ -100,8 +100,23 @@ export default function RunView({
     run?.status === "cancelled";
 
   useEffect(() => {
-    pollRun();
-  }, [pollRun]);
+    let cancelled = false;
+    getRun(runId)
+      .then((data) => {
+        if (!cancelled) {
+          setRun(data);
+          setLoadError("");
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : "Failed to load run");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [runId]);
 
   useEffect(() => {
     if (isTerminal) return;
@@ -224,10 +239,10 @@ export default function RunView({
   }
 
   const receipt = run.receipt;
-  const deps = run.plan?.dependencies ?? {};
-  const analysis = deps.analysis as Record<string, any> | undefined;
+  const deps = run.plan?.dependencies;
+  const analysis: AnalysisSummary | undefined = deps?.analysis;
   const queryText =
-    typeof deps.query === "string" && deps.query.trim()
+    typeof deps?.query === "string" && deps.query.trim()
       ? deps.query.trim()
       : null;
   const escalationRounds =
@@ -868,15 +883,33 @@ export default function RunView({
 
             {/* Compact Bounded Recovery Notice (when triggered, below graph so Graph immediately follows Assessment) */}
             {escalationRounds > 0 && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex items-start gap-2.5">
-                <TrendingUp className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <p className="text-xs text-amber-900">
-                  <strong className="font-semibold">
-                    Bounded Recovery ({escalationRounds} round{escalationRounds > 1 ? "s" : ""}):
-                  </strong>{" "}
-                  {escalationReason ||
-                    "Initial route triggered bounded verification recovery within budget."}
-                </p>
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 space-y-1.5">
+                <div className="flex items-start gap-2.5">
+                  <TrendingUp className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <p className="text-xs text-amber-900">
+                    <strong className="font-semibold">
+                      Bounded Recovery ({escalationRounds} round{escalationRounds > 1 ? "s" : ""}):
+                    </strong>{" "}
+                    {escalationReason ||
+                      "Initial route triggered bounded verification recovery within budget."}
+                  </p>
+                </div>
+                {receipt?.escalation_history && receipt.escalation_history.length > 0 && (
+                  <ul className="pl-6 space-y-1 text-[11px] text-amber-900/90">
+                    {receipt.escalation_history.map((h) => (
+                      <li key={h.round} className="font-mono">
+                        R{h.round}: {h.triggering_failure || h.trigger || "trigger"} →{" "}
+                        {h.selected_action || h.added_components.join(", ")}
+                        {h.observed_result ? ` → ${h.observed_result}` : ""}
+                        {typeof h.resolved === "boolean"
+                          ? h.resolved
+                            ? " [resolved]"
+                            : " [unresolved]"
+                          : ""}
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
 
@@ -925,6 +958,9 @@ export default function RunView({
                   </div>
                   <div className="font-mono font-semibold text-zinc-950 mt-0.5 truncate">
                     {receipt.stop_reason}
+                    {receipt.evidence?.[0]?.task_outcome
+                      ? ` · ${receipt.evidence[0].task_outcome}`
+                      : ""}
                   </div>
                 </div>
               </section>

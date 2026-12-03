@@ -186,7 +186,9 @@ export function buildRouteExplanation(
 
   if (escCount > 0) {
     if (stopReason === "budget_exhausted" || verifOutcome === "failed") {
-      parts.push("Verification failed; recovery was attempted within the configured budget.");
+      parts.push(
+        `Verification failed; recovery was attempted within the configured budget (${escCount} round${escCount === 1 ? "" : "s"}).`
+      );
     } else {
       parts.push(
         `Verification flagged an issue; bounded recovery ran (${escCount} round${escCount === 1 ? "" : "s"}).`
@@ -198,6 +200,8 @@ export function buildRouteExplanation(
     parts.push("Execution stopped because the remaining budget was insufficient.");
   } else if (stopReason === "max_escalations_reached") {
     parts.push("Execution stopped after reaching the maximum recovery limit.");
+  } else if (stopReason === "escalation_incomplete" || stopReason === "no_progress_repeated") {
+    parts.push("Execution stopped because bounded recovery did not resolve the failure (escalation_incomplete).");
   } else if (stopReason === "global_timeout") {
     parts.push("Execution stopped because the global timeout limit was reached.");
   } else if (stopReason === "cancelled_by_user") {
@@ -380,7 +384,9 @@ export function formatVerificationSummary(
   const unsupportedCheckNames: string[] = [];
 
   for (const v of verificationList) {
-    const evList = Array.isArray((v as any).evidence) ? ((v as any).evidence as Array<Record<string, unknown>>) : [];
+    const evList = Array.isArray(v.evidence)
+      ? (v.evidence as Array<Record<string, unknown>>)
+      : [];
     if (evList.length > 0) {
       for (const item of evList) {
         const name = typeof item.check === "string" ? item.check : "";
@@ -612,7 +618,9 @@ export function extractAdvancedTraceSummary(run: Run, receipt: Receipt | null) {
   };
 }
 
-export function buildBenchmarkComparisonSummary(report: any): BenchmarkComparisonSummary {
+export function buildBenchmarkComparisonSummary(
+  report: import("../types").BenchmarkReportData | null | undefined
+): BenchmarkComparisonSummary {
   if (!report) {
     return {
       hasData: false,

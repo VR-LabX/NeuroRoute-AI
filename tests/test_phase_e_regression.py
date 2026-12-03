@@ -221,7 +221,9 @@ async def test_eval_matched_case_ids_mock_billing_disclaimer_and_small_sample(tm
     mini_dataset.write_text("\n".join(json.dumps(row) for row in cases), encoding="utf-8")
 
     runner = BenchmarkRunner()
-    result = await runner.run_dataset(str(mini_dataset))
+    result = await runner.run_dataset(
+        str(mini_dataset), output_dir=str(tmp_path / "mini_reports")
+    )
 
     assert result["total_cases"] == 2
     assert [row["case_id"] for row in result["cases"]] == ["case_calc_1", "case_doc_1"]

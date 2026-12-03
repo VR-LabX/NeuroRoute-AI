@@ -9,8 +9,16 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .chunker import Chunk, chunk_document
+from .evidence_gate import GENERIC_QUERY_TERMS, extract_target_entities
 
 _TOKEN_RE = re.compile(r"\b\w+\b")
+
+_QUERY_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for",
+    "from", "how", "in", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "was", "we", "were", "what", "when", "where", "which", "who", "why",
+    "with", "according", "say", "about",
+}
 
 
 def _tokenize(text: str) -> List[str]:
@@ -82,7 +90,9 @@ class KeywordRetriever:
         start = time.monotonic()
         self._ensure_indexed()
 
-        query_terms = _tokenize(query)
+        raw_terms = _tokenize(query)
+        filtered_terms = [t for t in raw_terms if t not in _QUERY_STOPWORDS and len(t) > 1]
+        query_terms = filtered_terms if filtered_terms else raw_terms
         candidate_chunks = (
             [
                 c
@@ -104,18 +114,34 @@ class KeywordRetriever:
                 "cost_usd": 0.0,
             }
 
-        # Score each chunk: sum of TF * log(N/df) for query terms
-        n_chunks = len(self._chunks)
+        # Score each chunk: sum of weighted TF * IDF, down-weighting generic terms
+        # and requiring entity alignment when distinctive query entities exist.
+        n_chunks = max(len(self._chunks), 1)
+        entities = extract_target_entities(query)
         scored: List[tuple] = []
         for c in candidate_chunks:
             chunk_terms = _tokenize(c.text)
+            chunk_term_set = set(chunk_terms)
+            if entities and not (set(entities) & chunk_term_set):
+                # Allow simple plural/stem match before rejecting
+                stem_match = any(
+                    e in tok or tok in e
+                    for e in entities
+                    for tok in chunk_term_set
+                    if len(e) >= 4 and len(tok) >= 4
+                )
+                if not stem_match:
+                    continue
             chunk_len = max(len(chunk_terms), 1)
             score = 0.0
             for qt in query_terms:
                 tf = chunk_terms.count(qt) / chunk_len
+                if tf <= 0:
+                    continue
                 df = self._doc_freqs.get(qt, 1)
                 idf = math.log(n_chunks / df) + 1.0
-                score += tf * idf
+                weight = 0.15 if qt in GENERIC_QUERY_TERMS else 1.0
+                score += tf * idf * weight
             if score > 0:
                 scored.append((score, c))
 

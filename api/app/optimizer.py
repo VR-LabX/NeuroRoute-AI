@@ -65,6 +65,15 @@ POLICY_CANDIDATES: dict[str, CandidatePolicy] = {
 }
 
 
+def _is_strong_route(route_str: str) -> bool:
+    """Detect whether a serialized route includes a stronger-tier LLM component."""
+    lower = str(route_str or "").lower()
+    if "stronger" in lower:
+        return True
+    tokens = [t.strip() for t in lower.replace("->", ",").split(",") if t.strip()]
+    return any(t in ("hf-model", "gemini-model") for t in tokens)
+
+
 def get_active_policy_config(policies_dir: Optional[str] = None) -> dict[str, Any]:
     """Return active policy ID and any persisted promoted telemetry guidance."""
     policy_file = os.path.join(policies_dir or DEFAULT_POLICIES_DIR, "active_policy.json")
@@ -77,10 +86,17 @@ def get_active_policy_config(policies_dir: Optional[str] = None) -> dict[str, An
                 return {
                     "active_policy_id": pid,
                     "telemetry_guidance": data.get("telemetry_guidance"),
+                    "previous_policy_id": data.get("previous_policy_id"),
+                    "history": data.get("history", []),
                 }
         except (OSError, ValueError):
             pass
-    return {"active_policy_id": "v1_incumbent", "telemetry_guidance": None}
+    return {
+        "active_policy_id": "v1_incumbent",
+        "telemetry_guidance": None,
+        "previous_policy_id": None,
+        "history": [],
+    }
 
 
 def get_active_policy_id(policies_dir: Optional[str] = None) -> str:
@@ -128,18 +144,8 @@ def derive_telemetry_guidance(telemetry_summary: list[dict[str, Any]]) -> dict[s
         )
         best_row = max(rows, key=lambda r: float(r.get("utility_score") or 0.0))
 
-        light_rows = [
-            r
-            for r in rows
-            if "stronger" not in str(r.get("route", "")).lower()
-            and "hf-model" not in str(r.get("route", "")).lower()
-        ]
-        strong_rows = [
-            r
-            for r in rows
-            if "stronger" in str(r.get("route", "")).lower()
-            or "hf-model" in str(r.get("route", "")).lower()
-        ]
+        light_rows = [r for r in rows if not _is_strong_route(str(r.get("route", "")))]
+        strong_rows = [r for r in rows if _is_strong_route(str(r.get("route", "")))]
         best_light = (
             max(light_rows, key=lambda r: float(r.get("utility_score") or 0.0))
             if light_rows
@@ -293,16 +299,32 @@ class PolicyOptimizer:
         self._analyzer = EnhancedAnalyzer()
 
     def aggregate_telemetry(self) -> list[dict[str, Any]]:
-        """Aggregate historical eval telemetry grouped by (task_type, route)."""
+        """Aggregate historical eval telemetry grouped by (task_type, route).
+
+        Prefers the newest substantive benchmark report (>= 10 cases, non-mini) so
+        small smoke runs never hide full-dataset telemetry.
+        """
         files = sorted(glob.glob(os.path.join(self.reports_dir, "eval_*.json")))
         if not files:
             return []
 
-        latest_path = files[-1]
-        try:
-            with open(latest_path, "r", encoding="utf-8") as f:
-                report = json.load(f)
-        except (OSError, ValueError):
+        report: Optional[dict[str, Any]] = None
+        fallback_report: Optional[dict[str, Any]] = None
+        for path in reversed(files):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    candidate = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if fallback_report is None:
+                fallback_report = candidate
+            cases = candidate.get("case_comparisons") or []
+            if len(cases) >= 10 and candidate.get("dataset_version") != "test-mini":
+                report = candidate
+                break
+
+        report = report or fallback_report
+        if not report:
             return []
 
         groups: dict[tuple[str, str], dict[str, Any]] = {}
@@ -438,7 +460,12 @@ class PolicyOptimizer:
                 files=case.files,
                 bypass_active_policy=True,
             )
-            metrics = compute_case_result(case.category, case.expected_answer, raw_out)
+            metrics = compute_case_result(
+                case.category,
+                case.expected_answer,
+                raw_out,
+                expected_aliases=getattr(case, "expected_aliases", None),
+            )
             case_results.append(metrics)
             per_case_records.append(
                 {
@@ -513,11 +540,25 @@ class PolicyOptimizer:
             incumbent.get("utility_score", 0.0)
         )
 
+        inc_verif = incumbent.get("verification_pass_rate")
+        cand_verif = candidate.get("verification_pass_rate")
+        no_verification_regression = (
+            True
+            if inc_verif is None or cand_verif is None
+            else float(cand_verif) >= float(inc_verif)
+        )
+
+        inc_abs = float(incumbent.get("abstention_rate") or 0.0)
+        cand_abs = float(candidate.get("abstention_rate") or 0.0)
+        no_abstention_spike = cand_abs <= inc_abs + 0.15
+
         all_passed = (
             no_accuracy_regression
             and no_failure_regression
             and improved_efficiency
             and utility_improved
+            and no_verification_regression
+            and no_abstention_spike
         )
 
         return {
@@ -527,6 +568,8 @@ class PolicyOptimizer:
                 "no_failure_regression": no_failure_regression,
                 "improved_cost_or_p95_latency": improved_efficiency,
                 "utility_non_regression": utility_improved,
+                "no_verification_regression": no_verification_regression,
+                "no_abstention_spike": no_abstention_spike,
             },
             "deltas": {
                 "accuracy_delta": (
@@ -579,11 +622,26 @@ class PolicyOptimizer:
         )
 
         promoted = bool(promote and gates["passed"])
-        active_before = get_active_policy_id(self.policies_dir)
+        prev_cfg = get_active_policy_config(self.policies_dir)
+        active_before = str(prev_cfg["active_policy_id"])
         active_after = candidate_id if promoted else active_before
+        history = list(prev_cfg.get("history") or [])
 
         os.makedirs(self.policies_dir, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(self.policies_dir, f"policy_eval_{ts}.json")
+
         if promoted:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            history.append(
+                {
+                    "timestamp": now_iso,
+                    "action": "promote",
+                    "from_policy_id": active_before,
+                    "to_policy_id": candidate_id,
+                    "artifact_path": out_path,
+                }
+            )
             with open(
                 os.path.join(self.policies_dir, "active_policy.json"),
                 "w",
@@ -593,15 +651,17 @@ class PolicyOptimizer:
                     {
                         "active_policy_id": candidate_id,
                         "policy_version": candidate_policy.version,
-                        "promoted_at": datetime.now(timezone.utc).isoformat(),
+                        "previous_policy_id": active_before,
+                        "previous_telemetry_guidance": prev_cfg.get("telemetry_guidance"),
+                        "promoted_at": now_iso,
                         "telemetry_guidance": telemetry_guidance,
+                        "history": history[-20:],
                     },
                     f,
                     indent=2,
                 )
 
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_path = os.path.join(self.policies_dir, f"policy_eval_{ts}.json")
+        run_store_observations = self.aggregate_run_store_telemetry()
         payload = {
             "evaluated_at": datetime.now(timezone.utc).isoformat(),
             "heldout_dataset": self.heldout_path,
@@ -611,6 +671,7 @@ class PolicyOptimizer:
             "candidate": asdict(candidate_policy),
             "telemetry_by_task_route": telemetry_summary,
             "telemetry_guidance": telemetry_guidance,
+            "run_store_observations": run_store_observations,
             "incumbent_summary": incumbent_eval["summary"],
             "candidate_summary": candidate_eval["summary"],
             "promotion_gates": gates,
@@ -626,3 +687,93 @@ class PolicyOptimizer:
             json.dump(payload, f, indent=2)
 
         return payload
+
+    def aggregate_run_store_telemetry(self, db_path: Optional[str] = None) -> dict[str, Any]:
+        """Observe recent recorded runs in SQLite RunStore without mutating routing."""
+        try:
+            from api.app.config import get_settings
+            from api.app.db import RunStore
+
+            resolved = db_path or get_settings().db_path
+            if not resolved or not os.path.exists(resolved):
+                return {"available": False, "sample_count": 0}
+            store = RunStore(db_path=resolved)
+            recent = store.list_runs(limit=50)
+        except Exception:
+            return {"available": False, "sample_count": 0}
+
+        if not recent:
+            return {"available": False, "sample_count": 0}
+
+        by_task: dict[str, int] = {}
+        failures = 0
+        abstentions = 0
+        for row in recent:
+            t = str(row.get("task_type") or "general")
+            by_task[t] = by_task.get(t, 0) + 1
+            st = str(row.get("status") or "")
+            if st == "failed":
+                failures += 1
+            elif st == "abstained":
+                abstentions += 1
+        n = len(recent)
+        return {
+            "available": True,
+            "sample_count": n,
+            "by_task_type": by_task,
+            "failure_rate": round(failures / n, 4),
+            "abstention_rate": round(abstentions / n, 4),
+        }
+
+    def rollback(
+        self,
+        target_policy_id: Optional[str] = None,
+        reason: str = "manual_rollback",
+    ) -> dict[str, Any]:
+        """Restore a prior validated routing policy cleanly and record rollback history."""
+        cfg = get_active_policy_config(self.policies_dir)
+        active_before = str(cfg["active_policy_id"])
+        restored_id = str(
+            target_policy_id or cfg.get("previous_policy_id") or "v1_incumbent"
+        )
+        if restored_id not in POLICY_CANDIDATES:
+            raise ValueError(f"Unknown rollback target policy: {restored_id}")
+
+        restored_policy = POLICY_CANDIDATES[restored_id]
+        history = list(cfg.get("history") or [])
+        now_iso = datetime.now(timezone.utc).isoformat()
+        history.append(
+            {
+                "timestamp": now_iso,
+                "action": "rollback",
+                "from_policy_id": active_before,
+                "to_policy_id": restored_id,
+                "reason": reason,
+            }
+        )
+
+        os.makedirs(self.policies_dir, exist_ok=True)
+        policy_file = os.path.join(self.policies_dir, "active_policy.json")
+        with open(policy_file, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "active_policy_id": restored_id,
+                    "policy_version": restored_policy.version,
+                    "previous_policy_id": active_before,
+                    "rolled_back_at": now_iso,
+                    "rollback_reason": reason,
+                    "telemetry_guidance": None if restored_id == "v1_incumbent" else cfg.get("telemetry_guidance"),
+                    "history": history[-20:],
+                },
+                f,
+                indent=2,
+            )
+
+        return {
+            "rolled_back": True,
+            "active_policy_before": active_before,
+            "active_policy_after": restored_id,
+            "restored_version": restored_policy.version,
+            "reason": reason,
+            "history": history[-10:],
+        }

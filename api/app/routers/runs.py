@@ -102,6 +102,8 @@ async def preview_plan(request: RunRequest) -> Dict[str, Any]:
         max_cost_usd=request.max_cost_usd,
         latency_target_ms=request.latency_target_ms,
         allowed_tools=request.allowed_tools,
+        max_model_calls=request.max_model_calls,
+        max_tokens=request.max_tokens,
     )
     return {
         "preview_only": True,
@@ -115,6 +117,9 @@ async def preview_plan(request: RunRequest) -> Dict[str, Any]:
         "ambiguity": decision.ambiguity,
         "clarification_needed": decision.clarification_needed,
         "suggested_mode": decision.suggested_mode,
+        "required_capabilities": decision.required_capabilities,
+        "budget_summary": decision.budget_summary,
+        "provider_fallback": decision.provider_fallback,
         "components": decision.components,
         "estimated_cost_usd": decision.estimated_cost_usd,
         "estimated_latency_ms": decision.estimated_latency_ms,
@@ -237,6 +242,11 @@ async def _execute_background(run: Run, plan) -> None:
         )
         _store.save_event(ev_done)
         await event_bus.publish(ev_done)
+    except asyncio.CancelledError:
+        run.status = "cancelled"
+        run.error = "Run cancelled"
+        _store.update_run_status(run.run_id, "cancelled", error="Run cancelled")
+        raise
     except Exception as exc:  # noqa: BLE001
         safe_err = redact_secrets(str(exc))
         run.status = "failed"
@@ -365,37 +375,90 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
     receipt = run.receipt
     events = _store.get_events(run_id)
 
-    # Experimental counterfactual 1: Fixed Stronger Baseline (always mock-model-stronger)
+    # Reconstruct permitted uploaded text docs so counterfactuals receive identical context
+    uploaded_docs = deps.get("uploaded_docs") or []
+    replay_files = [
+        {
+            "filename": d.get("title") or d.get("document_id") or "document.txt",
+            "mime_type": d.get("mime_type") or "text/plain",
+            "size": len(str(d.get("content") or "").encode("utf-8")),
+            "content": str(d.get("content") or ""),
+        }
+        for d in uploaded_docs
+        if isinstance(d, dict) and d.get("content")
+    ] or None
+
+    # Experimental counterfactual 1: Fixed Stronger Baseline (always stronger model)
     baseline = FixedBaselinePipeline()
-    baseline_res = await baseline.run(query or "General query", mode=str(run.mode))
+    baseline_res = await baseline.run(query or "General query", mode=str(run.mode), files=replay_files)
     baseline_evidence = compute_case_result(task_type, None, baseline_res).get("evidence_support")
 
-    # Experimental counterfactual 2: Fast Lightweight-Only (mock-model only, no tools/retrieval/verifier)
-    from api.app.adapters.base import registry as adapter_registry
-    light_adapter = adapter_registry.get("mock-model")
+    # Experimental counterfactual 2: Fast Lightweight-Only (matched lightweight tier, no retrieval/verifier)
+    light_comp = (
+        "gemini-model-light"
+        if baseline.adapter.name == "gemini-model"
+        else ("hf-model-light" if baseline.adapter.name == "hf-model" else "mock-model")
+    )
+    light_adapter = adapter_registry.get(light_comp) or adapter_registry.get("mock-model")
     light_res: Dict[str, Any] = {}
     if light_adapter is not None:
-        lr = await light_adapter.generate({"prompt": query or "General query"}, {"model": "mock-model", "tier": "lightweight"})
+        light_req: Dict[str, Any] = {"prompt": query or "General query"}
+        if replay_files:
+            light_req["passages"] = [
+                {
+                    "source_id": d.get("document_id") or f"doc-{i}",
+                    "source_title": d.get("title") or "Uploaded document",
+                    "source_url": d.get("url"),
+                    "snippet": str(d.get("content") or ""),
+                }
+                for i, d in enumerate(uploaded_docs)
+                if isinstance(d, dict) and d.get("content")
+            ]
+        lr = await light_adapter.generate(light_req, {"model": light_adapter.name, "tier": "lightweight"})
+        lr_failed = bool((lr.metadata or {}).get("provider_error"))
         light_res = {
-            "output": lr.output,
+            "output": None if lr_failed else lr.output,
+            "error": lr.output if lr_failed else None,
             "elapsed_ms": lr.duration_ms,
             "cost_usd": lr.cost_usd,
             "cost_basis": str(getattr(lr.cost_basis, "value", lr.cost_basis)),
-            "components_used": ["mock-model"],
-            "model_calls": 1,
+            "route": [light_adapter.name],
+            "components_used": [light_adapter.name],
+            "model_calls": 0 if lr_failed else 1,
         }
 
-    actual_cost = receipt.cost_usd if receipt and receipt.cost_usd is not None else 0.0
-    baseline_cost = float(baseline_res.get("cost_usd") or 0.01)
-    cost_saved = round(baseline_cost - actual_cost, 6)
+    actual_cost = receipt.cost_usd if receipt else None
+    baseline_cost = baseline_res.get("cost_usd")
+    cost_saved = (
+        round(float(baseline_cost) - float(actual_cost), 6)
+        if actual_cost is not None and baseline_cost is not None
+        else None
+    )
     actual_ms = receipt.elapsed_ms if receipt else 0
     baseline_ms = int(baseline_res.get("elapsed_ms") or 0)
 
     ev0 = (receipt.evidence[0] if receipt and receipt.evidence else {}) or {}
     escalation_rounds = ev0.get("escalation_rounds", 0)
-    used_retrieval = bool(receipt and "mock-retrieval" in receipt.route)
-    used_calculator = bool(receipt and "calculator" in receipt.route)
-    used_verifier = bool(receipt and "verifier" in receipt.route)
+    executed_components = (
+        list(receipt.executed_components)
+        if receipt and receipt.executed_components
+        else (list(receipt.route) if receipt else [])
+    )
+    used_retrieval = any("retrieval" in c for c in executed_components)
+    used_calculator = "calculator" in executed_components
+    used_verifier = "verifier" in executed_components
+
+    if cost_saved is not None and actual_cost is not None and baseline_cost is not None:
+        cost_answer = (
+            f"Saved ${cost_saved:.4f} vs fixed baseline (${actual_cost:.4f} vs ${baseline_cost:.4f})."
+            if cost_saved >= 0
+            else f"Spent ${abs(cost_saved):.4f} extra for higher assurance/verification (${actual_cost:.4f} vs ${baseline_cost:.4f})."
+        )
+    else:
+        cost_answer = (
+            "Live provider pricing rates are not configured (cost_basis=unavailable); "
+            "USD savings cannot be computed without configured token pricing."
+        )
 
     proof_questions = [
         {
@@ -428,11 +491,7 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
         },
         {
             "question": "How did cost & latency compare to the fixed stronger baseline?",
-            "answer": (
-                f"Saved ${cost_saved:.4f} vs fixed baseline (${actual_cost:.4f} vs ${baseline_cost:.4f})."
-                if cost_saved >= 0
-                else f"Spent ${abs(cost_saved):.4f} extra for higher assurance/verification (${actual_cost:.4f} vs ${baseline_cost:.4f})."
-            ),
+            "answer": cost_answer,
         },
     ]
 
@@ -442,7 +501,7 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
         "task_type": task_type,
         "recorded_run": {
             "source": "recorded_execution",
-            "route": receipt.route if receipt else [],
+            "route": executed_components,
             "elapsed_ms": actual_ms,
             "cost_usd": actual_cost,
             "cost_basis": str(getattr(receipt.cost_basis, "value", receipt.cost_basis)) if receipt else "unavailable",
@@ -462,7 +521,7 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
                 "cost_usd": baseline_cost,
                 "cost_basis": str(getattr(baseline_res["cost_basis"], "value", baseline_res["cost_basis"])),
                 "evidence_support": baseline_evidence,
-                "output": baseline_res["output"],
+                "output": baseline_res["output"] or baseline_res.get("error"),
             },
             "fast_only": {
                 "source": "experimental_rerun",
@@ -552,4 +611,23 @@ async def evaluate_optimizer(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500, detail=f"Policy evaluation failed: {redact_secrets(str(exc))}"
+        ) from exc
+
+
+@router.post("/api/optimizer/rollback", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
+async def rollback_optimizer(
+    target_policy_id: str | None = None,
+    reason: str = "manual_rollback",
+) -> Dict[str, Any]:
+    """Restore a prior validated routing policy and record rollback traceability."""
+    try:
+        from api.app.optimizer import PolicyOptimizer
+
+        optimizer = PolicyOptimizer()
+        return optimizer.rollback(target_policy_id=target_policy_id, reason=reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500, detail=f"Policy rollback failed: {redact_secrets(str(exc))}"
         ) from exc

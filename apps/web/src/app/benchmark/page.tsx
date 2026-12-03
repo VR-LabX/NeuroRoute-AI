@@ -1,14 +1,21 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
-import { useRouter } from "next/navigation";
 import {
   runEvals,
   getLatestEvals,
   getComponents,
   getLatestPolicyEval,
   evaluatePolicy,
+  rollbackPolicy,
 } from "@/lib/api";
+import type {
+  BenchmarkCaseComparison,
+  BenchmarkMetricsSummary,
+  BenchmarkReportData,
+  ComponentInfo,
+  PolicyEvalResponse,
+} from "@/types";
 import { componentLabel } from "@/lib/utils";
 import { buildBenchmarkComparisonSummary } from "@/lib/presentation";
 import Navbar from "@/components/Navbar";
@@ -19,37 +26,11 @@ import {
   Clock,
   CheckCircle,
   BarChart as BarChartIcon,
-  ArrowLeft,
   AlertTriangle,
   Info,
 } from "lucide-react";
 
-interface BenchmarkMetrics {
-  total_cases?: number;
-  correct_count?: number;
-  incorrect_count?: number;
-  missing_correctness_count?: number;
-  accuracy?: number | null;
-  abstention_rate?: number | null;
-  escalation_rate?: number | null;
-  failure_rate?: number | null;
-  verification_pass_rate?: number | null;
-  p50_latency_ms?: number | null;
-  p95_latency_ms?: number | null;
-  mean_latency_ms?: number | null;
-  mean_cost_usd?: number | null;
-  mean_model_calls?: number | null;
-  total_tool_executions?: number | null;
-  mean_tool_executions?: number | null;
-  cost_basis_distribution?: Record<string, number>;
-  evidence_support_rate?: number | null;
-  budget_violation_count?: number | null;
-  mock_case_count?: number;
-  live_case_count?: number;
-  deterministic_case_count?: number;
-  mean_confidence_correct?: number | null;
-  mean_confidence_incorrect?: number | null;
-}
+type BenchmarkMetrics = BenchmarkMetricsSummary;
 
 function nullableDelta(
   a: number | null | undefined,
@@ -66,14 +47,14 @@ function formatOptionalCaseCost(cost: number | null | undefined, basis?: string)
 }
 
 export default function BenchmarkPage() {
-  const router = useRouter();
   const [loading, setLoading] = useState(false);
-  const [report, setReport] = useState<any>(null);
+  const [report, setReport] = useState<BenchmarkReportData | null>(null);
   const [error, setError] = useState("");
-  const [components, setComponents] = useState<any[]>([]);
-  const [policyReport, setPolicyReport] = useState<any>(null);
+  const [components, setComponents] = useState<ComponentInfo[]>([]);
+  const [policyReport, setPolicyReport] = useState<PolicyEvalResponse | null>(null);
   const [policyLoading, setPolicyLoading] = useState(false);
   const [policyError, setPolicyError] = useState("");
+  const [policyMessage, setPolicyMessage] = useState("");
 
   useEffect(() => {
     getLatestEvals()
@@ -94,11 +75,38 @@ export default function BenchmarkPage() {
   const runPolicyEvaluation = useCallback(async (promote = false) => {
     setPolicyLoading(true);
     setPolicyError("");
+    setPolicyMessage("");
     try {
       const data = await evaluatePolicy(promote);
       setPolicyReport({ ...data, available: true });
+      if (promote && data.promoted) {
+        setPolicyMessage(`Promoted policy to ${data.active_policy_after ?? data.active_policy_id}.`);
+      } else if (promote && !data.promoted) {
+        setPolicyMessage("Promotion blocked by held-out gates; active policy unchanged.");
+      } else {
+        setPolicyMessage("Held-out dry-run completed (read-only).");
+      }
     } catch (err) {
       setPolicyError(err instanceof Error ? err.message : "Policy evaluation failed");
+    } finally {
+      setPolicyLoading(false);
+    }
+  }, []);
+
+  const runPolicyRollback = useCallback(async () => {
+    setPolicyLoading(true);
+    setPolicyError("");
+    setPolicyMessage("");
+    try {
+      const data = await rollbackPolicy();
+      setPolicyReport((prev) => ({ ...(prev ?? {}), ...data, available: true }));
+      setPolicyMessage(
+        data.rolled_back
+          ? `Rolled back active policy to ${data.active_policy_id}.`
+          : `Policy remains ${data.active_policy_id} (no previous policy to roll back to).`
+      );
+    } catch (err) {
+      setPolicyError(err instanceof Error ? err.message : "Policy rollback failed");
     } finally {
       setPolicyLoading(false);
     }
@@ -158,7 +166,8 @@ export default function BenchmarkPage() {
   const b: BenchmarkMetrics = report.baseline_summary ?? report.baseline ?? {};
   const a: BenchmarkMetrics = report.adaptive_summary ?? report.adaptive ?? {};
   const c = report.comparison ?? {};
-  const cases: any[] = report.cases ?? [];
+  const cases: BenchmarkCaseComparison[] = report.cases ?? [];
+  const categoryBreakdown = report.category_breakdown ?? {};
   const summary = buildBenchmarkComparisonSummary(report);
 
   return (
@@ -355,24 +364,24 @@ export default function BenchmarkPage() {
         </div>
 
         {/* Live vs Mock Cost & Quality Separation */}
-        {((a as any).live_summary || (a as any).mock_summary || (a as any).deterministic_summary) && (
+        {(a.live_summary || a.mock_summary || a.deterministic_summary) && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
             {[
               {
                 title: "Live Inference Subset",
-                bucket: (a as any).live_summary,
+                bucket: a.live_summary,
                 costNote: "provider metered / configured",
                 zeroCostFallback: false,
               },
               {
                 title: "Deterministic Tools Subset (0 LLM)",
-                bucket: (a as any).deterministic_summary,
+                bucket: a.deterministic_summary,
                 costNote: "zero LLM cost",
                 zeroCostFallback: true,
               },
               {
                 title: "Mock / Simulated Subset",
-                bucket: (a as any).mock_summary,
+                bucket: a.mock_summary,
                 costNote: "estimated simulation only — not provider billing",
                 zeroCostFallback: false,
               },
@@ -382,7 +391,7 @@ export default function BenchmarkPage() {
                   <h4 className="font-bold text-zinc-700 uppercase text-[10px] tracking-wider">{title}</h4>
                   <span className="font-mono text-[11px] text-zinc-500">n={bucket?.count ?? 0}</span>
                 </div>
-                {bucket && bucket.count > 0 ? (
+                {bucket && (bucket.count ?? 0) > 0 ? (
                   <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-zinc-900">
                     <div>
                       <span className="text-[10px] text-zinc-500 block">Accuracy</span>
@@ -458,6 +467,53 @@ export default function BenchmarkPage() {
             data={a}
           />
         </div>
+
+        {/* Category Breakdown Table */}
+        {Object.keys(categoryBreakdown).length > 0 && (
+          <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden shadow-2xs">
+            <div className="px-5 py-3.5 border-b border-zinc-200">
+              <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
+                Category-Level Breakdown
+              </h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-zinc-50 text-zinc-500 uppercase text-[10px]">
+                  <tr>
+                    <th className="px-4 py-2.5">Category</th>
+                    <th className="px-4 py-2.5 text-right">n</th>
+                    <th className="px-4 py-2.5 text-right">Baseline Acc</th>
+                    <th className="px-4 py-2.5 text-right">Adaptive Acc</th>
+                    <th className="px-4 py-2.5 text-right">Baseline Mean Cost</th>
+                    <th className="px-4 py-2.5 text-right">Adaptive Mean Cost</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-200">
+                  {Object.entries(categoryBreakdown).map(([cat, stats]) => (
+                    <tr key={cat} className="hover:bg-zinc-50">
+                      <td className="px-4 py-2.5 font-medium capitalize text-zinc-900">
+                        {cat.replace(/_/g, " ")}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-right text-zinc-600">{stats.count}</td>
+                      <td className="px-4 py-2.5 font-mono text-right text-zinc-800">
+                        {stats.baseline_accuracy != null ? `${(stats.baseline_accuracy * 100).toFixed(1)}%` : "N/A"}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-right font-semibold text-emerald-700">
+                        {stats.adaptive_accuracy != null ? `${(stats.adaptive_accuracy * 100).toFixed(1)}%` : "N/A"}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-right text-zinc-700">
+                        {formatOptionalCaseCost(stats.baseline_mean_cost_usd)}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-right text-zinc-900">
+                        {formatOptionalCaseCost(stats.adaptive_mean_cost_usd)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {/* Per-Case Breakdown Table */}
         {cases.length > 0 && (
@@ -587,10 +643,23 @@ export default function BenchmarkPage() {
                 disabled={policyLoading}
                 className="px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-950 text-white hover:bg-zinc-800 disabled:opacity-50"
               >
-                Evaluate & Promote (If Gates Pass)
+                Evaluate &amp; Promote (If Gates Pass)
+              </button>
+              <button
+                onClick={runPolicyRollback}
+                disabled={policyLoading || (!policyReport?.previous_policy_id && (policyReport?.active_policy_after ?? policyReport?.active_policy_id ?? "v1_incumbent") === "v1_incumbent")}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white text-zinc-800 border border-zinc-200 hover:bg-zinc-100 disabled:opacity-40"
+              >
+                Rollback Policy
               </button>
             </div>
           </div>
+
+          {policyMessage && (
+            <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+              {policyMessage}
+            </div>
+          )}
 
           {policyError && (
             <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
@@ -827,6 +896,22 @@ function PipelineTable({
           <tr>
             <td className="text-zinc-600 py-1.5">Accuracy</td>
             <td className="text-zinc-950 font-mono text-right">{fmtPct(data.accuracy)}</td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Non-Simulated Accuracy</td>
+            <td className="text-zinc-950 font-mono text-right">{fmtPct(data.non_simulated_accuracy)}</td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Arithmetic Strict / Prose Equiv</td>
+            <td className="text-zinc-950 font-mono text-right">
+              {fmtPct(data.arithmetic_strict_accuracy)} / {fmtPct(data.arithmetic_semantic_accuracy)}
+            </td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Simulated Plumbing Cases</td>
+            <td className="text-zinc-950 font-mono text-right">
+              {data.simulated_plumbing_count ?? 0}
+            </td>
           </tr>
           <tr>
             <td className="text-zinc-600 py-1.5">Evidence Support</td>

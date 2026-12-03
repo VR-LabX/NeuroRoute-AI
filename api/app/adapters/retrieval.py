@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict
 
 from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
+from api.app.retrieval.evidence_gate import assess_evidence_quality
 from api.app.retrieval.keyword import default_retriever
 from packages.shared_schemas.schemas import NodeResult, ResearchEvidenceContract
 
@@ -99,17 +100,51 @@ class RetrievalAdapter(ModelAdapter):
             passages = list(result.get("passages", []))
             sources = list(result.get("sources", []))
 
+        raw_passages = list(passages)
+        raw_sources = list(sources)
+        assessment = assess_evidence_quality(
+            query=query,
+            passages=raw_passages,
+            sources=raw_sources,
+            target_entities=request.get("target_entities"),
+            required_dimensions=request.get("required_dimensions"),
+            freshness_needed=bool(request.get("freshness_needed", False)),
+            uploaded_docs=uploaded_docs,
+        )
+        quality = assessment["quality"]
+        passages = list(assessment["relevant_passages"])
+        sources = list(assessment["relevant_sources"])
+
         if passages:
             parts = [f"[{p['source_title']}] {p['snippet']}" for p in passages]
+            if assessment["conflicts"]:
+                parts.append(
+                    "CONFLICTING EVIDENCE DETECTED: "
+                    + "; ".join(c["detail"] for c in assessment["conflicts"])
+                )
+            if assessment["missing_dimensions"]:
+                parts.append(
+                    "MISSING DIMENSIONS IN RETRIEVED EVIDENCE: "
+                    + ", ".join(assessment["missing_dimensions"])
+                )
             output = "\n\n".join(parts)
+        elif quality == "irrelevant":
+            output = (
+                "Retrieved passages were rejected because they are irrelevant to the target entities "
+                f"({', '.join(assessment['missing_entities'][:5])}); no supporting evidence found."
+            )
         else:
             output = "No relevant passages found."
 
-        coverage = "sufficient" if len(passages) >= 2 or (uploaded_docs and passages) else ("partial" if len(passages) == 1 else "empty")
+        contract_coverage = (
+            "sufficient"
+            if quality == "sufficient"
+            else ("empty" if quality in ("empty", "irrelevant") else "partial")
+        )
         findings = ResearchEvidenceContract(
             passages=passages,
             sources=sources,
-            coverage=coverage,  # type: ignore[arg-type]
+            coverage=contract_coverage,  # type: ignore[arg-type]
             live_web_search_executed=False,
             collection=collection,
         )
@@ -129,7 +164,21 @@ class RetrievalAdapter(ModelAdapter):
                 "passages": passages,
                 "sources": sources,
                 "passages_retrieved": len(passages),
-                "research_coverage": coverage,
+                "research_coverage": quality,
+                "evidence_quality": quality,
+                "evidence_assessment": {
+                    "quality": quality,
+                    "matched_entities": assessment["matched_entities"],
+                    "missing_entities": assessment["missing_entities"],
+                    "covered_dimensions": assessment["covered_dimensions"],
+                    "missing_dimensions": assessment["missing_dimensions"],
+                    "conflicts": assessment["conflicts"],
+                    "freshness_stale": assessment["freshness_stale"],
+                    "freshness_notes": assessment["freshness_notes"],
+                    "rejected_source_ids": [
+                        s.get("source_id") for s in assessment["rejected_sources"] if isinstance(s, dict)
+                    ],
+                },
                 "live_web_search_executed": False,
                 "research_findings": findings.model_dump(),
             },

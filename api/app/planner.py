@@ -44,10 +44,11 @@ def plan_run(
     store_run_media(run_id, media_payloads)
 
     effective_mode = request.mode
+    active_policy_id = "v1_incumbent"
     if not bypass_active_policy:
         from api.app.optimizer import resolve_active_policy_mode
 
-        effective_mode, _ = resolve_active_policy_mode(
+        effective_mode, active_policy_id = resolve_active_policy_mode(
             request.query,
             request.mode,
             sanitized_files,
@@ -61,6 +62,8 @@ def plan_run(
         max_cost_usd=request.max_cost_usd,
         latency_target_ms=request.latency_target_ms,
         allowed_tools=request.allowed_tools,
+        max_model_calls=request.max_model_calls,
+        max_tokens=request.max_tokens,
     )
 
     if not analysis.feasible:
@@ -168,6 +171,9 @@ def plan_run(
                 input={
                     "query": request.query,
                     "uploaded_docs": extracted_docs,
+                    "target_entities": analysis.target_entities,
+                    "required_dimensions": analysis.required_dimensions,
+                    "freshness_needed": analysis.freshness_needed,
                 },
                 depends_on=[],
                 timeout_ms=8000,
@@ -205,6 +211,9 @@ def plan_run(
                     "task_type": task_type,
                     "evidence_required": analysis.evidence_required,
                     "clarification_needed": analysis.clarification_needed,
+                    "target_entities": analysis.target_entities,
+                    "required_dimensions": analysis.required_dimensions,
+                    "is_comparison": analysis.is_comparison,
                 },
                 depends_on=list(parallel_deps),
                 timeout_ms=10000,
@@ -237,6 +246,10 @@ def plan_run(
                     "risk": risk,
                     "task_type": task_type,
                     "evidence_required": analysis.evidence_required,
+                    "target_entities": analysis.target_entities,
+                    "required_dimensions": analysis.required_dimensions,
+                    "is_comparison": analysis.is_comparison,
+                    "freshness_needed": analysis.freshness_needed,
                     "sources": [],
                 },
                 depends_on=v_deps,
@@ -282,7 +295,15 @@ def plan_run(
             "freshness_needed": analysis.freshness_needed,
             "ambiguity": analysis.ambiguity,
             "clarification_needed": analysis.clarification_needed,
+            "is_comparison": analysis.is_comparison,
+            "target_entities": analysis.target_entities,
+            "required_dimensions": analysis.required_dimensions,
+            "deliverable_type": analysis.deliverable_type,
             "suggested_mode": analysis.suggested_mode,
+            "required_capabilities": analysis.required_capabilities,
+            "budget_summary": analysis.budget_summary,
+            "provider_fallback": analysis.provider_fallback,
+            "active_policy_id": active_policy_id,
             "components": analysis.components,
             "estimated_cost_usd": analysis.estimated_cost_usd,
             "estimated_latency_ms": analysis.estimated_latency_ms,
@@ -292,6 +313,8 @@ def plan_run(
             "risk_separate_from_complexity": analysis.risk_separate_from_complexity,
             "distinct_stronger_available": analysis.distinct_stronger_available,
         },
+        "planned_route": list(route),
+        "active_policy_id": active_policy_id,
         "node_reasons": node_reasons,
         "task_type": task_type,
         "complexity": complexity,

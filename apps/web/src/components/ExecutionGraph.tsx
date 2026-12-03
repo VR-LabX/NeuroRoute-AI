@@ -11,11 +11,13 @@ import {
   useReactFlow,
   useNodesInitialized,
   type Node,
+  type NodeProps,
+  type NodeTypes,
   type Edge,
   MarkerType,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { useEffect, useMemo, useState, useCallback } from "react";
+import { useEffect, useMemo, useState, useCallback, useSyncExternalStore } from "react";
 import {
   Calculator,
   CheckCircle2,
@@ -39,19 +41,28 @@ interface ExecutionGraphProps {
   onSelectNode?: (nodeId: string) => void;
 }
 
+function subscribeReducedMotion(callback: () => void): () => void {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return () => {};
+  }
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  mq.addEventListener?.("change", callback);
+  return () => mq.removeEventListener?.("change", callback);
+}
+
+function getReducedMotionSnapshot(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function usePrefersReducedMotion(): boolean {
-  const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-      return;
-    }
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    setReduced(mq.matches);
-    const handler = (event: MediaQueryListEvent) => setReduced(event.matches);
-    mq.addEventListener?.("change", handler);
-    return () => mq.removeEventListener?.("change", handler);
-  }, []);
-  return reduced;
+  return useSyncExternalStore(
+    subscribeReducedMotion,
+    getReducedMotionSnapshot,
+    () => false
+  );
 }
 
 function roleDisplayLabel(role: string): string {
@@ -127,13 +138,15 @@ function ComponentVectorIcon({
   }
 }
 
-interface ExecutionNodeData {
+type ExecutionNodeData = {
   node: PositionedGraphNode;
   selected: boolean;
   reducedMotion: boolean;
-}
+};
 
-function ExecutionNode({ data }: { data: ExecutionNodeData }) {
+function ExecutionNode({
+  data,
+}: NodeProps<Node<ExecutionNodeData, "execution">>) {
   const { node, selected, reducedMotion } = data;
   const {
     label,
@@ -345,7 +358,7 @@ function ExecutionNode({ data }: { data: ExecutionNodeData }) {
   );
 }
 
-const NODE_TYPES = { execution: ExecutionNode as any };
+const NODE_TYPES: NodeTypes = { execution: ExecutionNode };
 
 function GraphViewportController({
   layoutKey,
@@ -568,22 +581,38 @@ function ExecutionGraphInner({
           })()}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 text-[10px] text-zinc-600 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-zinc-600 shrink-0">
           <span className="inline-flex items-center gap-1.5">
             <span className="w-4 h-0 border-t-2 border-emerald-600" />
             DAG dependency
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="w-4 h-0 border-t-2 border-dashed border-zinc-400" />
-            Lifecycle transition
+            Lifecycle
           </span>
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-emerald-500" />
+            Completed
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-zinc-900" />
+            Running
+          </span>
+          <span className="inline-flex items-center gap-1">
             <span className="w-2.5 h-2 rounded-xs border border-dashed border-zinc-400 bg-zinc-50" />
-            Stage (0 calls)
+            Planned
           </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2 rounded-xs border border-emerald-400 bg-white" />
-            Executed
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-rose-600" />
+            Failed
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-amber-500" />
+            Skipped/Retry
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-zinc-400" />
+            Cancelled
           </span>
           {layout.nodes.some((n) => n.isEscalated) && (
             <span className="inline-flex items-center gap-1.5 text-amber-800 font-medium">

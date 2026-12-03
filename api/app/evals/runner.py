@@ -31,9 +31,13 @@ from api.app.evals.report import generate_report
 class BenchmarkRunner:
     """Runs baseline and adaptive pipelines on the same dataset."""
 
-    def __init__(self, api_base: str = "http://localhost:8000") -> None:
+    def __init__(
+        self,
+        api_base: str = "http://localhost:8000",
+        prefer_live: bool | None = None,
+    ) -> None:
         self.api_base = api_base
-        self.baseline = FixedBaselinePipeline()
+        self.baseline = FixedBaselinePipeline(prefer_live=prefer_live)
         self.adaptive = AdaptivePipelineRunner(api_base=api_base)
 
     async def run_case(self, case) -> dict[str, Any]:
@@ -57,8 +61,9 @@ class BenchmarkRunner:
                 "execution_mode": "failed",
                 "status": "failed",
             }
+        case_aliases = getattr(case, "expected_aliases", None)
         baseline_metrics = compute_case_result(
-            case.category, case.expected_answer, baseline_output
+            case.category, case.expected_answer, baseline_output, expected_aliases=case_aliases
         )
 
         try:
@@ -82,7 +87,7 @@ class BenchmarkRunner:
                 "status": "failed",
             }
         adaptive_metrics = compute_case_result(
-            case.category, case.expected_answer, adaptive_output
+            case.category, case.expected_answer, adaptive_output, expected_aliases=case_aliases
         )
 
         return {
@@ -96,7 +101,11 @@ class BenchmarkRunner:
             "adaptive": {**adaptive_output, **adaptive_metrics, "case_id": case.case_id},
         }
 
-    async def run_dataset(self, dataset_path: str = DEFAULT_DATASET_PATH) -> dict[str, Any]:
+    async def run_dataset(
+        self,
+        dataset_path: str = DEFAULT_DATASET_PATH,
+        output_dir: str | None = None,
+    ) -> dict[str, Any]:
         """Run the full benchmark on a dataset."""
         dataset = EvalDataset(dataset_path)
 
@@ -171,7 +180,7 @@ class BenchmarkRunner:
             dataset_version=dataset.version or "unknown",
             baseline_results=baseline_results,
             adaptive_results=adaptive_results,
-            output_dir=DEFAULT_REPORTS_DIR,
+            output_dir=output_dir or DEFAULT_REPORTS_DIR,
             case_comparisons=case_comparisons,
             policy_version=f"{active_pid} ({policy_ver})",
             baseline_version=BASELINE_VERSION,

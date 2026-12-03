@@ -40,21 +40,39 @@ class BudgetController:
     def total_tokens_used(self) -> int:
         return self.prompt_tokens_used + self.completion_tokens_used
 
+    def check_with_reserved(
+        self,
+        component_type: str,
+        elapsed_ms: int,
+        *,
+        in_flight_model_calls: int = 0,
+        in_flight_cost_usd: float = 0.0,
+    ) -> Optional[str]:
+        """Return a violation reason considering both recorded and in-flight usage."""
+        if elapsed_ms >= self.timeout_ms:
+            return f"global timeout reached ({elapsed_ms}ms >= {self.timeout_ms}ms)"
+        projected_cost = self.cost_used_usd + in_flight_cost_usd
+        if projected_cost >= self.max_cost_usd and self.max_cost_usd > 0:
+            return f"cost budget reached (${projected_cost:.4f} >= ${self.max_cost_usd:.4f})"
+        if (
+            component_type == "model"
+            and (self.model_calls_used + in_flight_model_calls) >= self.max_model_calls
+        ):
+            return (
+                f"max_model_calls reached ({self.model_calls_used + in_flight_model_calls} "
+                f">= {self.max_model_calls})"
+            )
+        if self.max_tokens is not None and self.total_tokens_used >= self.max_tokens:
+            return f"max_tokens reached ({self.total_tokens_used} >= {self.max_tokens})"
+        return None
+
     def check_before_node(
         self,
         component_type: str,
         elapsed_ms: int,
     ) -> Optional[str]:
         """Return a violation reason if executing the next node would breach hard limits."""
-        if elapsed_ms >= self.timeout_ms:
-            return f"global timeout reached ({elapsed_ms}ms >= {self.timeout_ms}ms)"
-        if self.cost_used_usd >= self.max_cost_usd and self.max_cost_usd > 0:
-            return f"cost budget reached (${self.cost_used_usd:.4f} >= ${self.max_cost_usd:.4f})"
-        if component_type == "model" and self.model_calls_used >= self.max_model_calls:
-            return f"max_model_calls reached ({self.model_calls_used} >= {self.max_model_calls})"
-        if self.max_tokens is not None and self.total_tokens_used >= self.max_tokens:
-            return f"max_tokens reached ({self.total_tokens_used} >= {self.max_tokens})"
-        return None
+        return self.check_with_reserved(component_type, elapsed_ms)
 
     def record(self, component_type: str, result: NodeResult) -> None:
         """Record resource consumption from a completed node."""

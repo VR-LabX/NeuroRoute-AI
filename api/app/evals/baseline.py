@@ -40,11 +40,19 @@ class FixedBaselinePipeline:
     @staticmethod
     def _resolve_adapter(prefer_live: bool):
         if prefer_live and not os.environ.get("PYTEST_CURRENT_TEST"):
-            if os.environ.get("USE_LIVE_GEMINI", "").lower() in ("1", "true", "yes"):
+            from api.app.config import get_settings
+
+            cfg = get_settings()
+            if cfg.use_live_gemini:
                 g = adapter_registry.get("gemini-model")
+                if g is None:
+                    from api.app.adapters.gemini import GeminiAdapter
+
+                    GeminiAdapter(name="gemini-model-light", tier="lightweight")
+                    g = GeminiAdapter(name="gemini-model", tier="stronger")
                 if g and g.health_check():
                     return g
-            if os.environ.get("USE_LIVE_HF", "").lower() in ("1", "true", "yes"):
+            if cfg.use_live_hf:
                 hf = adapter_registry.get("hf-model")
                 if hf and hf.health_check():
                     return hf

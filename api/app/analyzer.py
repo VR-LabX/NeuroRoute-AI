@@ -18,6 +18,10 @@ Outputs:
 import re
 from typing import Any, Dict, List, Literal, Optional
 
+from api.app.retrieval.evidence_gate import (
+    extract_required_dimensions,
+    extract_target_entities,
+)
 from api.app.tools.calculator import CalculatorError, evaluate as eval_arithmetic
 
 TaskType = Literal["arithmetic", "technical_diagnosis", "document_qa", "current_facts", "general", "unknown"]
@@ -28,7 +32,7 @@ Modality = Literal["text", "vision", "audio"]
 
 _ARITHMETIC_RE = re.compile(r"^[\d\s\+\-\*\/\%\*\*\(\)\.]+$")
 _NL_ARITH_PREFIX_RE = re.compile(
-    r"^(?:what\s+is|calculate|compute|evaluate|solve|find(?:\s+the\s+value\s+of)?)\s+(.+?)[\?\.\s]*$",
+    r"^(?:what\s+is|what's|how\s+much\s+is|calculate|compute|evaluate|solve|find(?:\s+the\s+value\s+of)?)\s+(.+?)(?:\s*=)?[\?\.\s]*$",
     re.IGNORECASE,
 )
 _DIAGNOSIS_HINTS = re.compile(
@@ -36,7 +40,17 @@ _DIAGNOSIS_HINTS = re.compile(
     re.IGNORECASE,
 )
 _DOCUMENT_HINTS = re.compile(
-    r"\b(pdf|document|file|upload|attachment|page|chapter|section)\b", re.IGNORECASE
+    r"\b(pdf|document|file|upload|attachment|page|chapter|section|runbook|release note|knowledge base|according to the|cite sources?)\b",
+    re.IGNORECASE,
+)
+_COMPLEXITY_SIGNAL_RE = re.compile(
+    r"\b(compare|contrast|trade[\s-]?offs?|architecture|design|step[\s-]?by[\s-]?step|pros and cons|versus|vs\.?|analyze|implications|fault[\s-]?toleran\w*|failover|strategy)\b",
+    re.IGNORECASE,
+)
+_DEICTIC_PRONOUN_RE = re.compile(r"\b(it|this|that|they|them|those|these)\b", re.IGNORECASE)
+_CONCRETE_TOPIC_RE = re.compile(
+    r"\b(database|postgres\w*|redis|sql|api|server|docker|kubernetes|network|http|tcp|cache|memory|cpu|python|react|nextjs|gemini|model|neuroroute|quantum|neuroscience|neuron\w*|synapse\w*|ai|llm)\b",
+    re.IGNORECASE,
 )
 _CURRENT_FACTS_HINTS = re.compile(
     r"\b(today|now|current|latest|breaking news|weather forecast|stock price|"
@@ -57,15 +71,29 @@ HIGH_RISK_TERMS = [
 ]
 
 
+def is_evidence_required(value: Any, task_type: str = "general") -> bool:
+    """Interpret string/bool evidence_required levels without bool('low') truthiness bugs."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("high", "moderate", "true", "yes", "1"):
+            return True
+        if norm in ("low", "none", "false", "no", "0", ""):
+            return False
+    return task_type in ("document_qa", "current_facts", "technical_diagnosis")
+
+
 def extract_arithmetic_expression(query: str) -> Optional[str]:
     """Extract and validate an arithmetic expression from raw or natural-language queries."""
     stripped = query.strip()
     if not stripped:
         return None
+    stripped_eq = re.sub(r"\s*=\s*\??$", "", stripped).strip()
 
     candidate: Optional[str] = None
-    if _ARITHMETIC_RE.match(stripped) and any(ch in stripped for ch in "+-*/%"):
-        candidate = stripped
+    if _ARITHMETIC_RE.match(stripped_eq) and any(ch in stripped_eq for ch in "+-*/%"):
+        candidate = stripped_eq
     else:
         match = _NL_ARITH_PREFIX_RE.match(stripped)
         if match:
@@ -98,14 +126,51 @@ class RequestAnalyzer:
 
         extracted_expr = extract_arithmetic_expression(q)
         task_type = self._classify_task_type(q, files, extracted_expr)
+        is_comparison = bool(
+            task_type != "arithmetic"
+            and re.search(
+                r"\b(compare|versus|vs\.?|difference\s+between|trade[\s-]?offs?\s+between)\b",
+                q,
+                re.IGNORECASE,
+            )
+        )
+        target_entities = extract_target_entities(q) if task_type != "arithmetic" else []
+        required_dimensions = (
+            extract_required_dimensions(q, is_comparison=is_comparison)
+            if task_type != "arithmetic"
+            else []
+        )
         complexity = self._estimate_complexity(task_type, q, files)
         risk = self._estimate_risk(task_type, q)
-        evidence_required = self._estimate_evidence_required(task_type, risk)
+        evidence_required = self._estimate_evidence_required(
+            task_type, risk, is_comparison=is_comparison, required_dimensions=required_dimensions
+        )
         modalities = self._detect_modalities(q, files)
         freshness_needed = bool(_CURRENT_FACTS_HINTS.search(q))
-        ambiguity = self._estimate_ambiguity(q, task_type)
-        clarification_needed = ambiguity == "high" and len(q.split()) <= 10 and task_type == "general" and not files
+        ambiguity = self._estimate_ambiguity(q, task_type, files)
+        clarification_needed = (
+            ambiguity == "high"
+            and len(q.split()) <= 10
+            and task_type == "general"
+            and not files
+        )
         suggested_mode = self._suggest_mode(mode, complexity, risk, ambiguity)
+        required_capabilities = self._derive_required_capabilities(
+            task_type=task_type,
+            complexity=complexity,
+            risk=risk,
+            modalities=modalities,
+            mode=suggested_mode,
+            clarification_needed=clarification_needed,
+        )
+        if clarification_needed:
+            deliverable_type = "clarification"
+        elif task_type == "arithmetic":
+            deliverable_type = "numeric_result"
+        elif is_comparison:
+            deliverable_type = "comparison"
+        else:
+            deliverable_type = task_type
 
         return {
             "task_type": task_type,
@@ -117,7 +182,12 @@ class RequestAnalyzer:
             "ambiguity": ambiguity,
             "clarification_needed": clarification_needed,
             "suggested_mode": suggested_mode,
+            "required_capabilities": required_capabilities,
             "extracted_expression": extracted_expr,
+            "is_comparison": is_comparison,
+            "target_entities": target_entities,
+            "required_dimensions": required_dimensions,
+            "deliverable_type": deliverable_type,
             "risk_separate_from_complexity": True,
         }
 
@@ -150,14 +220,30 @@ class RequestAnalyzer:
     ) -> Complexity:
         if task_type == "arithmetic":
             return "low"
+        signals = len(_COMPLEXITY_SIGNAL_RE.findall(query))
+        q_marks = query.count("?")
+        multi_clause = q_marks >= 2 or ";" in query or "\n" in query.strip()
         if task_type in ("technical_diagnosis", "document_qa", "current_facts") or len(files) > 0:
-            return "moderate" if len(query) <= 220 else "high"
-        if len(query) > 200:
+            if len(query) > 220 or len(files) > 3 or (signals >= 2 and len(query) >= 70):
+                return "high"
+            return "moderate"
+        if len(query) > 200 or (signals >= 2 and len(query) >= 60) or (multi_clause and len(query) >= 45):
             return "high"
+        if signals >= 1 and len(query) >= 55:
+            return "moderate"
         return "low"
 
-    def _estimate_evidence_required(self, task_type: TaskType, risk: Risk) -> str:
+    def _estimate_evidence_required(
+        self,
+        task_type: TaskType,
+        risk: Risk,
+        *,
+        is_comparison: bool = False,
+        required_dimensions: Optional[List[str]] = None,
+    ) -> str:
         if task_type in ("technical_diagnosis", "document_qa", "current_facts"):
+            return "high" if risk == "high" else "moderate"
+        if is_comparison and len(required_dimensions or []) >= 2:
             return "high" if risk == "high" else "moderate"
         if risk == "high":
             return "high"
@@ -166,7 +252,7 @@ class RequestAnalyzer:
     def _estimate_risk(self, task_type: TaskType, query: str) -> Risk:
         """Risk is independent of complexity. A simple question can be high-risk."""
         q_lower = query.lower()
-        if any(term in q_lower for term in HIGH_RISK_TERMS):
+        if any(re.search(rf"\b{re.escape(term)}\b", q_lower) for term in HIGH_RISK_TERMS):
             return "high"
         if task_type in ("technical_diagnosis", "current_facts", "document_qa"):
             return "moderate"
@@ -188,16 +274,58 @@ class RequestAnalyzer:
             modalities.append("audio")
         return modalities
 
-    def _estimate_ambiguity(self, query: str, task_type: TaskType) -> Ambiguity:
+    def _estimate_ambiguity(
+        self, query: str, task_type: TaskType, files: Optional[List[Dict[str, Any]]] = None
+    ) -> Ambiguity:
         if task_type == "arithmetic":
             return "low"
         q = query.strip()
-        if len(q) < 10:
-            return "moderate"
+        words = q.split()
         ambiguous_terms = ["maybe", "perhaps", "unclear", "not sure", "vague", "it depends"]
         if any(t in q.lower() for t in ambiguous_terms):
             return "high"
+        if (
+            task_type == "general"
+            and not files
+            and len(words) <= 5
+            and _DEICTIC_PRONOUN_RE.search(q)
+            and not _CONCRETE_TOPIC_RE.search(q)
+        ):
+            return "high"
+        if len(q) < 10:
+            return "moderate"
         return "low"
+
+    def _derive_required_capabilities(
+        self,
+        *,
+        task_type: TaskType,
+        complexity: Complexity,
+        risk: Risk,
+        modalities: List[Modality],
+        mode: str,
+        clarification_needed: bool,
+    ) -> List[str]:
+        if clarification_needed:
+            return ["clarification_prompting"]
+        if task_type == "arithmetic":
+            return ["deterministic_arithmetic"]
+        caps: List[str] = []
+        if "vision" in modalities or "audio" in modalities:
+            caps.append("media_inspection")
+        if task_type == "technical_diagnosis":
+            caps.extend(["parallel_log_doc_retrieval", "root_cause_synthesis"])
+        elif task_type == "document_qa":
+            caps.extend(["document_retrieval", "cited_synthesis"])
+        elif task_type == "current_facts":
+            caps.extend(["fresh_source_retrieval", "cited_synthesis"])
+        elif complexity == "high" or risk == "high" or mode == "high_assurance":
+            caps.append("stronger_reasoning")
+        else:
+            caps.append("lightweight_reasoning")
+        if risk == "high" or mode == "high_assurance" or (task_type == "technical_diagnosis" and mode != "fast"):
+            caps.append("independent_verification")
+        return caps
 
     def _suggest_mode(
         self, user_mode: str, complexity: Complexity, risk: Risk, ambiguity: Ambiguity

@@ -13,6 +13,8 @@ import os
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from api.app.adapters.base import registry as adapter_registry
+from api.app.analyzer import is_evidence_required
+from api.app.retrieval.evidence_gate import rewrite_retrieval_query
 from packages.shared_schemas.schemas import AgentRole, Node, Plan, RecoveryFeedback
 
 
@@ -50,6 +52,79 @@ class EscalationController:
         self.escalation_count = 0
         self.attempted_strategies: Set[str] = set()
         self.attempted_components: Set[str] = set()
+        self.seen_failure_signatures: Set[tuple] = set()
+
+    @staticmethod
+    def classify_failure(
+        *,
+        verif_dicts: List[Dict[str, Any]],
+        results: Dict[str, Any],
+        task_type: str,
+        evidence_required: bool,
+    ) -> tuple[str, List[str]]:
+        """Classify failure into a structured taxonomy with exact failed check/node names."""
+        failed_names: List[str] = []
+        unsupported_names: List[str] = []
+        inconclusive = False
+
+        for v in verif_dicts:
+            for c in (v.get("checks") or []):
+                cname = str(c.get("name") or "")
+                cstatus = str(c.get("status") or "")
+                cpassed = bool(c.get("passed", True))
+                if not cpassed or cstatus == "failed":
+                    failed_names.append(cname)
+                elif cstatus == "inconclusive":
+                    inconclusive = True
+                elif cstatus in ("unsupported", "insufficient_evidence"):
+                    unsupported_names.append(cname)
+
+        failed_set = set(failed_names)
+        if "evidence_relevance" in failed_set:
+            return "retrieval_irrelevant", failed_names
+        if "conflict_resolution" in failed_set:
+            return "evidence_conflict", failed_names
+        if "citation_correctness" in failed_set or "source_support" in failed_set:
+            return "citation_invalid", failed_names
+        if "request_coverage" in failed_set:
+            return "missing_required_coverage", failed_names
+        if any(x in failed_set for x in ("factual_support", "document_grounding", "evidence_sufficiency")):
+            return "unsupported_claim", failed_names
+        if "schema" in failed_set:
+            return "schema_invalid", failed_names
+
+        # Check active node failures
+        for nid, r in results.items():
+            if r.get("status") == "failed":
+                provider = r.get("provider")
+                out = r.get("output") if isinstance(r.get("output"), dict) else {}
+                if provider == "deterministic" or "passages_retrieved" in out or r.get("component_type") == "retrieval":
+                    failed_names.append(nid)
+                    return "tool_failure", failed_names
+                failed_names.append(nid)
+                return "model_failure", failed_names
+
+        # Check research coverage / insufficient evidence
+        for r in results.values():
+            out = r.get("output") if isinstance(r.get("output"), dict) else {}
+            cov = out.get("research_coverage") or out.get("evidence_quality")
+            if cov == "irrelevant":
+                return "retrieval_irrelevant", failed_names or ["evidence_relevance"]
+            if cov == "conflicting":
+                return "evidence_conflict", failed_names or ["conflict_resolution"]
+            if cov == "partial":
+                ea = out.get("evidence_assessment") if isinstance(out.get("evidence_assessment"), dict) else {}
+                if ea.get("missing_dimensions"):
+                    return "missing_required_coverage", failed_names or ["request_coverage"]
+
+        if (
+            evidence_required or task_type in ("document_qa", "current_facts", "technical_diagnosis")
+        ) and any(n in unsupported_names for n in ("document_grounding", "source_support", "evidence_relevance")):
+            return "evidence_insufficient", unsupported_names
+
+        if inconclusive:
+            return "verification_inconclusive", ["consistency"]
+        return "low_confidence", failed_names or unsupported_names
 
     def decide(
         self,
@@ -70,14 +145,24 @@ class EscalationController:
         any_failed = any(r.get("status") == "failed" for r in results.values())
         rejected_actions: List[Dict[str, str]] = []
 
-        # 1. Terminate only if confidence met, no failed nodes, AND no failed verification
-        if confidence.get("passes_threshold", False) and not any_failed and not verif_failed:
+        # 1. Terminate if confidence met (or clarification intentionally requested), no failures, no failed verification
+        deps = plan.dependencies or {}
+        clarification_mode = bool(deps.get("analysis", {}).get("clarification_needed"))
+        if (
+            (confidence.get("passes_threshold", False) or (clarification_mode and any(r.get("status") == "completed" for r in results.values())))
+            and not any_failed
+            and not verif_failed
+        ):
             return {
                 "action": "terminate",
                 "trigger": "none",
                 "selected_action": "terminate",
                 "rejected_actions": rejected_actions,
-                "reason": "confidence threshold met and verification passed with no failures",
+                "reason": (
+                    "clarification requested cleanly for ambiguous input"
+                    if clarification_mode and not confidence.get("passes_threshold", False)
+                    else "confidence threshold met and verification passed with no failures"
+                ),
                 "additional_nodes": [],
                 "superseded_node_ids": [],
                 "stop_reason": "completed",
@@ -202,14 +287,28 @@ class EscalationController:
 
         deps = plan.dependencies or {}
         query = deps.get("query", "")
+        analysis = deps.get("analysis", {}) if isinstance(deps.get("analysis"), dict) else {}
         uploaded_docs = deps.get("uploaded_docs", [])
         allowed_tools = deps.get("allowed_tools")
-        evidence_required = bool(
-            deps.get("analysis", {}).get(
-                "evidence_required",
-                task_type in ("document_qa", "current_facts", "technical_diagnosis"),
-            )
+        evidence_required = is_evidence_required(
+            analysis.get("evidence_required"),
+            task_type,
         )
+        failure_reason, failed_check_names = self.classify_failure(
+            verif_dicts=verif_dicts,
+            results=results,
+            task_type=task_type,
+            evidence_required=evidence_required,
+        )
+        failure_sig = (failure_reason, tuple(sorted(set(failed_check_names))))
+        no_progress_repeated = failure_sig in self.seen_failure_signatures
+        if no_progress_repeated:
+            rejected_actions.append(
+                {
+                    "action": "repeat_previous_recovery",
+                    "reason": f"identical failure signature '{failure_reason}' recurred with no progress; switching strategy or stopping",
+                }
+            )
         recovery_feedback = self.build_recovery_feedback(
             round_num=self.escalation_count + 1,
             trigger=trigger,
@@ -217,6 +316,7 @@ class EscalationController:
             results=results,
             confidence=confidence,
             plan=plan,
+            failure_reason=failure_reason,
         )
 
         failed_node_ids = [
@@ -262,6 +362,14 @@ class EscalationController:
             allowed_tools=allowed_tools,
             exclude_components=failed_model_components | self.attempted_components,
         )
+        fallback_model_comp = strong_comp or self._alternative_model_component(
+            plan,
+            allowed_tools=allowed_tools,
+            exclude_components=failed_model_components,
+        ) or next(
+            (n.component for n in plan.nodes if n.component_type == "model" and self._is_component_allowed(n.component, allowed_tools)),
+            None,
+        )
 
         # Strategy A: Evidence-needy request executed without retrieval -> add retrieval + strong model
         if task_type in ("document_qa", "current_facts", "technical_diagnosis") and not has_retrieval:
@@ -270,21 +378,22 @@ class EscalationController:
                     {"action": "add_retrieval", "reason": "retrieval recovery already attempted"}
                 )
             elif allowed_tools and (
-                "mock-retrieval" not in allowed_tools or not strong_comp or strong_comp not in allowed_tools
+                "mock-retrieval" not in allowed_tools or not fallback_model_comp or fallback_model_comp not in allowed_tools
             ):
                 rejected_actions.append(
-                    {"action": "add_retrieval", "reason": "required retrieval or stronger model blocked by allowed_tools"}
+                    {"action": "add_retrieval", "reason": "required retrieval or model blocked by allowed_tools"}
                 )
-            elif strong_comp:
+            elif fallback_model_comp:
                 self.escalation_count += 1
                 self.attempted_strategies.add("add_retrieval")
                 self.attempted_components.add("mock-retrieval")
-                self.attempted_components.add(strong_comp)
+                self.attempted_components.add(fallback_model_comp)
+                self.seen_failure_signatures.add(failure_sig)
                 added = self._build_retrieval_model_nodes(
                     plan,
                     query=query,
                     uploaded_docs=uploaded_docs,
-                    strong_component=strong_comp,
+                    strong_component=fallback_model_comp,
                     source_node_ids=latest_model_ids,
                     task_type=task_type,
                     evidence_required=evidence_required,
@@ -293,16 +402,88 @@ class EscalationController:
                 return {
                     "action": "escalate",
                     "trigger": trigger,
+                    "failure_reason": failure_reason,
+                    "failed_checks": failed_check_names,
                     "selected_action": "add_retrieval",
                     "rejected_actions": rejected_actions,
-                    "reason": f"{task_type} lacked retrieval provenance; adding retrieval + {strong_comp}",
+                    "reason": f"{task_type} lacked retrieval provenance; adding retrieval + {fallback_model_comp}",
                     "additional_nodes": added,
                     "superseded_node_ids": [n.node_id for n in completed_model_nodes],
                     "stop_reason": "escalation_retrieval",
                 }
 
+        # Strategy A2: Targeted retrieval recovery on irrelevant/insufficient/missing-dimension/conflicting evidence
+        if (
+            failure_reason in ("retrieval_irrelevant", "evidence_insufficient", "missing_required_coverage", "evidence_conflict")
+            and not no_progress_repeated
+            and "rewrite_and_reretrieve" not in self.attempted_strategies
+            and self._is_component_allowed("mock-retrieval", allowed_tools)
+            and fallback_model_comp
+        ):
+            target_entities = list(analysis.get("target_entities") or [])
+            req_dims = list(analysis.get("required_dimensions") or [])
+            missing_dims = []
+            missing_ents = []
+            for r in results.values():
+                out = r.get("output") if isinstance(r.get("output"), dict) else {}
+                ea = out.get("evidence_assessment") if isinstance(out.get("evidence_assessment"), dict) else {}
+                missing_dims.extend(ea.get("missing_dimensions") or [])
+                missing_ents.extend(ea.get("missing_entities") or [])
+            rewrite_strategy = (
+                "dimension_targeted"
+                if failure_reason == "missing_required_coverage" or missing_dims
+                else "entity_focused"
+            )
+            rewritten_q = rewrite_retrieval_query(
+                original_query=query,
+                target_entities=target_entities,
+                missing_entities=missing_ents,
+                missing_dimensions=missing_dims or req_dims,
+                strategy=rewrite_strategy,
+            )
+            self.escalation_count += 1
+            self.attempted_strategies.add("rewrite_and_reretrieve")
+            self.attempted_components.add(fallback_model_comp)
+            self.seen_failure_signatures.add(failure_sig)
+            added = self._build_targeted_retrieval_nodes(
+                plan,
+                original_query=query,
+                rewritten_query=rewritten_q,
+                uploaded_docs=uploaded_docs,
+                model_component=fallback_model_comp,
+                include_verifier=not allowed_tools or "verifier" in allowed_tools,
+                task_type=task_type,
+                evidence_required=evidence_required,
+                target_entities=target_entities,
+                required_dimensions=req_dims,
+                recovery_feedback=recovery_feedback,
+                source_node_ids=latest_model_ids,
+            )
+            return {
+                "action": "escalate",
+                "trigger": trigger,
+                "failure_reason": failure_reason,
+                "failed_checks": failed_check_names,
+                "selected_action": "targeted_retrieval_recovery",
+                "rejected_actions": rejected_actions,
+                "reason": (
+                    f"{failure_reason} detected ({', '.join(failed_check_names[:3])}); "
+                    f"retrying with {rewrite_strategy} query rewrite '{rewritten_q[:60]}' and clean filter"
+                ),
+                "additional_nodes": added,
+                "superseded_node_ids": [n.node_id for n in completed_model_nodes],
+                "stop_reason": "escalation_retrieval",
+            }
+        elif failure_reason in ("retrieval_irrelevant", "evidence_insufficient", "missing_required_coverage", "evidence_conflict"):
+            rejected_actions.append(
+                {
+                    "action": "targeted_retrieval_recovery",
+                    "reason": "rewritten retrieval already attempted or blocked; avoiding identical retry",
+                }
+            )
+
         # Strategy B: Initial model failed transiently -> switch to an alternative healthy model adapter
-        if not has_model:
+        if not has_model and not no_progress_repeated:
             alt_comp = self._alternative_model_component(
                 plan,
                 allowed_tools=allowed_tools,
@@ -326,6 +507,7 @@ class EscalationController:
                 self.escalation_count += 1
                 self.attempted_strategies.add("switch_model_adapter")
                 self.attempted_components.add(alt_comp)
+                self.seen_failure_signatures.add(failure_sig)
                 added = self._build_stronger_model_node(
                     plan,
                     query=query,
@@ -338,6 +520,8 @@ class EscalationController:
                 return {
                     "action": "escalate",
                     "trigger": trigger,
+                    "failure_reason": failure_reason,
+                    "failed_checks": failed_check_names,
                     "selected_action": "switch_model_adapter",
                     "rejected_actions": rejected_actions,
                     "reason": f"initial model step failed; switching to alternative adapter {alt_comp}",
@@ -354,6 +538,8 @@ class EscalationController:
             or not confidence.get("passes_threshold", False)
         )
         if has_model and needs_stronger_or_verify:
+            # Never escalate blindly to stronger LLM without passages if retrieval was already rejected as irrelevant/empty
+            retrieval_already_blocked = failure_reason == "retrieval_irrelevant" and "rewrite_and_reretrieve" in self.attempted_strategies
             already_stronger = any(
                 n.component in ("mock-model-stronger", "hf-model", "gemini-model")
                 for n in plan.nodes
@@ -369,7 +555,9 @@ class EscalationController:
                 strong_comp and self._shares_underlying_model_id(plan, results, strong_comp)
             )
             if (
-                not already_stronger
+                not no_progress_repeated
+                and not retrieval_already_blocked
+                and not already_stronger
                 and strong_comp
                 and not shares_underlying_model
                 and strong_comp not in self.attempted_components
@@ -385,6 +573,7 @@ class EscalationController:
                     self.escalation_count += 1
                     self.attempted_strategies.add("escalate_stronger_model")
                     self.attempted_components.add(strong_comp)
+                    self.seen_failure_signatures.add(failure_sig)
                     added = self._build_stronger_and_verifier_nodes(
                         plan,
                         query=query,
@@ -398,10 +587,12 @@ class EscalationController:
                     return {
                         "action": "escalate",
                         "trigger": trigger,
+                        "failure_reason": failure_reason,
+                        "failed_checks": failed_check_names,
                         "selected_action": "escalate_stronger_model",
                         "rejected_actions": rejected_actions,
                         "reason": (
-                            f"verification/confidence check triggered bounded escalation to {strong_comp}"
+                            f"{failure_reason} triggered bounded escalation to {strong_comp}"
                             + (" + verifier" if include_verifier and not already_verifier else "")
                         ),
                         "additional_nodes": added,
@@ -428,7 +619,7 @@ class EscalationController:
                         }
                     )
 
-            if not already_verifier and "add_verifier" not in self.attempted_strategies:
+            if not retrieval_already_blocked and not already_verifier and "add_verifier" not in self.attempted_strategies:
                 if not include_verifier:
                     rejected_actions.append(
                         {
@@ -439,6 +630,7 @@ class EscalationController:
                 else:
                     self.escalation_count += 1
                     self.attempted_strategies.add("add_verifier")
+                    self.seen_failure_signatures.add(failure_sig)
                     added = self._build_verification_node(
                         plan,
                         query=query,
@@ -449,6 +641,8 @@ class EscalationController:
                     return {
                         "action": "escalate",
                         "trigger": trigger,
+                        "failure_reason": failure_reason,
+                        "failed_checks": failed_check_names,
                         "selected_action": "add_verifier",
                         "rejected_actions": rejected_actions,
                         "reason": "adding independent verification node for low/inconclusive result",
@@ -468,9 +662,11 @@ class EscalationController:
         return {
             "action": "abstain",
             "trigger": trigger,
+            "failure_reason": failure_reason,
+            "failed_checks": failed_check_names,
             "selected_action": "abstain_no_safe_path",
             "rejected_actions": rejected_actions,
-            "reason": "insufficient evidence or failed verification with no safe non-duplicate recovery path remaining",
+            "reason": f"{failure_reason}: insufficient evidence or failed verification with no safe non-duplicate recovery path remaining",
             "additional_nodes": [],
             "superseded_node_ids": [],
             "stop_reason": (
@@ -489,10 +685,13 @@ class EscalationController:
         results: Dict[str, Any],
         confidence: Dict[str, Any],
         plan: Plan,
+        failure_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build structured failure/uncertainty feedback passed into a repair Solver."""
         failed_checks: List[str] = []
         unresolved_uncertainty: List[str] = []
+        if failure_reason:
+            failed_checks.append(f"failure_class={failure_reason}")
 
         for v in verif_dicts:
             for c in (v.get("checks") or []):
@@ -660,6 +859,103 @@ class EscalationController:
             idx += 1
         existing_ids.add(candidate)
         return candidate
+
+    def _build_targeted_retrieval_nodes(
+        self,
+        plan: Plan,
+        *,
+        original_query: str,
+        rewritten_query: str,
+        uploaded_docs: Optional[List[Dict[str, Any]]] = None,
+        model_component: str = "mock-model-stronger",
+        include_verifier: bool = True,
+        task_type: str = "",
+        evidence_required: bool = False,
+        target_entities: Optional[List[str]] = None,
+        required_dimensions: Optional[List[str]] = None,
+        recovery_feedback: Optional[Dict[str, Any]] = None,
+        source_node_ids: Optional[List[str]] = None,
+    ) -> List[Node]:
+        """Build a rewritten-query retrieval -> repair solver (-> verifier) recovery subgraph."""
+        existing_ids = {n.node_id for n in plan.nodes}
+        new_nodes: List[Node] = []
+
+        ret_id = self._unique_id("retrieval-rewrite-esc", self.escalation_count, existing_ids)
+        ret_deps = [nid for nid in (source_node_ids or []) if nid in existing_ids]
+        new_nodes.append(
+            Node(
+                node_id=ret_id,
+                component_type="retrieval",
+                component="mock-retrieval",
+                agent_role=AgentRole.RESEARCH,
+                input={
+                    "query": rewritten_query,
+                    "original_query": original_query,
+                    "collection": None,
+                    "uploaded_docs": uploaded_docs or [],
+                    "target_entities": target_entities or [],
+                    "required_dimensions": required_dimensions or [],
+                    "recovery_strategy": "rewrite_and_reretrieve",
+                    "node_id": ret_id,
+                },
+                depends_on=ret_deps,
+                timeout_ms=8000,
+                max_retries=1,
+                validators=["source_provenance"],
+            )
+        )
+
+        upstream_mm = [n.node_id for n in plan.nodes if n.component_type == "multimodal"]
+        model_id = self._unique_id("model-repair-esc", self.escalation_count, existing_ids)
+        solver_input: Dict[str, Any] = {
+            "prompt": original_query,
+            "sources": [],
+            "node_id": model_id,
+            "task_type": task_type,
+            "evidence_required": evidence_required,
+            "target_entities": target_entities or [],
+            "required_dimensions": required_dimensions or [],
+        }
+        if recovery_feedback is not None:
+            solver_input["recovery_feedback"] = recovery_feedback
+        new_nodes.append(
+            Node(
+                node_id=model_id,
+                component_type="model",
+                component=model_component,
+                agent_role=AgentRole.SOLVER,
+                input=solver_input,
+                depends_on=[ret_id] + upstream_mm,
+                timeout_ms=10000,
+                max_retries=1,
+                validators=["schema_check"],
+            )
+        )
+
+        if include_verifier:
+            ver_id = self._unique_id("verifier-esc", self.escalation_count, existing_ids)
+            new_nodes.append(
+                Node(
+                    node_id=ver_id,
+                    component_type="verifier",
+                    component="verifier",
+                    agent_role=AgentRole.VERIFIER,
+                    input={
+                        "prompt": original_query,
+                        "sources": [],
+                        "node_id": ver_id,
+                        "task_type": task_type,
+                        "evidence_required": evidence_required,
+                        "target_entities": target_entities or [],
+                        "required_dimensions": required_dimensions or [],
+                    },
+                    depends_on=[model_id, ret_id],
+                    timeout_ms=6000,
+                    max_retries=1,
+                    validators=["verification_check"],
+                )
+            )
+        return new_nodes
 
     def _build_retrieval_model_nodes(
         self,

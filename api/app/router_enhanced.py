@@ -37,6 +37,13 @@ class RouteDecision:
     evidence_required: str = "low"
     clarification_needed: bool = False
     extracted_expression: Optional[str] = None
+    is_comparison: bool = False
+    target_entities: list[str] = field(default_factory=list)
+    required_dimensions: list[str] = field(default_factory=list)
+    deliverable_type: str = "general"
+    required_capabilities: list[str] = field(default_factory=list)
+    budget_summary: dict[str, Any] = field(default_factory=dict)
+    provider_fallback: Optional[str] = None
     constraints_applied: list[str] = field(default_factory=list)
     feasible: bool = True
     risk_separate_from_complexity: bool = True
@@ -93,6 +100,8 @@ class EnhancedAnalyzer:
         max_cost_usd: Optional[float] = None,
         latency_target_ms: Optional[int] = None,
         allowed_tools: Optional[List[str]] = None,
+        max_model_calls: Optional[int] = None,
+        max_tokens: Optional[int] = None,
     ) -> RouteDecision:
         """Analyze request and produce a constrained routing decision with rationale."""
         files = files or []
@@ -107,13 +116,30 @@ class EnhancedAnalyzer:
         ambiguity = base["ambiguity"]
         clarification_needed = bool(base.get("clarification_needed", False))
         suggested_mode = base["suggested_mode"]
+        required_capabilities = list(base.get("required_capabilities") or [])
         extracted_expr = base.get("extracted_expression")
+        is_comparison = bool(base.get("is_comparison", False))
+        target_entities = list(base.get("target_entities") or [])
+        required_dimensions = list(base.get("required_dimensions") or [])
+        deliverable_type = str(base.get("deliverable_type") or task_type)
+
+        has_mm = "vision" in modalities or "audio" in modalities
+        light_tier, strong_tier = self._select_model_tiers(require_media=has_mm)
+        provider_fallback = self._detect_provider_fallback(light_tier, strong_tier)
 
         components, parts = self._select_components(
-            task_type, complexity, risk, suggested_mode, modalities, clarification_needed
+            task_type,
+            complexity,
+            risk,
+            suggested_mode,
+            modalities,
+            clarification_needed,
+            model_tiers=(light_tier, strong_tier),
+            is_comparison=is_comparison,
+            required_dimensions=required_dimensions,
         )
 
-        # Apply constraints (allowed_tools, max_cost_usd, latency_target_ms)
+        # Apply constraints (allowed_tools, max_cost_usd, latency_target_ms, max_model_calls)
         components, constraints_applied, feasible = self._apply_constraints(
             components=components,
             parts=parts,
@@ -121,14 +147,25 @@ class EnhancedAnalyzer:
             max_cost_usd=max_cost_usd,
             latency_target_ms=latency_target_ms,
             allowed_tools=allowed_tools,
+            max_model_calls=max_model_calls,
         )
+        if provider_fallback and any(
+            c in ("mock-model", "mock-model-stronger") for c in components
+        ):
+            constraints_applied.append(provider_fallback)
 
         estimated_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in components)
         estimated_latency = self._estimate_latency(components)
         quality_threshold = QUALITY_THRESHOLDS.get(suggested_mode, 0.75)
-        has_mm = "vision" in modalities or "audio" in modalities
-        light_tier, strong_tier = self._select_model_tiers(require_media=has_mm)
         distinct_stronger = self._models_are_distinct(light_tier, strong_tier)
+        budget_summary = {
+            "max_cost_usd": max_cost_usd,
+            "latency_target_ms": latency_target_ms,
+            "max_model_calls": max_model_calls,
+            "max_tokens": max_tokens,
+            "estimated_cost_usd": round(estimated_cost, 6),
+            "estimated_latency_ms": estimated_latency,
+        }
 
         rationale = self._build_rationale(
             task_type=task_type,
@@ -160,6 +197,13 @@ class EnhancedAnalyzer:
             quality_threshold=quality_threshold,
             rationale=rationale,
             extracted_expression=extracted_expr,
+            is_comparison=is_comparison,
+            target_entities=target_entities,
+            required_dimensions=required_dimensions,
+            deliverable_type=deliverable_type,
+            required_capabilities=required_capabilities,
+            budget_summary=budget_summary,
+            provider_fallback=provider_fallback,
             constraints_applied=constraints_applied,
             feasible=feasible,
             risk_separate_from_complexity=True,
@@ -178,6 +222,35 @@ class EnhancedAnalyzer:
         if light_id and strong_id and str(light_id) == str(strong_id):
             return False
         return True
+
+    def _detect_provider_fallback(self, light_tier: str, strong_tier: str) -> Optional[str]:
+        """Return an explicit reason if configured live provider(s) fell back to mock tiers."""
+        if light_tier not in ("mock-model", "mock-model-stronger") and strong_tier not in (
+            "mock-model",
+            "mock-model-stronger",
+        ):
+            return None
+        from api.app.config import get_settings
+
+        cfg = get_settings()
+        if cfg.app_env != "production" and os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        notes: list[str] = []
+        if cfg.use_live_gemini:
+            g_light = adapter_registry.get("gemini-model-light")
+            g_strong = adapter_registry.get("gemini-model")
+            if not ((g_light and g_light.health_check()) or (g_strong and g_strong.health_check())):
+                notes.append(
+                    "USE_LIVE_GEMINI=true but Gemini adapter unavailable; fell back to demo mock tier"
+                )
+        if cfg.use_live_hf:
+            hf_light = adapter_registry.get("hf-model-light")
+            hf_strong = adapter_registry.get("hf-model")
+            if not ((hf_light and hf_light.health_check()) or (hf_strong and hf_strong.health_check())):
+                notes.append(
+                    "USE_LIVE_HF=true but Hugging Face adapter unavailable; fell back to demo mock tier"
+                )
+        return "; ".join(notes) if notes else None
 
     def _model_tiers(self) -> tuple[str, str]:
         """Return (light_component, strong_component) using active live provider tiers when enabled."""
@@ -237,10 +310,15 @@ class EnhancedAnalyzer:
         mode: str,
         modalities: list[str],
         clarification_needed: bool = False,
+        model_tiers: Optional[tuple[str, str]] = None,
+        is_comparison: bool = False,
+        required_dimensions: Optional[list[str]] = None,
     ) -> tuple[list[str], list[str]]:
         """Select minimum sufficient components for the task."""
         has_multimodal = "vision" in modalities or "audio" in modalities
-        light_model, strong_model = self._select_model_tiers(require_media=has_multimodal)
+        light_model, strong_model = model_tiers or self._select_model_tiers(
+            require_media=has_multimodal
+        )
         components: list[str] = []
         parts: list[str] = []
 
@@ -295,6 +373,15 @@ class EnhancedAnalyzer:
             if risk == "high" or mode == "high_assurance":
                 components.append("verifier")
                 parts.append("independent verifier for citation support")
+        elif is_comparison and len(required_dimensions or []) >= 2 and mode != "fast":
+            components.append("mock-retrieval")
+            use_stronger = mode == "high_assurance" or risk == "high" or complexity == "high"
+            model_comp = strong_model if use_stronger else light_model
+            components.append(model_comp)
+            components.append("verifier")
+            parts.append("retrieval to ground requested comparison dimensions")
+            parts.append(f"{model_comp} model for structured comparison")
+            parts.append("independent verifier for coverage and entity grounding")
         else:
             use_stronger = (
                 mode == "high_assurance" or risk == "high" or complexity == "high"
@@ -330,6 +417,7 @@ class EnhancedAnalyzer:
         max_cost_usd: Optional[float],
         latency_target_ms: Optional[int],
         allowed_tools: Optional[List[str]],
+        max_model_calls: Optional[int] = None,
     ) -> tuple[list[str], list[str], bool]:
         """Downgrade or restrict route to obey explicit budgets and tool allowlists."""
         applied: list[str] = []
@@ -414,6 +502,24 @@ class EnhancedAnalyzer:
             allowed_set = set(allowed_tools)
             if any(c not in allowed_set for c in current):
                 feasible = False
+
+        if max_model_calls is not None:
+            model_comps = {
+                "mock-model",
+                "mock-model-stronger",
+                "hf-model",
+                "hf-model-light",
+                "gemini-model",
+                "gemini-model-light",
+            }
+            planned_model_calls = sum(1 for c in current if c in model_comps)
+            if planned_model_calls > max_model_calls:
+                applied.append(
+                    f"planned model calls ({planned_model_calls}) exceed max_model_calls ({max_model_calls})"
+                )
+                feasible = False
+            elif max_model_calls == 1 and planned_model_calls == 1:
+                applied.append("max_model_calls=1 restricts run to initial solver without LLM escalation")
 
         from api.app.config import get_settings
 

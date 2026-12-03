@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -31,6 +31,7 @@ class EvalCase:
     mode: str
     risk_level: str
     difficulty: str
+    expected_aliases: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "EvalCase":
@@ -43,6 +44,7 @@ class EvalCase:
             mode=data.get("mode", "balanced"),
             risk_level=data.get("risk_level", "low"),
             difficulty=data.get("difficulty", "moderate"),
+            expected_aliases=list(data.get("expected_aliases") or []),
         )
 
 

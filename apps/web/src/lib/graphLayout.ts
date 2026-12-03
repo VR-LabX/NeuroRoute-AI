@@ -1,7 +1,6 @@
 import type {
   NodePlan,
   NodeResult,
-  Receipt,
   Run,
   RunEvent,
 } from "@/types";

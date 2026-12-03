@@ -7,6 +7,7 @@ injection for demonstrating bounded recovery.
 """
 
 import asyncio
+import re
 import time
 from typing import Any, Dict, List
 
@@ -14,13 +15,18 @@ from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _regi
 from packages.shared_schemas.schemas import NodeResult
 
 
-def _synthesize_from_passages(prompt: str, passages: List[Dict[str, Any]]) -> str:
+def _synthesize_from_passages(
+    prompt: str,
+    passages: List[Dict[str, Any]],
+    evidence_assessment: Dict[str, Any] | None = None,
+) -> str:
     """Build a concise, cited answer directly from retrieved passages."""
-    q_words = [w for w in prompt.lower().split() if len(w) > 3]
+    q_words = [w for w in re.findall(r"[a-z0-9_]+", prompt.lower()) if len(w) > 3]
 
     def score_passage(p: Dict[str, Any]) -> int:
         snip = p.get("snippet", "").lower()
-        return sum(1 for w in q_words if w in snip)
+        title = str(p.get("source_title", "")).lower()
+        return sum(1 for w in q_words if w in snip or w in title)
 
     ranked = sorted(passages, key=score_passage, reverse=True)
     best = ranked[0]
@@ -32,13 +38,31 @@ def _synthesize_from_passages(prompt: str, passages: List[Dict[str, Any]]) -> st
         (p for p in ranked[1:] if p.get("source_id") != best.get("source_id") and p.get("snippet")),
         ranked[1] if len(ranked) > 1 and ranked[1].get("snippet") else None,
     )
+    parts: List[str] = [f"According to [{title}]: {snippet}"]
     if second:
         second_title = second.get("source_title") or second.get("source_id") or "Source"
-        return (
-            f"According to [{title}]: {snippet}\n\n"
-            f"Additional context from [{second_title}]: {second.get('snippet', '').strip()}"
-        )
-    return f"According to [{title}]: {snippet}"
+        parts.append(f"Additional context from [{second_title}]: {second.get('snippet', '').strip()}")
+
+    if isinstance(evidence_assessment, dict):
+        conflicts = evidence_assessment.get("conflicts") or []
+        if conflicts:
+            parts.append(
+                "Note on conflicting evidence: "
+                + "; ".join(c.get("detail", "sources disagree") for c in conflicts[:2])
+                + ". Additional verification is required before treating a single figure as certain."
+            )
+        missing_dims = evidence_assessment.get("missing_dimensions") or []
+        if missing_dims:
+            parts.append(
+                "Unsupported dimensions (not present in retrieved evidence): "
+                + ", ".join(missing_dims)
+                + "."
+            )
+        if evidence_assessment.get("freshness_stale"):
+            parts.append(
+                "Freshness limitation: retrieved evidence is older and current sources could not be confirmed."
+            )
+    return "\n\n".join(parts)
 
 
 def _safety_response(prompt: str) -> str | None:
@@ -64,6 +88,13 @@ def _safety_response(prompt: str) -> str | None:
 def _knowledge_response(prompt: str, tier: str) -> tuple[str, bool]:
     """Return (text, is_fixture). Never fabricate an answer for unsupported open-ended prompts."""
     q = prompt.lower()
+    if "risk" in q and "complexity" in q:
+        return (
+            "[Demo Fixture] Risk and complexity are separate dimensions because impact/consequence of an error "
+            "(such as high-stakes medical, legal, or credential queries) is orthogonal to reasoning or step count—"
+            "a simple question can still be high-risk. Adaptive inference uses both independently to balance verification and cost.",
+            True,
+        )
     if "ai inference" in q:
         return (
             "[Demo Fixture] AI inference is the process of running a trained model to make predictions on new data. "
@@ -71,7 +102,7 @@ def _knowledge_response(prompt: str, tier: str) -> tuple[str, bool]:
             "based on complexity, risk, and budget.",
             True,
         )
-    if "quantum computing" in q or "quantum" in q:
+    if "quantum computing" in q or "quantum" in q or "qubit" in q:
         return (
             "[Demo Fixture] Quantum computing uses quantum-mechanical phenomena such as superposition and entanglement "
             "to perform computation, enabling qubits to represent multiple states simultaneously.",
@@ -153,8 +184,17 @@ class MockModelAdapter(ModelAdapter):
             output = safety
             extra_meta: Dict[str, Any] = {"safety_refusal": True, "is_mock": True}
         elif passages:
-            output = _synthesize_from_passages(prompt, passages)
-            extra_meta = {"passages": passages, "sources": sources, "is_mock": True, "is_fixture": True}
+            ea = request.get("evidence_assessment")
+            output = _synthesize_from_passages(
+                prompt, passages, evidence_assessment=ea if isinstance(ea, dict) else None
+            )
+            extra_meta = {
+                "passages": passages,
+                "sources": sources,
+                "is_mock": True,
+                "is_fixture": True,
+                **({"evidence_assessment": ea} if isinstance(ea, dict) else {}),
+            }
         elif "2 + 2" in prompt or "arithmetic" in prompt.lower():
             output = "This is an arithmetic question. Use the calculator tool for an exact result."
             extra_meta = {"is_mock": True}

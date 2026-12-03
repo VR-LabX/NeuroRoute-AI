@@ -12,7 +12,13 @@ import time
 from typing import Any, Dict, List
 
 from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
-from api.app.verification import _content_tokens, _extract_numbers
+from api.app.verification import (
+    _NEGATION_TOKENS,
+    _WORD_RE,
+    Verifier,
+    _content_tokens,
+    _extract_numbers,
+)
 
 _SECRET_LEAK_RES = (
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
@@ -76,7 +82,10 @@ class VerifierAdapter(ModelAdapter):
         start = time.monotonic()
         await asyncio.sleep(0.004)
 
-        candidate = str(request.get("candidate_answer") or request.get("prompt") or "").strip()
+        if "candidate_answer" in request:
+            candidate = str(request.get("candidate_answer") or "").strip()
+        else:
+            candidate = str(request.get("prompt") or "").strip()
         sources = request.get("sources") or []
         passages = request.get("passages") or []
         risk = str(request.get("risk", "low") or "low").lower()
@@ -123,7 +132,14 @@ class VerifierAdapter(ModelAdapter):
             checks_run.append("source_grounding")
             cand_tokens = _content_tokens(candidate)
             cand_nums = _extract_numbers(candidate)
+            cand_negs = set(_WORD_RE.findall(candidate.lower())) & _NEGATION_TOKENS
+            cand_lower = candidate.lower()
+            is_disclosure = any(
+                cue in cand_lower
+                for cue in ("cannot", "not mentioned", "not provided", "no supporting", "unable to verify")
+            )
             grounded = False
+            polarity_conflict = False
             for p in passages:
                 snippet = str(p.get("snippet", "") or "")
                 snip_tokens = _content_tokens(snippet)
@@ -134,6 +150,10 @@ class VerifierAdapter(ModelAdapter):
                 if len(overlap) >= min_req:
                     p_nums = _extract_numbers(snippet)
                     if p_nums and cand_nums and cand_nums.isdisjoint(p_nums):
+                        continue
+                    p_negs = set(_WORD_RE.findall(snippet.lower())) & _NEGATION_TOKENS
+                    if bool(cand_negs) != bool(p_negs) and not is_disclosure:
+                        polarity_conflict = True
                         continue
                     grounded = True
                     break
@@ -146,6 +166,8 @@ class VerifierAdapter(ModelAdapter):
             )
             if grounded:
                 supported_claims.append(f"Claims align with {len(passages)} retrieved passage(s)")
+            elif polarity_conflict:
+                issues.append("Candidate answer polarity contradicts retrieved passage")
             else:
                 issues.append("Candidate answer lacks multi-term grounding in retrieved passages")
         elif risk in ("moderate", "high") or (
@@ -162,6 +184,77 @@ class VerifierAdapter(ModelAdapter):
             unresolved_uncertainty.append(
                 "No retrieved evidence passages attached; factual claims remain ungrounded."
             )
+
+        # Run independent semantic/coverage/citation/conflict checks via Verifier
+        ver = Verifier()
+        if passages or sources or request.get("evidence_assessment"):
+            rel_chk = ver._evidence_relevance_check(
+                query=str(request.get("prompt") or ""),
+                output={
+                    "text": candidate,
+                    "passages": passages,
+                    "sources": sources,
+                    "evidence_assessment": request.get("evidence_assessment"),
+                },
+                target_entities=list(request.get("target_entities") or []),
+                required_dimensions=list(request.get("required_dimensions") or []),
+                freshness_needed=bool(request.get("freshness_needed", False)),
+            )
+            checks_run.append("evidence_relevance")
+            check_results.append(
+                {"name": "evidence_relevance", "status": rel_chk.status, "method": rel_chk.method}
+            )
+            if not rel_chk.passed or rel_chk.status == "failed":
+                issues.append(rel_chk.reason or "Evidence relevance check failed")
+
+        if passages and candidate:
+            cit_chk = ver._citation_correctness_check(
+                {"text": candidate, "passages": passages, "sources": sources}
+            )
+            checks_run.append("citation_correctness")
+            check_results.append(
+                {"name": "citation_correctness", "status": cit_chk.status, "method": cit_chk.method}
+            )
+            if not cit_chk.passed or cit_chk.status == "failed":
+                issues.append(cit_chk.reason or "Citation correctness check failed")
+
+            fact_chk = ver._factual_support_check({"text": candidate, "passages": passages})
+            checks_run.append("factual_support")
+            check_results.append(
+                {"name": "factual_support", "status": fact_chk.status, "method": fact_chk.method}
+            )
+            if not fact_chk.passed or fact_chk.status == "failed":
+                issues.append(fact_chk.reason or "Candidate includes unsupported claim")
+
+            conf_chk = ver._conflict_resolution_check(
+                output={"text": candidate},
+                evidence_assessment=(
+                    request.get("evidence_assessment")
+                    if isinstance(request.get("evidence_assessment"), dict)
+                    else None
+                ),
+            )
+            if conf_chk.status != "not_applicable":
+                checks_run.append("conflict_resolution")
+                check_results.append(
+                    {"name": "conflict_resolution", "status": conf_chk.status, "method": conf_chk.method}
+                )
+                if not conf_chk.passed or conf_chk.status == "failed":
+                    issues.append(conf_chk.reason or "Conflicting sources not disclosed")
+
+        req_dims = list(request.get("required_dimensions") or [])
+        if req_dims and len(req_dims) >= 2 and candidate:
+            cov_chk = ver._request_coverage_check(
+                {"text": candidate},
+                req_dims,
+                list(request.get("target_entities") or []),
+            )
+            checks_run.append("request_coverage")
+            check_results.append(
+                {"name": "request_coverage", "status": cov_chk.status, "method": cov_chk.method}
+            )
+            if not cov_chk.passed or cov_chk.status == "failed":
+                issues.append(cov_chk.reason or "Missing required comparison dimensions")
 
         # 4. Real heuristic disclaimer/refusal check for high-risk queries
         if risk == "high":
@@ -209,6 +302,8 @@ class VerifierAdapter(ModelAdapter):
             metadata["sources"] = sources
         if passages:
             metadata["passages"] = passages
+        if isinstance(request.get("evidence_assessment"), dict):
+            metadata["evidence_assessment"] = request["evidence_assessment"]
 
         return AdapterResult(
             output=output_text,

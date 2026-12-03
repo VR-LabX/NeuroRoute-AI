@@ -1,13 +1,13 @@
 "use client";
 
 import { formatMs, formatCost, cn, confidenceColor, riskColor } from "@/lib/utils";
-import type { Run, Receipt } from "@/types";
+import type { AnalysisSummary, Receipt, Run } from "@/types";
 import { DollarSign, Clock, AlertTriangle } from "lucide-react";
 
 interface MetricsDashboardProps {
   run: Run;
   receipt: Receipt | null;
-  analysis: any;
+  analysis?: AnalysisSummary | null;
 }
 
 export default function MetricsDashboard({ receipt, analysis }: MetricsDashboardProps) {

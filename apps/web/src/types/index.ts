@@ -52,6 +52,16 @@ export interface PlanPreview {
   ambiguity: string;
   clarification_needed: boolean;
   suggested_mode: RunMode;
+  required_capabilities?: string[];
+  budget_summary?: {
+    max_cost_usd?: number | null;
+    latency_target_ms?: number | null;
+    max_model_calls?: number | null;
+    max_tokens?: number | null;
+    estimated_cost_usd?: number;
+    estimated_latency_ms?: number;
+  };
+  provider_fallback?: string | null;
   components: string[];
   estimated_cost_usd: number;
   estimated_latency_ms: number;
@@ -73,11 +83,53 @@ export interface Run {
   error: string | null;
 }
 
+export interface VerificationEvidenceCheckItem {
+  check?: string;
+  passed?: boolean;
+  status?: string;
+  method?: string;
+  reason?: string;
+}
+
+export interface VerificationRecord {
+  node_id: string;
+  task_type: string;
+  passed: boolean;
+  checks: string[];
+  evidence: VerificationEvidenceCheckItem[];
+  decision?: string;
+  failed_checks?: string[];
+  supported_claims?: string[];
+}
+
+export interface AnalysisSummary {
+  task_type?: string;
+  complexity?: string;
+  evidence_required?: string;
+  risk?: string;
+  ambiguity?: string;
+  clarification_needed?: boolean;
+  required_capabilities?: string[];
+  [key: string]: unknown;
+}
+
 export interface Plan {
   plan_id: string;
   run_id: string;
   nodes: NodePlan[];
-  dependencies: Record<string, any>;
+  dependencies: {
+    query?: string;
+    analysis?: AnalysisSummary;
+    active_policy_id?: string;
+    task_type?: string;
+    mode?: RunMode;
+    escalation_decision?: {
+      superseded_node_ids?: unknown[];
+      reason?: string;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   max_depth: number;
   max_nodes: number;
   timeout_ms: number;
@@ -90,7 +142,7 @@ export interface NodePlan {
   component_type: string;
   component: string;
   agent_role?: string;
-  input: Record<string, any>;
+  input: Record<string, unknown>;
   depends_on: string[];
   timeout_ms: number;
   max_retries: number;
@@ -100,11 +152,11 @@ export interface NodePlan {
 export interface NodeResult {
   node_id: string;
   status: NodeStatus;
-  output: any;
+  output: Record<string, unknown> | string | number | boolean | null;
   error: string | null;
   duration_ms: number | null;
   provider: string | null;
-  usage: any;
+  usage: Record<string, unknown> | null;
   cost_basis: string;
   cost_usd: number | null;
 }
@@ -153,7 +205,12 @@ export interface Receipt {
   };
   escalation_history?: Array<{
     round: number;
+    trigger?: string;
+    triggering_failure?: string;
+    selected_action?: string;
     reason: string;
+    observed_result?: string;
+    resolved?: boolean;
     added_components: string[];
     added_nodes: string[];
   }>;
@@ -164,16 +221,8 @@ export interface Receipt {
     escalation_action: string;
     escalation_reason: string;
     escalation_rounds: number;
-    verification: Array<{
-      node_id: string;
-      task_type: string;
-      passed: boolean;
-      checks: string[];
-      evidence: any[];
-      decision?: string;
-      failed_checks?: string[];
-      supported_claims?: string[];
-    }>;
+    task_outcome?: string;
+    verification: VerificationRecord[];
   }>;
   node_results: Record<string, NodeResult>;
 }
@@ -185,7 +234,7 @@ export interface RunEvent {
   node_id: string | null;
   event_type: string;
   status: string;
-  payload: any;
+  payload: Record<string, unknown> | null;
 }
 
 export interface ReplayProofResponse {
@@ -196,7 +245,7 @@ export interface ReplayProofResponse {
     source: string;
     route: string[];
     elapsed_ms: number;
-    cost_usd: number;
+    cost_usd: number | null;
     cost_basis: string;
     validation_status: string;
     stop_reason: string;
@@ -211,23 +260,23 @@ export interface ReplayProofResponse {
       label: string;
       route: string[];
       elapsed_ms: number;
-      cost_usd: number;
+      cost_usd: number | null;
       cost_basis: string;
       evidence_support: string | null;
-      output: string;
+      output: string | null;
     };
     fast_only: {
       source: string;
       label: string;
       route?: string[];
       elapsed_ms?: number;
-      cost_usd?: number;
+      cost_usd?: number | null;
       cost_basis?: string;
-      output?: string;
+      output?: string | null;
     };
   };
   deltas: {
-    cost_saved_vs_baseline_usd: number;
+    cost_saved_vs_baseline_usd: number | null;
     latency_delta_vs_baseline_ms: number;
   };
   proof_questions: Array<{ question: string; answer: string }>;
@@ -242,4 +291,154 @@ export interface DemoScenario {
   expectedRoute: string[];
   category: string;
   icon: string;
+}
+
+export interface BenchmarkBucketSummary {
+  count?: number;
+  accuracy?: number | null;
+  mean_latency_ms?: number | null;
+  metered_mean_cost_usd?: number | null;
+  estimated_mean_cost_usd?: number | null;
+}
+
+export interface BenchmarkMetricsSummary {
+  total_cases?: number;
+  correct_count?: number;
+  incorrect_count?: number;
+  missing_correctness_count?: number;
+  accuracy?: number | null;
+  non_simulated_accuracy?: number | null;
+  simulated_plumbing_count?: number;
+  arithmetic_strict_accuracy?: number | null;
+  arithmetic_semantic_accuracy?: number | null;
+  abstention_rate?: number | null;
+  escalation_rate?: number | null;
+  failure_rate?: number | null;
+  verification_pass_rate?: number | null;
+  p50_latency_ms?: number | null;
+  p95_latency_ms?: number | null;
+  p95_sample_adequate?: boolean;
+  mean_latency_ms?: number | null;
+  mean_cost_usd?: number | null;
+  total_cost_usd?: number | null;
+  mean_model_calls?: number | null;
+  total_tool_executions?: number | null;
+  mean_tool_executions?: number | null;
+  cost_basis_distribution?: Record<string, number>;
+  evidence_support_rate?: number | null;
+  budget_violation_count?: number | null;
+  mock_case_count?: number;
+  live_case_count?: number;
+  deterministic_case_count?: number;
+  mean_confidence_correct?: number | null;
+  mean_confidence_incorrect?: number | null;
+  live_summary?: BenchmarkBucketSummary;
+  mock_summary?: BenchmarkBucketSummary;
+  deterministic_summary?: BenchmarkBucketSummary;
+}
+
+export interface BenchmarkCaseSide {
+  correctness?: string | null;
+  correctness_method?: string;
+  cost_usd?: number | null;
+  cost_basis?: string;
+  elapsed_ms?: number | null;
+  model_calls?: number | null;
+  tool_executions?: number | null;
+  escalated?: boolean;
+  abstained?: boolean;
+  components_used?: string[];
+  execution_mode?: string;
+}
+
+export interface BenchmarkCaseComparison {
+  case_id: string;
+  category: string;
+  query: string;
+  baseline?: BenchmarkCaseSide;
+  adaptive?: BenchmarkCaseSide;
+}
+
+export interface BenchmarkCategoryBreakdown {
+  count: number;
+  baseline_accuracy?: number | null;
+  adaptive_accuracy?: number | null;
+  baseline_mean_cost_usd?: number | null;
+  adaptive_mean_cost_usd?: number | null;
+}
+
+export interface BenchmarkReportData {
+  available?: boolean;
+  report_id?: string;
+  dataset_version?: string;
+  policy_version?: string;
+  total_cases?: number;
+  evaluation_methodology?: string;
+  baseline?: BenchmarkMetricsSummary;
+  adaptive?: BenchmarkMetricsSummary;
+  baseline_summary?: BenchmarkMetricsSummary;
+  adaptive_summary?: BenchmarkMetricsSummary;
+  category_breakdown?: Record<string, BenchmarkCategoryBreakdown>;
+  comparison?: {
+    accuracy_delta?: number | null;
+    cost_delta_usd?: number | null;
+    latency_delta_ms?: number | null;
+    model_calls_delta?: number | null;
+    evaluated_pairs?: number;
+    sample_size?: number;
+    missing_or_failed_pairs?: number;
+    adaptive_wins?: number;
+    ties?: number;
+    losses?: number;
+    statistically_significant?: boolean;
+    small_sample?: boolean;
+    sample_size_note?: string;
+    accuracy_delta_ci95?: number[] | null;
+    cost_delta_ci95?: number[] | null;
+  };
+  execution_mode_summary?: {
+    live_cases?: number;
+    mock_cases?: number;
+    deterministic_cases?: number;
+    live_inference_available?: boolean;
+    small_sample?: boolean;
+    sample_size_warning?: string | null;
+    limitation_note?: string;
+  };
+  cases?: BenchmarkCaseComparison[];
+}
+
+export interface ComponentInfo {
+  component_id: string;
+  component_type: string;
+  provider?: string | null;
+  model?: string | null;
+  is_mock?: boolean;
+  capabilities?: string[];
+  timeout_ms: number;
+}
+
+export interface PolicyEvalResponse {
+  available?: boolean;
+  active_policy_id?: string;
+  active_policy_after?: string;
+  previous_policy_id?: string | null;
+  heldout_case_count?: number;
+  promoted?: boolean;
+  rolled_back?: boolean;
+  promotion_gates?: {
+    passed?: boolean;
+    checks?: Record<string, boolean>;
+    deltas?: {
+      accuracy_delta?: number | null;
+      cost_delta_usd?: number | null;
+      utility_delta?: number | null;
+    };
+  };
+}
+
+export interface HealthResponse {
+  status: string;
+  execution_mode?: string;
+  adapters?: Record<string, unknown>;
 }

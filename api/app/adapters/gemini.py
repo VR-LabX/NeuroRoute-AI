@@ -308,6 +308,10 @@ class GeminiAdapter(ModelAdapter):
             )
         if mm_ctx:
             context_parts.append(f"Attached media metadata: {mm_ctx.get('summary', '')}")
+        if request.get("clarification_needed"):
+            context_parts.append(
+                "Input ambiguity is high. Ask 1-2 concise clarifying questions instead of guessing missing context."
+            )
         if isinstance(recovery_fb, dict):
             failed = recovery_fb.get("failed_checks") or []
             uncert = recovery_fb.get("unresolved_uncertainty") or []

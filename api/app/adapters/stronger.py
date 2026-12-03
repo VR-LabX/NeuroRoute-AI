@@ -53,7 +53,10 @@ class StrongerMockModelAdapter(ModelAdapter):
             )
             extra_meta["recovered"] = True
         elif passages:
-            synthesized = _synthesize_from_passages(prompt, passages)
+            ea = request.get("evidence_assessment")
+            synthesized = _synthesize_from_passages(
+                prompt, passages, evidence_assessment=ea if isinstance(ea, dict) else None
+            )
             source_titles = ", ".join(s.get("title", "unknown") for s in sources[:3])
             output = (
                 f"{synthesized}\n\n"
@@ -61,7 +64,11 @@ class StrongerMockModelAdapter(ModelAdapter):
                 if source_titles
                 else synthesized
             )
-            extra_meta = {"passages": passages, "sources": sources}
+            extra_meta = {
+                "passages": passages,
+                "sources": sources,
+                **({"evidence_assessment": ea} if isinstance(ea, dict) else {}),
+            }
         elif sources:
             source_titles = ", ".join(s.get("title", "unknown") for s in sources[:3])
             output = (

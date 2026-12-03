@@ -112,6 +112,8 @@ const ALL_TOOLS = [
   "mock-model-stronger",
   "gemini-model-light",
   "gemini-model",
+  "hf-model-light",
+  "hf-model",
   "verifier",
   "multimodal-processor",
 ];
@@ -155,9 +157,31 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    listRuns(6).then(setRecentRuns).catch(() => {});
-    checkEngineHealth();
-  }, [checkEngineHealth]);
+    let active = true;
+    listRuns(6)
+      .then((rows) => {
+        if (active) setRecentRuns(rows);
+      })
+      .catch(() => {});
+    healthCheck()
+      .then((h) => {
+        if (!active) return;
+        const count = h?.adapters ? Object.keys(h.adapters).length : 0;
+        setHealthStatus({
+          state: "online",
+          adapters: count,
+          executionMode: h?.execution_mode || "demo_mock",
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setHealthStatus({ state: "offline", adapters: 0, executionMode: "offline" });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const modes: Array<{ value: RunMode; label: string; desc: string; badge: string }> = [
     { value: "fast", label: "Fast", desc: "Minimize latency & cost", badge: "Tier 0–1" },
@@ -190,8 +214,9 @@ export default function Home() {
       try {
         const p = await previewPlan(buildRequest(scenario.query, scenario.mode));
         setPreview(p);
-      } catch {
+      } catch (err) {
         setPreview(null);
+        setError(err instanceof Error ? err.message : "Failed to preview scenario route");
       }
     },
     [buildRequest]
@@ -213,7 +238,7 @@ export default function Home() {
         continue;
       }
       const mime = file.type || "text/plain";
-      const extOk = /\.(txt|md|json|pdf|png|jpe?g|webp|gif|wav|mp3|m4a)$/i.test(file.name);
+      const extOk = /\.(txt|md|csv|json|pdf|png|jpe?g|webp|gif|svg|wav|mp3|m4a)$/i.test(file.name);
       const mimeOk =
         mime.startsWith("text/") ||
         mime.startsWith("image/") ||
@@ -221,10 +246,14 @@ export default function Home() {
         mime === "application/pdf" ||
         mime === "application/json";
       if (!extOk && !mimeOk) {
-        setError(`Unsupported file type '${file.name}'. Allowed: PDF, TXT, MD, JSON, images, audio.`);
+        setError(`Unsupported file type '${file.name}'. Allowed: PDF, TXT, MD, CSV, JSON, images, audio.`);
         continue;
       }
-      if (mime.startsWith("text/") || mime === "application/json" || file.name.endsWith(".md")) {
+      if (
+        mime.startsWith("text/") ||
+        mime === "application/json" ||
+        /\.(md|csv)$/i.test(file.name)
+      ) {
         const text = await file.text();
         nextFiles.push({
           filename: file.name,
@@ -389,7 +418,7 @@ export default function Home() {
                     <input
                       type="file"
                       multiple
-                      accept=".txt,.md,.json,.pdf,image/*,audio/*"
+                      accept=".txt,.md,.csv,.json,.pdf,image/*,audio/*"
                       onChange={handleFileChange}
                       className="hidden"
                     />
@@ -410,6 +439,11 @@ export default function Home() {
                     </span>
                   ))}
                 </div>
+                {healthStatus.state === "offline" && (
+                  <p className="mt-2.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    Backend engine unreachable right now — click &ldquo;Offline (Retry)&rdquo; in the top bar or verify the API server is running before executing.
+                  </p>
+                )}
                 {error && (
                   <p className="mt-2.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
                     {error}
@@ -481,10 +515,10 @@ export default function Home() {
                   </button>
                   <button
                     type="submit"
-                    disabled={loading || previewLoading || !query.trim()}
+                    disabled={loading || previewLoading || !query.trim() || preview?.feasible === false}
                     className={cn(
                       "flex-1 py-3 px-4 rounded-xl text-sm font-semibold transition-all flex items-center justify-center gap-2",
-                      loading || previewLoading || !query.trim()
+                      loading || previewLoading || !query.trim() || preview?.feasible === false
                         ? "bg-zinc-200 text-zinc-400 cursor-not-allowed"
                         : "bg-zinc-950 text-white hover:bg-zinc-800 shadow-xs active:scale-[0.99] motion-reduce:active:scale-100"
                     )}
@@ -498,15 +532,31 @@ export default function Home() {
 
             {/* Interactive Route Preview Card */}
             {preview && (
-              <div className="nr-fade-slide-in rounded-2xl border border-zinc-300 bg-zinc-50 p-4 sm:p-5 space-y-3.5">
+              <div
+                className={cn(
+                  "nr-fade-slide-in rounded-2xl border p-4 sm:p-5 space-y-3.5",
+                  preview.feasible
+                    ? "border-zinc-300 bg-zinc-50"
+                    : "border-rose-300 bg-rose-50/70"
+                )}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Compass className="w-4 h-4 text-zinc-900" />
                     <span className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
                       Proposed Route Preview
                     </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-white text-zinc-600 border border-zinc-200">
-                      Dry-run preview (not yet executed)
+                    <span
+                      className={cn(
+                        "text-[10px] px-2 py-0.5 rounded-full border",
+                        preview.feasible
+                          ? "bg-white text-zinc-600 border-zinc-200"
+                          : "bg-rose-100 text-rose-800 border-rose-200 font-semibold"
+                      )}
+                    >
+                      {preview.feasible
+                        ? "Dry-run preview (not yet executed)"
+                        : "Blocked by constraints"}
                     </span>
                   </div>
                   <span className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">

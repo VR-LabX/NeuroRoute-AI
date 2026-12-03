@@ -58,7 +58,9 @@ def detect_environment() -> str:
 
 
 def load_local_dotenv() -> None:
-    """Load local .env ONLY in development mode (never in test or production)."""
+    """Load local .env ONLY in development mode (never in pytest, test, or production)."""
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
     if detect_environment() != "development":
         return
     env_path = Path(".env")
@@ -149,6 +151,7 @@ class Settings:
 
 def get_settings() -> Settings:
     """Construct immutable Settings from current os.environ."""
+    load_local_dotenv()
     app_env = detect_environment()
     data_dir = os.environ.get("NEUROROUTE_DATA_DIR", "").strip()
     default_db = os.path.join(data_dir, "neuroroute.db") if data_dir else "neuroroute.db"

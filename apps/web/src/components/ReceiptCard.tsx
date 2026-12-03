@@ -2,14 +2,14 @@
 
 import React from "react";
 import { Shield, Gauge, AlertCircle, Layers } from "lucide-react";
-import type { Receipt, Run } from "@/types";
+import type { AnalysisSummary, Receipt, Run } from "@/types";
 import { formatPerformanceSummary, formatVerificationSummary } from "@/lib/presentation";
 import { cn, componentLabel, confidenceColor, formatMs } from "@/lib/utils";
 
 interface ReceiptCardProps {
   receipt: Receipt;
   run?: Run;
-  analysis?: Record<string, any> | null;
+  analysis?: AnalysisSummary | null;
 }
 
 export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps) {

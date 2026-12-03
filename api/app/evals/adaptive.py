@@ -28,6 +28,7 @@ class AdaptivePipelineRunner:
 
     @staticmethod
     def _ensure_adapters() -> None:
+        import os
         from api.app.adapters.base import registry as adapter_registry
 
         if adapter_registry.get("mock-model") is None:
@@ -42,6 +43,17 @@ class AdaptivePipelineRunner:
             RetrievalAdapter()
             VerifierAdapter()
             MultimodalAdapter()
+
+        cfg = get_settings()
+        if (
+            cfg.use_live_gemini
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and adapter_registry.get("gemini-model") is None
+        ):
+            from api.app.adapters.gemini import GeminiAdapter
+
+            GeminiAdapter(name="gemini-model-light", tier="lightweight")
+            GeminiAdapter(name="gemini-model", tier="stronger")
 
     async def run(
         self,
@@ -150,6 +162,10 @@ class AdaptivePipelineRunner:
                 "provider": live_provider or ("deterministic" if case_exec_mode == "deterministic" else "mock"),
                 "model": ", ".join(receipt.models_used) if receipt.models_used else "adaptive",
                 "execution_mode": case_exec_mode,
+                "simulated_multimodal": any(
+                    isinstance(r.output, dict) and r.output.get("simulated_multimodal") is True
+                    for r in results.values()
+                ),
                 "status": final_status,
             }
         except Exception as exc:  # noqa: BLE001
