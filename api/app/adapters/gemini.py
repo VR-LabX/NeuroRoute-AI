@@ -261,6 +261,7 @@ class GeminiAdapter(ModelAdapter):
         reachable: bool,
         http_status: Optional[int] = None,
         error_type: Optional[str] = None,
+        error_category: Optional[str] = None,
     ) -> AdapterResult:
         meta: Dict[str, Any] = {
             "configured": self._available,
@@ -273,6 +274,8 @@ class GeminiAdapter(ModelAdapter):
             meta["http_status"] = http_status
         if error_type is not None:
             meta["error_type"] = error_type
+        if error_category is not None:
+            meta["error_category"] = error_category
 
         return AdapterResult(
             output=redact_secret(message, self.api_key),
@@ -381,6 +384,7 @@ class GeminiAdapter(ModelAdapter):
                 retryable=False,
                 corrective_action="Set GEMINI_API_KEY and USE_LIVE_GEMINI=true in backend .env.",
                 reachable=False,
+                error_category="not_configured",
             )
 
         try:
@@ -397,6 +401,7 @@ class GeminiAdapter(ModelAdapter):
                 corrective_action="Upload a valid PNG, JPEG, WEBP, GIF, SVG, WAV, MP3, or M4A attachment within size limits.",
                 reachable=False,
                 error_type="UnsupportedMedia",
+                error_category="unsupported_media",
             )
 
         url = f"{self.base_url}/models/{model_id}:generateContent"
@@ -418,6 +423,7 @@ class GeminiAdapter(ModelAdapter):
                 corrective_action="Retry or increase GEMINI_TIMEOUT_S / node timeout.",
                 reachable=False,
                 error_type="TimeoutException",
+                error_category="provider_timeout",
             )
         except httpx.HTTPError as exc:
             return self._error_result(
@@ -429,6 +435,7 @@ class GeminiAdapter(ModelAdapter):
                 corrective_action="Check network connectivity and GEMINI_ENDPOINT.",
                 reachable=False,
                 error_type=type(exc).__name__,
+                error_category="provider_unreachable",
             )
 
         duration_ms = int((time.monotonic() - start) * 1000)
@@ -437,6 +444,16 @@ class GeminiAdapter(ModelAdapter):
             msg, action, retryable = _classify_gemini_http_error(
                 resp.status_code, resp.text, model_id, self.api_key
             )
+            if resp.status_code in (401, 403):
+                cat = "auth_failed"
+            elif resp.status_code == 402 or (resp.status_code == 429 and not retryable):
+                cat = "quota_exhausted"
+            elif resp.status_code == 429:
+                cat = "rate_limit"
+            elif resp.status_code in (400, 404, 422):
+                cat = "bad_request"
+            else:
+                cat = "transient_http"
             return self._error_result(
                 message=msg,
                 model_id=model_id,
@@ -446,6 +463,7 @@ class GeminiAdapter(ModelAdapter):
                 corrective_action=action,
                 reachable=True,
                 http_status=resp.status_code,
+                error_category=cat,
             )
 
         try:
@@ -459,6 +477,7 @@ class GeminiAdapter(ModelAdapter):
                 retryable=True,
                 corrective_action="Verify GEMINI_ENDPOINT points to the Gemini Developer API v1beta endpoint.",
                 reachable=True,
+                error_category="malformed_response",
             )
 
         if not isinstance(data, dict):
@@ -470,6 +489,7 @@ class GeminiAdapter(ModelAdapter):
                 retryable=True,
                 corrective_action="Inspect Gemini response structure.",
                 reachable=True,
+                error_category="malformed_response",
             )
 
         candidates = data.get("candidates")
@@ -482,6 +502,7 @@ class GeminiAdapter(ModelAdapter):
                 retryable=True,
                 corrective_action="Retry or adjust prompt/safety constraints.",
                 reachable=True,
+                error_category="empty_response",
             )
 
         first = candidates[0] if isinstance(candidates[0], dict) else {}
@@ -501,6 +522,7 @@ class GeminiAdapter(ModelAdapter):
                 retryable=True,
                 corrective_action="Retry or select a different Gemini model.",
                 reachable=True,
+                error_category="empty_response",
             )
 
         raw_usage = data.get("usageMetadata")
@@ -555,6 +577,8 @@ class GeminiAdapter(ModelAdapter):
             meta["passages"] = request["passages"]
         if request.get("sources"):
             meta["sources"] = request["sources"]
+        if isinstance(request.get("evidence_assessment"), dict):
+            meta["evidence_assessment"] = request["evidence_assessment"]
 
         return AdapterResult(
             output=text,

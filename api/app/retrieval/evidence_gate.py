@@ -30,6 +30,15 @@ GENERIC_QUERY_TERMS = {
     "file", "files", "question", "answer", "dimension", "dimensions",
     "criteria", "effort", "cost", "scaling", "operational", "selection",
     "latest", "current", "today", "news", "status", "update", "overview",
+    "cite", "cited", "citing", "source", "sources", "retrieval", "retrieve",
+    "available", "unavailable", "choose", "each", "both", "either", "neither",
+    "small", "large", "medium", "simple", "complex", "make", "sure",
+    "please", "provide", "include", "including", "need", "needed", "only",
+    "want", "tell", "give", "say", "says", "said", "mention", "mentions",
+    "mentioned", "state", "states", "stated", "ask", "asks", "mean", "means",
+    "does", "did", "has", "have", "had", "there", "their", "they", "them",
+    "these", "those", "some", "any", "more", "most", "other", "such", "than",
+    "then", "also", "just", "very", "well", "not",
 }
 
 _DIMENSION_SYNONYMS: Dict[str, Tuple[str, ...]] = {

@@ -232,6 +232,40 @@ class BoundedExecutor:
                         + list(cur_ea.get("rejected_source_ids") or [])
                     )
                 )
+                merged_matched = list(
+                    dict.fromkeys(
+                        list(prev_ea.get("matched_entities") or [])
+                        + list(cur_ea.get("matched_entities") or [])
+                    )
+                )
+                merged_matched_set = set(merged_matched)
+                merged_missing_entities = list(
+                    dict.fromkeys(
+                        e
+                        for e in (
+                            list(prev_ea.get("missing_entities") or [])
+                            + list(cur_ea.get("missing_entities") or [])
+                        )
+                        if e not in merged_matched_set
+                    )
+                )
+                merged_covered_dims = list(
+                    dict.fromkeys(
+                        list(prev_ea.get("covered_dimensions") or [])
+                        + list(cur_ea.get("covered_dimensions") or [])
+                    )
+                )
+                merged_covered_dim_set = set(merged_covered_dims)
+                merged_missing_dims = list(
+                    dict.fromkeys(
+                        d
+                        for d in (
+                            list(prev_ea.get("missing_dimensions") or [])
+                            + list(cur_ea.get("missing_dimensions") or [])
+                        )
+                        if d not in merged_covered_dim_set
+                    )
+                )
                 merged_quality = (
                     cur_ea.get("quality")
                     if coverage_rank.get(str(cur_ea.get("quality")), -1)
@@ -241,6 +275,11 @@ class BoundedExecutor:
                 evidence_assessment = {
                     **cur_ea,
                     "quality": merged_quality or cur_ea.get("quality"),
+                    "matched_entities": merged_matched,
+                    "missing_entities": merged_missing_entities,
+                    "covered_dimensions": merged_covered_dims,
+                    "missing_dimensions": merged_missing_dims,
+                    "freshness_stale": bool(prev_ea.get("freshness_stale") or cur_ea.get("freshness_stale")),
                     "conflicts": merged_conflicts,
                     "rejected_source_ids": merged_rejected,
                 }
@@ -1295,6 +1334,198 @@ class BoundedExecutor:
 
     # -- receipt ----------------------------------------------------------
 
+    def _compute_final_outcomes(
+        self,
+        *,
+        active_results: Dict[str, NodeResult],
+        executed_components: List[str],
+        verification: List[Dict[str, Any]],
+        citations: List[Dict[str, Any]],
+        validation_status: str,
+        uses_mock: bool,
+        task_type: str,
+        media_analyzed_live: bool,
+        has_unsupported_multimodal: bool,
+        has_simulated_multimodal: bool,
+        has_inconclusive: bool,
+        has_unsupported_grounding: bool,
+        any_failed: bool,
+    ) -> tuple[str, str, List[str]]:
+        """Compute authoritative (verification_outcome, task_outcome, partial_evidence_reasons).
+
+        Distinguishes honest gap disclosure and factual grounding from full task
+        completion so partial evidence, missing mandatory verification, or demo
+        placeholders never report ``verified_success``.
+        """
+        analysis = (self.plan.dependencies or {}).get("analysis") or {}
+        mode = str((self.plan.dependencies or {}).get("mode") or "balanced")
+        risk = str(analysis.get("risk") or "low")
+        is_comparison = bool(analysis.get("is_comparison"))
+        required_dimensions = list(analysis.get("required_dimensions") or [])
+        target_entities = list(analysis.get("target_entities") or [])
+        evidence_needed = is_evidence_required(analysis.get("evidence_required"), task_type)
+
+        node_types = {n.node_id: n.component_type for n in self.plan.nodes}
+        downstream_assessments: List[Dict[str, Any]] = []
+        retrieval_assessments: List[Dict[str, Any]] = []
+        for nid, r in active_results.items():
+            if r.status == "completed" and isinstance(r.output, dict):
+                ea = r.output.get("evidence_assessment")
+                if isinstance(ea, dict):
+                    if node_types.get(nid) in ("model", "verifier"):
+                        downstream_assessments.append(ea)
+                    else:
+                        retrieval_assessments.append(ea)
+        downstream_rel_checks = [
+            chk
+            for v in verification
+            if node_types.get(v.get("node_id", "")) in ("model", "verifier")
+            for chk in (v.get("evidence") or [])
+            if isinstance(chk, dict) and chk.get("check") == "evidence_relevance"
+        ]
+        if downstream_assessments:
+            active_assessments = downstream_assessments
+        elif downstream_rel_checks:
+            # Combined downstream evidence_relevance already evaluated merged passages across parallel branches
+            active_assessments = []
+        else:
+            active_assessments = retrieval_assessments
+
+        partial_reasons: List[str] = []
+        for ea in active_assessments:
+            q = str(ea.get("quality") or "")
+            missing_dims = [str(d) for d in (ea.get("missing_dimensions") or []) if d]
+            missing_ents = [str(e) for e in (ea.get("missing_entities") or []) if e]
+            if missing_dims:
+                partial_reasons.append(
+                    f"Retrieved evidence did not cover required dimension(s): {', '.join(missing_dims)}."
+                )
+            elif q == "partial":
+                partial_reasons.append("Retrieved evidence only partially covers the requested scope.")
+            if len(target_entities) >= 2 and missing_ents and q != "sufficient":
+                partial_reasons.append(
+                    f"Retrieved evidence omitted target subject(s): {', '.join(missing_ents[:4])}."
+                )
+            if ea.get("freshness_stale"):
+                partial_reasons.append("Retrieved evidence is older and current sources could not be confirmed.")
+
+        for v in verification:
+            for chk in v.get("evidence") or []:
+                if not isinstance(chk, dict):
+                    continue
+                if chk.get("check") == "evidence_relevance":
+                    if chk.get("status") == "insufficient_evidence" and evidence_needed:
+                        partial_reasons.append("No relevant supporting evidence was attached.")
+                    ev_data = chk.get("evidence") if isinstance(chk.get("evidence"), dict) else {}
+                    if ev_data.get("quality") == "partial":
+                        partial_reasons.append("Evidence relevance assessment reported partial coverage.")
+                    if ev_data.get("missing_dimensions"):
+                        partial_reasons.append(
+                            f"Missing evidence coverage for: {', '.join(str(x) for x in ev_data['missing_dimensions'])}."
+                        )
+
+        partial_reasons = list(dict.fromkeys(partial_reasons))
+        has_partial_evidence = bool(partial_reasons)
+        has_empty_or_irrelevant = evidence_needed and (
+            any(str(ea.get("quality") or "") in ("empty", "irrelevant") for ea in active_assessments)
+            or (task_type in ("document_qa", "current_facts", "technical_diagnosis") and not citations)
+        )
+
+        verifier_planned = any(
+            n.component_type == "verifier" or n.component == "verifier"
+            for n in self.plan.nodes
+        )
+        verifier_required = (
+            verifier_planned
+            or mode == "high_assurance"
+            or risk == "high"
+            or (is_comparison and len(required_dimensions) >= 2 and mode != "fast")
+        )
+        verifier_executed = "verifier" in executed_components
+        has_verif_failed = any(not v.get("passed", True) for v in verification)
+        verification_missing = (
+            (not verification and task_type != "arithmetic")
+            or (verifier_required and not verifier_executed and task_type != "arithmetic")
+        )
+        has_unsupported_mock = any(
+            isinstance(r.output, dict) and r.output.get("unsupported_mock_prompt") is True
+            for r in active_results.values()
+            if r.status == "completed"
+        )
+
+        if self._cancelled:
+            verification_outcome = "cancelled"
+        elif self._aborted:
+            verification_outcome = "timeout"
+        elif self._stop_reason == "unsupported_media":
+            verification_outcome = "unsupported"
+        elif validation_status == "abstained":
+            verification_outcome = "abstained"
+        elif any_failed or has_verif_failed:
+            verification_outcome = "failed"
+        elif (has_unsupported_multimodal or has_simulated_multimodal) and not citations:
+            verification_outcome = "unsupported"
+        elif uses_mock and task_type != "arithmetic":
+            verification_outcome = "demo"
+        elif verification and all(v.get("passed", False) for v in verification):
+            if verification_missing:
+                verification_outcome = "unverified"
+            elif has_inconclusive or has_unsupported_multimodal or has_unsupported_grounding or has_partial_evidence:
+                verification_outcome = "partially_verified"
+            elif task_type == "arithmetic":
+                verification_outcome = "verified"
+            elif task_type in ("document_qa", "current_facts", "technical_diagnosis"):
+                verification_outcome = "verified" if citations else "unsupported"
+            elif media_analyzed_live:
+                verification_outcome = "verified" if verifier_executed else "partially_verified"
+            elif verifier_executed:
+                verification_outcome = "verified"
+            elif mode == "fast":
+                verification_outcome = "partially_verified"
+            else:
+                verification_outcome = "unverified"
+        else:
+            verification_outcome = "unverified"
+
+        if self._cancelled:
+            task_outcome = "cancelled"
+        elif self._aborted or self._stop_reason in ("budget_exhausted", "global_timeout"):
+            task_outcome = "budget_exhausted"
+        elif any_failed or self._stop_reason in (
+            "computation_failed",
+            "node_failure",
+            "provider_auth_failed",
+            "provider_unavailable",
+            "provider_rate_limited",
+            "provider_credits_exhausted",
+        ):
+            task_outcome = "execution_failed"
+        elif has_verif_failed or validation_status == "failed":
+            task_outcome = "verification_failed"
+        elif self._stop_reason == "max_escalations_reached":
+            task_outcome = "budget_exhausted"
+        elif validation_status == "abstained":
+            task_outcome = "abstained"
+        elif verification_missing:
+            task_outcome = "success_without_required_verification"
+        elif has_partial_evidence:
+            task_outcome = "partial_success"
+        elif has_empty_or_irrelevant:
+            task_outcome = "partial_success"
+        elif verification_outcome == "verified":
+            task_outcome = "verified_success"
+        elif verification_outcome == "demo":
+            if has_unsupported_mock or not verifier_executed or (evidence_needed and not citations):
+                task_outcome = "partial_success"
+            else:
+                task_outcome = "verified_success"
+        elif verification_outcome == "partially_verified":
+            task_outcome = "partial_success"
+        else:
+            task_outcome = "success_without_required_verification"
+
+        return verification_outcome, task_outcome, partial_reasons
+
     def build_receipt(self, answer: Optional[str] = None) -> Receipt:
         total_cost = sum(
             (r.cost_usd or 0.0) for r in self.results.values() if r.cost_usd is not None
@@ -1411,64 +1642,22 @@ class BoundedExecutor:
             for chk in (v.get("evidence") or [])
         )
 
-        # Distinct verification outcome classification
         task_type = self.plan.dependencies.get("task_type", "general")
-        if self._cancelled:
-            verification_outcome = "cancelled"
-        elif self._aborted:
-            verification_outcome = "timeout"
-        elif self._stop_reason == "unsupported_media":
-            verification_outcome = "unsupported"
-        elif validation_status == "abstained":
-            verification_outcome = "abstained"
-        elif any_failed or (verification and any(not v.get("passed", True) for v in verification)):
-            verification_outcome = "failed"
-        elif (has_unsupported_multimodal or has_simulated_multimodal) and not citations:
-            verification_outcome = "unsupported"
-        elif uses_mock and task_type != "arithmetic":
-            # Mock execution never claims real model inference or independent verification
-            verification_outcome = "demo"
-        elif verification and all(v.get("passed", False) for v in verification):
-            if has_inconclusive or has_unsupported_multimodal or has_unsupported_grounding:
-                verification_outcome = "partially_verified"
-            elif task_type == "arithmetic":
-                verification_outcome = "verified"
-            elif task_type in ("document_qa", "current_facts", "technical_diagnosis"):
-                verification_outcome = "verified" if citations else "unsupported"
-            elif media_analyzed_live:
-                verification_outcome = (
-                    "verified" if "verifier" in executed_components else "partially_verified"
-                )
-            elif "verifier" in executed_components:
-                verification_outcome = "verified"
-            elif self.plan.dependencies.get("mode") == "fast":
-                verification_outcome = "partially_verified"
-            else:
-                # General open-ended LLM answer with schema check only -> unverified
-                verification_outcome = "unverified"
-        else:
-            verification_outcome = "unverified"
-
-        # Explicit task outcome distinguishing DAG completion from verified user-task success
-        has_verif_failed = any(not v.get("passed", True) for v in verification)
-        if self._cancelled:
-            task_outcome = "cancelled"
-        elif self._aborted or self._stop_reason in ("budget_exhausted", "global_timeout"):
-            task_outcome = "budget_exhausted"
-        elif any_failed:
-            task_outcome = "execution_failed"
-        elif self._stop_reason == "max_escalations_reached":
-            task_outcome = "verification_failed" if has_verif_failed else "budget_exhausted"
-        elif has_verif_failed:
-            task_outcome = "verification_failed"
-        elif validation_status == "abstained":
-            task_outcome = "abstained"
-        elif verification_outcome in ("verified", "demo"):
-            task_outcome = "verified_success"
-        elif verification_outcome in ("partially_verified",):
-            task_outcome = "partial_success"
-        else:
-            task_outcome = "success_without_required_verification"
+        verification_outcome, task_outcome, partial_evidence_reasons = self._compute_final_outcomes(
+            active_results=active_results,
+            executed_components=executed_components,
+            verification=verification,
+            citations=citations,
+            validation_status=validation_status,
+            uses_mock=uses_mock,
+            task_type=task_type,
+            media_analyzed_live=media_analyzed_live,
+            has_unsupported_multimodal=has_unsupported_multimodal,
+            has_simulated_multimodal=has_simulated_multimodal,
+            has_inconclusive=has_inconclusive,
+            has_unsupported_grounding=has_unsupported_grounding,
+            any_failed=any_failed,
+        )
         self.plan.dependencies["task_outcome"] = task_outcome
 
         # Cost basis aggregation
@@ -1517,7 +1706,10 @@ class BoundedExecutor:
             limitations.append(
                 f"Triggered {self._escalation_rounds} bounded escalation round(s) to satisfy verification."
             )
-        if verification_outcome == "partially_verified" and not has_inconclusive:
+        for reason in partial_evidence_reasons:
+            if reason not in limitations:
+                limitations.append(reason)
+        if verification_outcome == "partially_verified" and not has_inconclusive and not partial_evidence_reasons:
             limitations.append(
                 "Schema/media delivery checks passed cleanly without an independent factual verifier."
                 if media_analyzed_live
@@ -1647,6 +1839,7 @@ class BoundedExecutor:
                     "executed_components": executed_components,
                     "stop_reason": self._stop_reason,
                     "task_outcome": task_outcome,
+                    "partial_evidence_reasons": partial_evidence_reasons,
                     "verification": verification,
                 }
             ],

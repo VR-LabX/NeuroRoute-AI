@@ -310,10 +310,19 @@ async def test_live_provider_eval_opt_in(tmp_path):
         ),
         encoding="utf-8",
     )
-    with patch.dict(os.environ, {"USE_LIVE_GEMINI": "true"}, clear=False):
-        from api.app.evals.baseline import FixedBaselinePipeline
+    old_pytest_env = os.environ.pop("PYTEST_CURRENT_TEST", None)
+    try:
+        with patch.dict(os.environ, {"USE_LIVE_GEMINI": "true", "LIVE_PROVIDER": "gemini"}, clear=False):
+            from api.app.adapters.gemini import GeminiAdapter
+            from api.app.evals.baseline import FixedBaselinePipeline
 
-        runner = BenchmarkRunner()
-        runner.baseline = FixedBaselinePipeline(prefer_live=True)
-        out = await runner.run_dataset(str(ds_file))
-        assert out["adaptive_summary"]["live_case_count"] == 1
+            GeminiAdapter(name="gemini-model-light", tier="lightweight")
+            GeminiAdapter(name="gemini-model", tier="stronger")
+
+            runner = BenchmarkRunner()
+            runner.baseline = FixedBaselinePipeline(prefer_live=True)
+            out = await runner.run_dataset(str(ds_file))
+            assert out["adaptive_summary"]["live_case_count"] == 1
+    finally:
+        if old_pytest_env is not None:
+            os.environ["PYTEST_CURRENT_TEST"] = old_pytest_env

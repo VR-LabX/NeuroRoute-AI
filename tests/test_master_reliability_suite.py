@@ -531,5 +531,149 @@ def test_o_api_and_ui_consistency_preserves_failed_and_abstained_states():
             run_res = client.get(f"/api/runs/{run_id}").json()
             if run_res.get("status") in ("failed", "abstained", "completed"):
                 break
-        assert run_res["status"] in ("failed", "abstained", "completed")
+        assert run_res["status"] in ("failed", "abstained")
         assert run_res["receipt"]["stop_reason"]
+        assert run_res["receipt"]["evidence"][0]["task_outcome"] == "execution_failed"
+
+
+@pytest.mark.asyncio
+async def test_p_exact_aws_prompt_rejects_neuroroute_leakage_and_verifies_on_recovery(monkeypatch):
+    """Exact Phase 2 regression: 'Cite sources if retrieval is available' must not leak NeuroRoute docs."""
+    from unittest.mock import patch
+
+    query = (
+        "Compare AWS Lambda and Amazon EC2 for a small API with unpredictable traffic. "
+        "Explain cost, scaling, operational effort, and when to choose each. "
+        "Cite sources if retrieval is available."
+    )
+    req = RunRequest(query=query, mode="balanced")
+    plan = plan_run(req, run_id="test_p_irrel")
+    assert "mock-retrieval" in plan.route
+    assert "verifier" in plan.route
+
+    # 1. Irrelevant corpus only: neuroroute_architecture and postgres logs must not be cited
+    ex1 = BoundedExecutor(Run(run_id="test_p_irrel", mode="balanced", plan=plan), plan)
+    await ex1.execute()
+    rec1 = ex1.build_receipt(answer=extract_clean_answer(plan, ex1.results))
+    assert rec1.citations == []
+    assert rec1.evidence[0]["task_outcome"] != "verified_success"
+
+    # 2. Mixed corpus appearing on recovery: excludes neuroroute_architecture and cites AWS docs cleanly
+    mixed = KeywordRetriever()
+    mixed._chunks = list(default_retriever._chunks)
+    mixed._sources = dict(default_retriever._sources)
+    mixed._indexed = False
+    mixed.add_document(
+        "aws_lambda_ec2",
+        "AWS Lambda vs Amazon EC2 Serverless API Guide",
+        "AWS Lambda uses pay-per-request and millisecond duration billing, scales automatically to bursty unpredictable traffic, and minimizes operational effort. Amazon EC2 bills hourly, scales via Auto Scaling groups, and requires OS patching operational effort.",
+    )
+    mixed.add_document(
+        "aws_selection",
+        "Cloud Compute Selection Guide",
+        "When to choose each: choose AWS Lambda for small intermittent APIs with unpredictable spikes; choose Amazon EC2 for steady workloads or custom runtimes.",
+    )
+    calls = {"n": 0}
+
+    def pick_ret(q, top_k=5, collection=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return default_retriever.retrieve(q, top_k=top_k, collection=collection)
+        return mixed.retrieve(q, top_k=top_k, collection=collection)
+
+    plan2 = plan_run(req, run_id="test_p_rec")
+    ex2 = BoundedExecutor(Run(run_id="test_p_rec", mode="balanced", plan=plan2), plan2)
+    with patch("api.app.adapters.retrieval.default_retriever.retrieve", side_effect=pick_ret):
+        await ex2.execute()
+    rec2 = ex2.build_receipt(answer=extract_clean_answer(plan2, ex2.results))
+    assert calls["n"] >= 2
+    cited_ids = {c["source_id"] for c in rec2.citations}
+    assert "neuroroute_architecture" not in cited_ids
+    assert cited_ids >= {"aws_lambda_ec2", "aws_selection"}
+    assert rec2.validation_status == "passed"
+    assert rec2.evidence[0]["task_outcome"] == "verified_success"
+
+
+def test_q_partial_disclosures_pass_grounding_and_unsupported_mock_never_verified():
+    """Honest missing-dimension disclosures don't trip polarity/factual checks, and unsupported mock != verified_success."""
+    v = Verifier()
+    res_map = {
+        "m1": NodeResult(
+            node_id="m1",
+            status="completed",
+            provider="mock",
+            output={
+                "text": (
+                    "According to [aws_partial.txt]: AWS Lambda bills per millisecond and autoscales dynamically.\n\n"
+                    "Unsupported dimensions (not present in retrieved evidence): operational effort, selection criteria."
+                ),
+                "sources": [{"source_id": "upload_0", "title": "aws_partial.txt"}],
+                "passages": [
+                    {
+                        "source_id": "upload_0",
+                        "source_title": "aws_partial.txt",
+                        "snippet": "AWS Lambda bills per millisecond and autoscales dynamically.",
+                    }
+                ],
+            },
+        )
+    }
+    vr = v.verify(
+        "document_qa",
+        res_map,
+        plan_dependencies={"query": "Compare AWS Lambda and Amazon EC2 cost and operational effort"},
+    )[0]
+    by_name = {c.name: c for c in vr.checks}
+    assert by_name["document_grounding"].passed is True
+    assert by_name["factual_support"].passed is True
+
+    # Independent VerifierAdapter must also pass source_grounding on honest gap disclosure
+    ver_vr = v.verify(
+        "document_qa",
+        {
+            "v1": NodeResult(
+                node_id="v1",
+                status="completed",
+                provider="verifier",
+                output=vr and {
+                    "text": res_map["m1"].output["text"],
+                    "passages": res_map["m1"].output["passages"],
+                    "sources": res_map["m1"].output["sources"],
+                    "verified": False,
+                    "issues": [],
+                },
+            )
+        },
+    )
+    assert ver_vr[0]
+    from api.app.adapters.verifier import VerifierAdapter
+    import asyncio
+    vad = VerifierAdapter(name="test-vad-q")
+    try:
+        vres = asyncio.run(
+            vad.generate(
+                {
+                    "prompt": "Compare AWS Lambda and Amazon EC2 cost and operational effort",
+                    "candidate_answer": res_map["m1"].output["text"],
+                    "passages": res_map["m1"].output["passages"],
+                    "sources": res_map["m1"].output["sources"],
+                },
+                {},
+            )
+        )
+        assert not any("polarity contradicts" in iss for iss in vres.metadata.get("issues", []))
+    finally:
+        adapter_registry._adapters.pop("test-vad-q", None)
+
+    # Unsupported generic mock prompt must not report verified_success
+    with TestClient(app) as client:
+        r = client.post("/api/runs", json={"query": "Tell me an original joke about distributed tracing.", "mode": "balanced"})
+        assert r.status_code == 200
+        rid = r.json()["run_id"]
+        data = {}
+        for _ in range(40):
+            time.sleep(0.05)
+            data = client.get(f"/api/runs/{rid}").json()
+            if data.get("status") in ("completed", "failed", "abstained"):
+                break
+        assert data["receipt"]["evidence"][0]["task_outcome"] != "verified_success"

@@ -349,15 +349,20 @@ class EnhancedAnalyzer:
                 parts.append("independent verifier for evidence-gated diagnosis")
         elif task_type == "document_qa":
             components.append("mock-retrieval")
-            model_comp = (
-                strong_model
-                if mode == "high_assurance" or risk == "high"
-                else light_model
+            use_stronger = (
+                mode == "high_assurance"
+                or risk == "high"
+                or (is_comparison and complexity == "high")
             )
+            model_comp = strong_model if use_stronger else light_model
             components.append(model_comp)
             parts.append("retrieval for grounded passages")
             parts.append(f"{model_comp} model for cited synthesis")
-            if mode == "high_assurance" or risk == "high":
+            if (
+                mode == "high_assurance"
+                or risk == "high"
+                or (is_comparison and len(required_dimensions or []) >= 2 and mode != "fast")
+            ):
                 components.append("verifier")
                 parts.append("independent verifier for evidence grounding")
         elif task_type == "current_facts":

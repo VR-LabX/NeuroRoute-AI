@@ -414,7 +414,20 @@ export function formatVerificationSummary(
     receipt?.execution_mode === "demo_mock";
 
   if (runStatus === "failed" || outcome === "failed" || outcome === "timeout") {
-    const failedNames = checks.filter((c) => !c.passed).flatMap((c) => c.checks);
+    const failedEvidenceNames = Array.from(
+      new Set(
+        verificationList.flatMap((v) =>
+          (Array.isArray(v.evidence) ? (v.evidence as Array<Record<string, unknown>>) : [])
+            .filter((item) => item.status === "failed" || item.passed === false)
+            .map((item) => (typeof item.check === "string" ? item.check : ""))
+            .filter(Boolean)
+        )
+      )
+    );
+    const failedNames =
+      failedEvidenceNames.length > 0
+        ? failedEvidenceNames
+        : checks.filter((c) => !c.passed).flatMap((c) => c.checks);
     return {
       label: "Failed",
       tone: "failed",
@@ -451,11 +464,16 @@ export function formatVerificationSummary(
     };
   }
 
+  const taskOutcome = receipt?.evidence?.[0]?.task_outcome;
+
   if (outcome === "partially_verified" || (outcome === "verified" && uniqueInconclusive.length > 0)) {
     const parts: string[] = [];
     if (checkNames.length > 0) parts.push(`Passed: ${checkNames.join(", ")}.`);
     if (uniqueInconclusive.length > 0) parts.push(`Inconclusive: ${uniqueInconclusive.join(", ")}.`);
     if (uniqueUnsupported.length > 0) parts.push(`Unsupported: ${uniqueUnsupported.join(", ")}.`);
+    if (taskOutcome === "partial_success") {
+      parts.push("Task coverage was only partially supported by retrieved evidence.");
+    }
     return {
       label: "Partially verified",
       tone: "partial",
@@ -489,7 +507,9 @@ export function formatVerificationSummary(
     label: "Unverified",
     tone: "unverified",
     explanation: isMock
-      ? "Simulated local fallback executed; response was not independently verified against a live model."
+      ? taskOutcome === "partial_success"
+        ? "Simulated local fallback executed with partial evidence/scope; not independently verified against a live model."
+        : "Simulated local fallback executed; response was not independently verified against a live model."
       : checkNames.length > 0
       ? `Checks recorded (${checkNames.join(", ")}), but outcome remains unverified.`
       : "No independent verification gate verified the final response.",

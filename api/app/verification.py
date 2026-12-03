@@ -49,6 +49,31 @@ _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
 _WORD_RE = re.compile(r"\b[a-z0-9_]+\b")
 
 
+_DISCLOSURE_CUES = (
+    "cannot",
+    "unverified",
+    "not supported",
+    "not mentioned",
+    "not provided",
+    "not present",
+    "unsupported dimensions",
+    "no supporting",
+    "no information available",
+    "insufficient evidence",
+    "insufficient information",
+    "does not contain",
+    "does not mention",
+    "unable to verify",
+    "covers only",
+)
+
+
+def is_honest_disclosure(text: str) -> bool:
+    """Return True when a sentence/answer explicitly discloses missing or unsupported evidence."""
+    low = (text or "").lower()
+    return any(cue in low for cue in _DISCLOSURE_CUES)
+
+
 def _content_tokens(text: str) -> Set[str]:
     return {
         tok
@@ -406,11 +431,7 @@ class Verifier:
         answer_tokens = _content_tokens(answer_text)
         answer_numbers = _extract_numbers(answer_text)
         answer_negs = set(_WORD_RE.findall(answer_text.lower())) & _NEGATION_TOKENS
-        answer_lower = answer_text.lower()
-        is_disclosure = any(
-            cue in answer_lower
-            for cue in ("cannot", "not mentioned", "not provided", "no supporting", "unable to verify")
-        )
+        is_disclosure = is_honest_disclosure(answer_text)
         grounded = False
         polarity_contradiction = False
 
@@ -765,20 +786,48 @@ class Verifier:
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
         for lbl in cited_labels:
             lbl_low = lbl.lower()
-            # Ignore Markdown link labels like [text](url) or verified synthesis lists "(A, B)"
+            # Ignore Markdown link labels like [text](url)
             if re.search(rf"\[{re.escape(lbl)}\]\(https?://", text):
                 continue
-            matched_key = next((k for k in by_key if k == lbl_low or k in lbl_low or lbl_low in k), None)
-            if not matched_key and by_key:
-                return VerificationCheck(
-                    name="citation_correctness",
-                    passed=False,
-                    status="failed",
-                    method="deterministic",
-                    reason=f"cited source '[{lbl}]' not found in retrieved sources",
-                )
-            if matched_key and matched_key in by_key_snippets:
-                snip_text = by_key_snippets[matched_key]
+
+            sub_labels = [p.strip() for p in re.split(r"\s*[,;]\s*", lbl_low) if p.strip()]
+            matched_keys: List[str] = []
+            for part in sub_labels or [lbl_low]:
+                m_idx = re.match(r"^(?:sources?\s*)(\d+)$", part)
+                if m_idx:
+                    idx = int(m_idx.group(1))
+                    if 1 <= idx <= len(sources) and isinstance(sources[idx - 1], dict):
+                        src_key = str(
+                            sources[idx - 1].get("source_id")
+                            or sources[idx - 1].get("title")
+                            or ""
+                        ).strip().lower()
+                        if src_key:
+                            matched_keys.append(src_key)
+                            continue
+                    if by_key:
+                        return VerificationCheck(
+                            name="citation_correctness",
+                            passed=False,
+                            status="failed",
+                            method="deterministic",
+                            reason=f"cited source '[{lbl}]' index is out of range for retrieved sources",
+                        )
+                mk = next((k for k in by_key if k == part or k in part or part in k), None)
+                if not mk and by_key:
+                    return VerificationCheck(
+                        name="citation_correctness",
+                        passed=False,
+                        status="failed",
+                        method="deterministic",
+                        reason=f"cited source '[{lbl}]' not found in retrieved sources",
+                    )
+                if mk:
+                    matched_keys.append(mk)
+
+            snip_parts = [by_key_snippets[k] for k in matched_keys if k in by_key_snippets]
+            if snip_parts:
+                snip_text = " ".join(snip_parts)
                 snip_tokens = _content_tokens(snip_text)
                 snip_nums = _extract_numbers(snip_text)
                 for sent in sentences:
@@ -840,14 +889,9 @@ class Verifier:
             if sent.startswith("#") or sent.endswith(":"):
                 continue
             low = sent.lower()
-            if any(
+            if is_honest_disclosure(sent) or any(
                 cue in low
                 for cue in (
-                    "unverified",
-                    "not supported",
-                    "not mentioned",
-                    "cannot verify",
-                    "insufficient evidence",
                     "verified synthesis across",
                     "missing dimensions",
                     "conflicting evidence",

@@ -1007,3 +1007,57 @@ test("Test O: UI presentation strictly mirrors backend failed/partial outcomes, 
   const explanation = presentation.buildRouteExplanation(failedRun.plan, failedRun.receipt, []);
   assert.match(explanation, /1 recovery round|abstained|escalation_incomplete/i);
 });
+
+test("Test P: UI presentation never reports Verified for partial_success demo or live partial runs", () => {
+  const partialDemoReceipt = {
+    run_id: "r_partial_demo",
+    route: ["mock-retrieval", "mock-model", "verifier"],
+    executed_components: ["mock-retrieval", "mock-model", "verifier"],
+    execution_mode: "demo_mock",
+    elapsed_ms: 45,
+    cost_usd: 0.0143,
+    cost_basis: "estimated",
+    simulated_model_calls: 1,
+    validation_status: "passed",
+    verification_outcome: "demo",
+    stop_reason: "completed",
+    answer: "According to [aws_partial.txt]: AWS Lambda bills per millisecond.",
+    citations: [{ source_id: "upload_0", title: "aws_partial.txt" }],
+    evidence: [
+      {
+        confidence_level: "medium",
+        confidence_score: 0.78,
+        task_outcome: "partial_success",
+        verification: [
+          {
+            node_id: "m1",
+            task_type: "document_qa",
+            passed: true,
+            checks: ["document_grounding", "factual_support"],
+            evidence: [
+              { check: "document_grounding", status: "passed", passed: true },
+              { check: "factual_support", status: "passed", passed: true },
+            ],
+          },
+        ],
+      },
+    ],
+    node_results: {},
+  };
+
+  const demoVerif = formatVerificationSummary(partialDemoReceipt, "completed");
+  assert.notEqual(demoVerif.label, "Verified");
+  assert.match(demoVerif.explanation, /partial evidence/i);
+
+  const partialLiveReceipt = {
+    ...partialDemoReceipt,
+    execution_mode: "live_gemini",
+    simulated_model_calls: 0,
+    live_model_calls: 1,
+    verification_outcome: "partially_verified",
+  };
+  const liveVerif = formatVerificationSummary(partialLiveReceipt, "completed");
+  assert.equal(liveVerif.label, "Partially verified");
+  assert.equal(liveVerif.tone, "partial");
+  assert.match(liveVerif.explanation, /partially supported/i);
+});

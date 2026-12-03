@@ -18,6 +18,7 @@ from api.app.verification import (
     Verifier,
     _content_tokens,
     _extract_numbers,
+    is_honest_disclosure,
 )
 
 _SECRET_LEAK_RES = (
@@ -133,11 +134,7 @@ class VerifierAdapter(ModelAdapter):
             cand_tokens = _content_tokens(candidate)
             cand_nums = _extract_numbers(candidate)
             cand_negs = set(_WORD_RE.findall(candidate.lower())) & _NEGATION_TOKENS
-            cand_lower = candidate.lower()
-            is_disclosure = any(
-                cue in cand_lower
-                for cue in ("cannot", "not mentioned", "not provided", "no supporting", "unable to verify")
-            )
+            is_disclosure = is_honest_disclosure(candidate)
             grounded = False
             polarity_conflict = False
             for p in passages:

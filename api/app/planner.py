@@ -216,7 +216,11 @@ def plan_run(
                     "is_comparison": analysis.is_comparison,
                 },
                 depends_on=list(parallel_deps),
-                timeout_ms=10000,
+                timeout_ms=(
+                    15000
+                    if model_comp in ("gemini-model", "gemini-model-light", "hf-model", "hf-model-light")
+                    else 10000
+                ),
                 max_retries=1 if len(parallel_deps) > 0 else 2,
                 validators=["schema_check"],
             )

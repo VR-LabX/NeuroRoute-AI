@@ -92,6 +92,16 @@ class ConfidenceChecker:
         source_support_passed = False
         arithmetic_check_status = "not_applicable"
         consistency_status = "single_output"
+        has_partial_evidence = any(
+            isinstance(r.get("output"), dict)
+            and isinstance(r["output"].get("evidence_assessment"), dict)
+            and (
+                r["output"]["evidence_assessment"].get("quality") == "partial"
+                or bool(r["output"]["evidence_assessment"].get("missing_dimensions"))
+                or bool(r["output"]["evidence_assessment"].get("freshness_stale"))
+            )
+            for r in results.values()
+        )
         for vr in verification_results or []:
             checks = getattr(vr, "checks", None) or (
                 vr.get("checks", []) if isinstance(vr, dict) else []
@@ -100,6 +110,10 @@ class ConfidenceChecker:
                 c_name = getattr(c, "name", None) or (c.get("name") if isinstance(c, dict) else "")
                 c_status = getattr(c, "status", None) or (c.get("status") if isinstance(c, dict) else "")
                 c_passed = getattr(c, "passed", True) if not isinstance(c, dict) else c.get("passed", True)
+                c_ev = getattr(c, "evidence", None) if not isinstance(c, dict) else c.get("evidence")
+                if c_name == "evidence_relevance" and isinstance(c_ev, dict):
+                    if c_ev.get("quality") == "partial" or c_ev.get("missing_dimensions"):
+                        has_partial_evidence = True
                 if not c_passed or c_status == "failed":
                     has_failed_check = True
                 elif c_status == "inconclusive":
@@ -183,6 +197,10 @@ class ConfidenceChecker:
         if has_inconclusive:
             score = min(score, 0.78)
             evidence.append("consistency check inconclusive (paraphrased outputs)")
+
+        if has_partial_evidence:
+            score = min(score, 0.78)
+            evidence.append("evidence only partially covers requested scope")
 
         if has_failed_check:
             score = min(score, 0.45)

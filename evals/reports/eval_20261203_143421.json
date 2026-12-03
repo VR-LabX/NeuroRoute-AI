@@ -1,0 +1,321 @@
+{
+  "generated_at": "2026-12-03T14:34:21.034734Z",
+  "dataset_version": "live-smoke",
+  "baseline_version": "fixed-stronger-v1",
+  "policy_version": "v1_incumbent (routing-policy-v1.2)",
+  "model_config": {
+    "baseline": "fixed-stronger-v1 (gemini-3.1-flash-lite)",
+    "adaptive": "calculator + mock-retrieval + multimodal-processor + active model tiers + verifier"
+  },
+  "execution_mode_summary": {
+    "live_cases": 1,
+    "mock_cases": 0,
+    "deterministic_cases": 0,
+    "baseline_live_cases": 0,
+    "baseline_mock_cases": 0,
+    "live_inference_available": true,
+    "small_sample": true,
+    "p95_sample_adequate": false,
+    "sample_size_warning": "Small sample size (n=1): insufficient for strong statistical conclusions.",
+    "limitation_note": "Live LLM inference ran for live cases (provider-metered only when usage/pricing is known); mock/estimated costs are simulated estimates, not actual provider billing."
+  },
+  "evaluation_methodology": "Paired evaluation on identical cases and case IDs with identical permitted attachments and zero ground-truth leakage. Arithmetic uses exact numeric comparison; open-ended/document answers use normalized substring/token-overlap checks with negation-conflict guards (a heuristic substitute for human/LLM grading, whose limitations are preserved in the report). Confidence intervals use paired Student-t (95%); live metered, estimated mock, and deterministic 0-LLM executions are separated.",
+  "baseline": {
+    "total_cases": 1,
+    "correct_count": 0,
+    "incorrect_count": 1,
+    "missing_correctness_count": 0,
+    "failure_count": 1,
+    "accuracy": 0.0,
+    "non_simulated_accuracy": 0.0,
+    "simulated_plumbing_count": 0,
+    "arithmetic_strict_accuracy": null,
+    "arithmetic_semantic_accuracy": null,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.0,
+    "failure_rate": 1.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "total_retries": 0,
+    "mean_retries": 0,
+    "total_tool_executions": 0,
+    "mean_tool_executions": 0,
+    "verification_pass_rate": null,
+    "p50_latency_ms": 1116,
+    "p95_latency_ms": 1116,
+    "p95_sample_adequate": false,
+    "mean_latency_ms": 1116,
+    "mean_cost_usd": null,
+    "total_cost_usd": null,
+    "known_cost_case_count": 0,
+    "missing_cost_case_count": 1,
+    "mean_model_calls": 0,
+    "cost_basis_distribution": {
+      "unavailable": 1
+    },
+    "execution_mode_distribution": {
+      "failed": 1
+    },
+    "mock_case_count": 0,
+    "live_case_count": 0,
+    "deterministic_case_count": 0,
+    "live_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mock_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "deterministic_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mean_confidence_correct": null,
+    "mean_confidence_incorrect": null,
+    "evidence_support_rate": null
+  },
+  "adaptive": {
+    "total_cases": 1,
+    "correct_count": 0,
+    "incorrect_count": 1,
+    "missing_correctness_count": 0,
+    "failure_count": 0,
+    "accuracy": 0.0,
+    "non_simulated_accuracy": 0.0,
+    "simulated_plumbing_count": 0,
+    "arithmetic_strict_accuracy": null,
+    "arithmetic_semantic_accuracy": null,
+    "abstention_rate": 0.0,
+    "escalation_rate": 0.0,
+    "failure_rate": 0.0,
+    "timeout_rate": 0.0,
+    "budget_violation_count": 0,
+    "total_retries": 0,
+    "mean_retries": 0,
+    "total_tool_executions": 0,
+    "mean_tool_executions": 0,
+    "verification_pass_rate": 1.0,
+    "p50_latency_ms": 1536,
+    "p95_latency_ms": 1536,
+    "p95_sample_adequate": false,
+    "mean_latency_ms": 1536,
+    "mean_cost_usd": null,
+    "total_cost_usd": null,
+    "known_cost_case_count": 0,
+    "missing_cost_case_count": 1,
+    "mean_model_calls": 1,
+    "cost_basis_distribution": {
+      "unavailable": 1
+    },
+    "execution_mode_distribution": {
+      "live": 1
+    },
+    "mock_case_count": 0,
+    "live_case_count": 1,
+    "deterministic_case_count": 0,
+    "live_summary": {
+      "count": 1,
+      "accuracy": 0.0,
+      "mean_latency_ms": 1536,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mock_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "deterministic_summary": {
+      "count": 0,
+      "accuracy": null,
+      "mean_latency_ms": null,
+      "metered_mean_cost_usd": null,
+      "estimated_mean_cost_usd": null
+    },
+    "mean_confidence_correct": null,
+    "mean_confidence_incorrect": 0.55,
+    "evidence_support_rate": null
+  },
+  "category_breakdown": {
+    "general": {
+      "count": 1,
+      "baseline_correct": 0,
+      "adaptive_correct": 0,
+      "baseline_accuracy": 0.0,
+      "adaptive_accuracy": 0.0,
+      "baseline_mean_cost_usd": null,
+      "adaptive_mean_cost_usd": null,
+      "baseline_evidence_support_rate": null,
+      "adaptive_evidence_support_rate": null,
+      "adaptive_abstention_count": 0,
+      "adaptive_escalation_count": 0
+    }
+  },
+  "comparison": {
+    "accuracy_delta": 0.0,
+    "latency_delta_ms": 420.0,
+    "p50_latency_delta_ms": 420.0,
+    "p95_latency_delta_ms": null,
+    "cost_delta_usd": null,
+    "total_cost_delta_usd": null,
+    "model_calls_delta": 1.0,
+    "escalation_rate_delta": 0.0,
+    "abstention_rate_delta": 0.0,
+    "sample_size": 1,
+    "evaluated_pairs": 1,
+    "missing_or_failed_pairs": 0,
+    "adaptive_wins": 0,
+    "ties": 1,
+    "losses": 0,
+    "accuracy_delta_ci95": null,
+    "cost_delta_ci95": null,
+    "latency_delta_ci95_ms": null,
+    "ci_method": "paired_student_t_95",
+    "statistically_significant": false,
+    "small_sample": true,
+    "sample_size_note": "Small sample size (n=1 < 10): results are preliminary and not sufficient for strong statistical claims.",
+    "assumptions": "Paired Student-t 95% confidence interval assumes independent benchmark items; statistical significance is only flagged when evaluated_pairs >= 10 and the 95% CI excludes 0."
+  },
+  "case_comparisons": [
+    {
+      "case_id": "live_gen_1",
+      "baseline_case_id": "live_gen_1",
+      "adaptive_case_id": "live_gen_1",
+      "category": "general",
+      "query": "In one short sentence, what does HTTP 429 mean?",
+      "mode": "balanced",
+      "baseline": {
+        "case_id": "live_gen_1",
+        "correctness": "incorrect",
+        "correctness_method": "execution_failed",
+        "cost_usd": null,
+        "cost_basis": "unavailable",
+        "elapsed_ms": 1116,
+        "model_calls": 0,
+        "tool_executions": 0,
+        "escalated": false,
+        "abstained": false,
+        "components_used": [
+          "gemini-model"
+        ],
+        "evidence_support": null,
+        "execution_mode": "failed",
+        "provider": "gemini",
+        "status": "failed",
+        "error": "Gemini provider error (HTTP 503) for 'gemini-3.1-flash-lite': {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.\",\n    \"status\": \"UNAVAILABLE\"\n  }\n}"
+      },
+      "adaptive": {
+        "case_id": "live_gen_1",
+        "correctness": "incorrect",
+        "correctness_method": "token_overlap_heuristic",
+        "cost_usd": null,
+        "cost_basis": "unavailable",
+        "elapsed_ms": 1536,
+        "model_calls": 1,
+        "tool_executions": 0,
+        "escalated": false,
+        "abstained": false,
+        "verification_outcome": "unverified",
+        "stop_reason": "completed",
+        "components_used": [
+          "gemini-model-light"
+        ],
+        "evidence_support": null,
+        "confidence_level": "medium",
+        "execution_mode": "live",
+        "provider": "gemini",
+        "retries": 0,
+        "status": "completed",
+        "error": null
+      }
+    }
+  ],
+  "cases": {
+    "baseline": [
+      {
+        "baseline_version": "fixed-stronger-v1",
+        "output": null,
+        "error": "Gemini provider error (HTTP 503) for 'gemini-3.1-flash-lite': {\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.\",\n    \"status\": \"UNAVAILABLE\"\n  }\n}",
+        "elapsed_ms": 1116,
+        "cost_usd": null,
+        "cost_basis": "unavailable",
+        "model_calls": 0,
+        "live_model_calls": 0,
+        "simulated_model_calls": 0,
+        "tool_executions": 0,
+        "retries": 0,
+        "components_used": [
+          "gemini-model"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": null,
+        "provider": "gemini",
+        "model": "gemini-3.1-flash-lite",
+        "execution_mode": "failed",
+        "status": "failed",
+        "correctness": "incorrect",
+        "correctness_method": "execution_failed",
+        "simulated_plumbing_only": false,
+        "arithmetic_semantic_correct": null,
+        "evidence_support": null,
+        "stop_reason": null,
+        "confidence_level": null,
+        "confidence_score": null,
+        "budget_violation": false,
+        "case_id": "live_gen_1"
+      }
+    ],
+    "adaptive": [
+      {
+        "run_id": "eval_1796308459491804",
+        "output": "HTTP 429 means the user has sent too many requests in a given amount of time and is being rate-limited by the server.",
+        "error": null,
+        "elapsed_ms": 1536,
+        "cost_usd": null,
+        "cost_basis": "unavailable",
+        "model_calls": 1,
+        "live_model_calls": 1,
+        "simulated_model_calls": 0,
+        "tool_executions": 0,
+        "retries": 0,
+        "components_used": [
+          "gemini-model-light"
+        ],
+        "escalated": false,
+        "abstained": false,
+        "verification_passed": true,
+        "verification_outcome": "unverified",
+        "stop_reason": "completed",
+        "confidence_level": "medium",
+        "confidence_score": 0.55,
+        "sources": [],
+        "provider": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "execution_mode": "live",
+        "simulated_multimodal": false,
+        "status": "completed",
+        "correctness": "incorrect",
+        "correctness_method": "token_overlap_heuristic",
+        "simulated_plumbing_only": false,
+        "arithmetic_semantic_correct": null,
+        "evidence_support": null,
+        "budget_violation": false,
+        "case_id": "live_gen_1"
+      }
+    ]
+  },
+  "report_id": "eval_20261203_143421"
+}

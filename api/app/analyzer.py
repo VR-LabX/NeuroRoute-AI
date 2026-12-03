@@ -107,7 +107,9 @@ def extract_arithmetic_expression(query: str) -> Optional[str]:
     try:
         eval_arithmetic(candidate)
         return candidate
-    except (CalculatorError, SyntaxError, ZeroDivisionError, ValueError):
+    except ZeroDivisionError:
+        return candidate
+    except (CalculatorError, SyntaxError, ValueError):
         return None
 
 
