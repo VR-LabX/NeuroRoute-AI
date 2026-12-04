@@ -290,17 +290,38 @@ def assess_evidence_quality(
                 if any(tok.startswith(stem) or stem.startswith(tok[:-1] if tok.endswith("s") and len(tok) > 3 else tok) for tok in combined_tokens if len(tok) >= 4) and len(stem) >= 4:
                     matched_here.append(e)
 
-        is_uploaded = sid in uploaded_ids
+        is_uploaded = (
+            sid in uploaded_ids
+            or str(p.get("source_url") or "").startswith("upload://")
+            or sid.startswith("upload_")
+        )
+        is_vector_match = p.get("similarity_metric") == "cosine_similarity"
+        sim_score = float(p.get("similarity_score") or 0.0) if is_vector_match else 0.0
+        distinctive_entities = [
+            e
+            for e in entities
+            if any(ch.isdigit() for ch in e)
+            or "_" in e
+            or "." in e
+            or re.search(rf"\b{re.escape(e.upper())}\b", query)
+            or re.search(rf"\b[A-Z][A-Za-z0-9\-]*{re.escape(e[1:]) if len(e) > 1 else ''}\b", query)
+        ]
+
         if not entities:
-            is_relevant = bool(combined_tokens)
+            is_relevant = bool(combined_tokens) and (
+                is_uploaded or not is_vector_match or sim_score >= 0.25
+            )
         elif matched_here:
-            is_relevant = True
+            is_relevant = (not is_vector_match) or sim_score >= 0.15 or is_uploaded
         elif is_uploaded:
             # Uploaded docs may answer pronoun/contextual questions like "What does the document say?"
             q_generic_content = {
                 t for t in _WORD_RE.findall(query.lower()) if len(t) >= 3 and t not in ("the", "and", "for", "what", "does", "say", "about", "from", "with", "this", "that")
             }
-            is_relevant = bool(q_generic_content & combined_tokens) or len(entities) == 0
+            is_relevant = bool(q_generic_content & combined_tokens) or len(entities) == 0 or sim_score >= 0.30
+        elif is_vector_match and sim_score >= 0.40 and not distinctive_entities:
+            # Conceptual paraphrase retrieved via dense vector similarity (no unmatched proper nouns/codes)
+            is_relevant = True
         else:
             is_relevant = False
 

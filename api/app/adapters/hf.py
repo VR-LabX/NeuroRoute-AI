@@ -329,6 +329,7 @@ class HuggingFaceAdapter(ModelAdapter):
         usage = {
             "prompt_tokens": int(raw_usage.get("prompt_tokens") or len(prompt.split())),
             "completion_tokens": int(raw_usage.get("completion_tokens") or len(text.split())),
+            "usage_basis": "provider_reported" if raw_usage else "estimated",
         }
         duration_ms = int((time.monotonic() - start) * 1000)
 
@@ -402,11 +403,15 @@ class HuggingFaceAdapter(ModelAdapter):
 
         context_parts: List[str] = []
         if passages:
-            formatted = "\n".join(
-                f"- [{p.get('source_title', 'Source')}]: {p.get('snippet', '')}"
-                for p in passages[:4]
-            )
-            context_parts.append(f"Retrieved evidence:\n{formatted}")
+            lines = []
+            for p in passages[:4]:
+                ref_parts = [str(p.get("filename") or p.get("source_title") or "Source")]
+                if isinstance(p.get("page_number"), int) and p["page_number"] > 0:
+                    ref_parts.append(f"p.{p['page_number']}")
+                if p.get("chunk_id"):
+                    ref_parts.append(str(p["chunk_id"]))
+                lines.append(f"- [{' | '.join(ref_parts)}]: {p.get('snippet', '')}")
+            context_parts.append(f"Retrieved evidence:\n{'\n'.join(lines)}")
         elif research_cov == "empty" and task_type in ("document_qa", "technical_diagnosis", "current_facts"):
             context_parts.append(
                 "Evidence status: empty (no supporting sources were retrieved for this request)."
@@ -434,7 +439,9 @@ class HuggingFaceAdapter(ModelAdapter):
         )
         sys_msg = (
             "You are the NeuroRoute Solver. Answer clearly using ONLY the retrieved evidence and explicit "
-            "context passed to you. Do not fabricate citations or claim external sources when context is empty."
+            "context passed to you. Cite sources by document name (and page/chunk when provided), distinguish claims "
+            "supported by retrieved passages from derived inferences, and explicitly note information not found in "
+            "retrieved evidence. Do not fabricate citations, pages, or claim external sources when context is empty."
             if has_evidence_scope
             else "You are the NeuroRoute Solver. Answer the user's question clearly, accurately, and concisely. "
             "Do not fabricate citations or claim external documents were read when none were provided."

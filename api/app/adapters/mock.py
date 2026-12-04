@@ -15,53 +15,99 @@ from api.app.adapters.base import AdapterResult, ModelAdapter, registry as _regi
 from packages.shared_schemas.schemas import NodeResult
 
 
+def _format_passage_ref(p: Dict[str, Any]) -> str:
+    """Format an honest provenance tag from actual retrieved metadata (no fabricated pages)."""
+    title = str(p.get("filename") or p.get("source_title") or p.get("source_id") or "Source")
+    details: List[str] = []
+    page_num = p.get("page_number")
+    if isinstance(page_num, int) and page_num > 0:
+        details.append(f"p. {page_num}")
+    chunk_id = p.get("chunk_id")
+    if chunk_id:
+        details.append(str(chunk_id))
+    return f"[{title} ({', '.join(details)})]" if details else f"[{title}]"
+
+
 def _synthesize_from_passages(
     prompt: str,
     passages: List[Dict[str, Any]],
     evidence_assessment: Dict[str, Any] | None = None,
 ) -> str:
-    """Build a concise, cited answer directly from retrieved passages."""
+    """Build a cited answer distinguishing supported claims, derived inferences, and gaps."""
     q_words = [w for w in re.findall(r"[a-z0-9_]+", prompt.lower()) if len(w) > 3]
 
-    def score_passage(p: Dict[str, Any]) -> int:
+    def score_passage(p: Dict[str, Any]) -> tuple[float, int]:
         snip = p.get("snippet", "").lower()
         title = str(p.get("source_title", "")).lower()
-        return sum(1 for w in q_words if w in snip or w in title)
+        vec_sim = float(p.get("similarity_score") or 0.0)
+        lex_hits = sum(1 for w in q_words if w in snip or w in title)
+        return (vec_sim, lex_hits)
 
     ranked = sorted(passages, key=score_passage, reverse=True)
     best = ranked[0]
-    title = best.get("source_title") or best.get("source_id") or "Source"
+    best_ref = _format_passage_ref(best)
     snippet = best.get("snippet", "").strip()
 
-    # Prefer a second passage from a different source (e.g. logs + docs)
+    # Prefer a distinct second passage (different source or chunk_id) when available
     second = next(
-        (p for p in ranked[1:] if p.get("source_id") != best.get("source_id") and p.get("snippet")),
-        ranked[1] if len(ranked) > 1 and ranked[1].get("snippet") else None,
+        (
+            p
+            for p in ranked[1:]
+            if p.get("source_id") != best.get("source_id") and p.get("snippet")
+        ),
+        next(
+            (
+                p
+                for p in ranked[1:]
+                if p.get("chunk_id") != best.get("chunk_id") and p.get("snippet")
+            ),
+            None,
+        ),
     )
-    parts: List[str] = [f"According to [{title}]: {snippet}"]
+    parts: List[str] = [
+        "**Claims supported by retrieved passages:**",
+        f"According to {best_ref}: {snippet}",
+    ]
     if second:
-        second_title = second.get("source_title") or second.get("source_id") or "Source"
-        parts.append(f"Additional context from [{second_title}]: {second.get('snippet', '').strip()}")
+        second_ref = _format_passage_ref(second)
+        parts.append(f"Additional context from {second_ref}: {second.get('snippet', '').strip()}")
 
+    # Grounded synthesis anchored in terms present inside the retrieved passages
+    key_terms = [
+        tok
+        for tok in dict.fromkeys(re.findall(r"\b[a-zA-Z0-9_.\-]{4,}\b", snippet))
+        if tok.lower() not in {"that", "this", "with", "from", "have", "were", "will", "into"}
+    ][:4]
+    if key_terms:
+        parts.append(
+            "**Inference derived from retrieved passages:**\n"
+            f"Taken together, {best_ref} supports claims directly involving {', '.join(key_terms)}."
+        )
+
+    gaps: List[str] = []
     if isinstance(evidence_assessment, dict):
         conflicts = evidence_assessment.get("conflicts") or []
         if conflicts:
-            parts.append(
-                "Note on conflicting evidence: "
+            gaps.append(
+                "Conflicting evidence detected: "
                 + "; ".join(c.get("detail", "sources disagree") for c in conflicts[:2])
                 + ". Additional verification is required before treating a single figure as certain."
             )
         missing_dims = evidence_assessment.get("missing_dimensions") or []
         if missing_dims:
-            parts.append(
-                "Unsupported dimensions (not present in retrieved evidence): "
+            gaps.append(
+                "Missing dimensions (not found in retrieved evidence): "
                 + ", ".join(missing_dims)
                 + "."
             )
         if evidence_assessment.get("freshness_stale"):
-            parts.append(
+            gaps.append(
                 "Freshness limitation: retrieved evidence is older and current sources could not be confirmed."
             )
+
+    if gaps:
+        parts.append("**Not found in retrieved evidence / limitations:**\n" + "\n".join(gaps))
+
     return "\n\n".join(parts)
 
 
@@ -157,7 +203,11 @@ class MockModelAdapter(ModelAdapter):
                 provider="mock",
                 model=model_config.get("model", self.name),
                 tier=self.tier,
-                usage={"prompt_tokens": max(1, len(prompt.split())), "completion_tokens": len(output.split())},
+                usage={
+                    "prompt_tokens": max(1, len(prompt.split())),
+                    "completion_tokens": len(output.split()),
+                    "usage_basis": "simulated",
+                },
                 cost_usd=0.0008,
                 cost_basis="estimated",
                 duration_ms=duration_ms,
@@ -172,7 +222,11 @@ class MockModelAdapter(ModelAdapter):
                 provider="mock",
                 model=model_config.get("model", self.name),
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 9},
+                usage={
+                    "prompt_tokens": len(prompt.split()),
+                    "completion_tokens": 9,
+                    "usage_basis": "simulated",
+                },
                 cost_usd=0.0008,
                 cost_basis="estimated",
                 duration_ms=duration_ms,
@@ -219,6 +273,7 @@ class MockModelAdapter(ModelAdapter):
         usage = {
             "prompt_tokens": max(1, len(prompt.split())),
             "completion_tokens": max(1, len(output.split())),
+            "usage_basis": "simulated",
         }
         return AdapterResult(
             output=output,

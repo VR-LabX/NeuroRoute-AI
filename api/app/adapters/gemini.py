@@ -300,11 +300,15 @@ class GeminiAdapter(ModelAdapter):
 
         context_parts: List[str] = []
         if passages:
-            formatted = "\n".join(
-                f"- [{p.get('source_title', 'Source')}]: {p.get('snippet', '')}"
-                for p in passages[:4]
-            )
-            context_parts.append(f"Retrieved evidence:\n{formatted}")
+            lines = []
+            for p in passages[:4]:
+                ref_parts = [str(p.get("filename") or p.get("source_title") or "Source")]
+                if isinstance(p.get("page_number"), int) and p["page_number"] > 0:
+                    ref_parts.append(f"p.{p['page_number']}")
+                if p.get("chunk_id"):
+                    ref_parts.append(str(p["chunk_id"]))
+                lines.append(f"- [{' | '.join(ref_parts)}]: {p.get('snippet', '')}")
+            context_parts.append(f"Retrieved evidence:\n{'\n'.join(lines)}")
         elif research_cov == "empty" and task_type in ("document_qa", "technical_diagnosis", "current_facts"):
             context_parts.append(
                 "Evidence status: empty (no retrieved passages or live search results matched this request)."
@@ -344,7 +348,9 @@ class GeminiAdapter(ModelAdapter):
         )
         system_instruction = (
             "You are the NeuroRoute Solver. Answer clearly using ONLY the retrieved evidence, "
-            "attached media, and explicit context provided here. Do not invent citations or claim "
+            "attached media, and explicit context provided here. Cite sources by document name (and page/chunk when provided), "
+            "distinguish claims directly supported by retrieved passages from derived inferences, and explicitly note "
+            "any requested information not found in the retrieved evidence. Do not invent citations, page numbers, or claim "
             "missing sources were verified. If evidence status is empty for a document/source question, "
             "explicitly disclose that no supporting sources were provided."
             if has_evidence_scope
@@ -544,6 +550,7 @@ class GeminiAdapter(ModelAdapter):
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "usage_basis": "provider_reported" if usage_metered else "estimated",
         }
 
         rate_keys = (

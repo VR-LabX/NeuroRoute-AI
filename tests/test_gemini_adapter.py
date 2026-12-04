@@ -114,7 +114,7 @@ async def test_gemini_mocked_success_and_executor_live_receipt():
                     Node(
                         node_id="ret_1",
                         component_type="retrieval",
-                        component="mock-retrieval",
+                        component="vector-retrieval",
                         input={"query": "neurons synapses"},
                         depends_on=[],
                     ),
@@ -126,7 +126,7 @@ async def test_gemini_mocked_success_and_executor_live_receipt():
                         depends_on=["ret_1"],
                     ),
                 ],
-                route=["mock-retrieval", "gemini-model-light"],
+                route=["vector-retrieval", "gemini-model-light"],
                 dependencies={"task_type": "document_qa", "mode": "balanced"},
             )
             run = Run(run_id="r_gemini_ok", mode="balanced")
@@ -380,7 +380,7 @@ async def test_gemini_opt_in_live_inference():
             run_id="r_live_optin_doc",
             bypass_active_policy=True,
         )
-        assert doc_plan.route == ["mock-retrieval", "gemini-model-light"]
+        assert doc_plan.route == ["vector-retrieval", "gemini-model-light"]
 
         ex = BoundedExecutor(Run(run_id="r_live_optin_doc", mode="balanced"), doc_plan)
         await ex.execute()

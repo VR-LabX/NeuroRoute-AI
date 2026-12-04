@@ -60,7 +60,7 @@ def test_escalate_document_qa_without_retrieval():
     )
     assert decision["action"] == "escalate"
     assert len(decision["additional_nodes"]) == 2  # retrieval + stronger model
-    assert any(n.component == "mock-retrieval" for n in decision["additional_nodes"])
+    assert any(n.component == "vector-retrieval" for n in decision["additional_nodes"])
     assert any(n.component == "mock-model-stronger" for n in decision["additional_nodes"])
 
 

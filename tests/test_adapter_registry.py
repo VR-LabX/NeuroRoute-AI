@@ -58,7 +58,7 @@ def test_global_registry_has_mock_adapters():
     names = registry.list()
     assert "mock-model" in names
     assert "mock-model-stronger" in names
-    assert "mock-retrieval" in names
+    assert "vector-retrieval" in names
 
 
 def test_mock_adapter_interface():

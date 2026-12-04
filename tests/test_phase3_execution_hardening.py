@@ -349,7 +349,7 @@ async def test_unpriced_completed_model_keeps_receipt_cost_unavailable():
     r_node = Node(
         node_id="r1",
         component_type="retrieval",
-        component="mock-retrieval",
+        component="vector-retrieval",
         input={"query": "neurons synapses"},
     )
     m_node = Node(
@@ -362,7 +362,7 @@ async def test_unpriced_completed_model_keeps_receipt_cost_unavailable():
     plan = Plan(
         run_id="p3-unpriced",
         nodes=[r_node, m_node],
-        route=["mock-retrieval", "gemini-model-light"],
+        route=["vector-retrieval", "gemini-model-light"],
         dependencies={"task_type": "document_qa", "mode": "balanced"},
     )
     ex = BoundedExecutor(Run(run_id="p3-unpriced", mode="balanced", plan=plan), plan)

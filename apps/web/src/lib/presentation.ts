@@ -18,13 +18,21 @@ export interface VerificationSummary {
 export interface EvidenceSourceItem {
   sourceId: string;
   title: string;
+  filename?: string | null;
   url: string | null;
   timestamp: string | null;
   snippet: string | null;
+  pageNumbers?: number[];
+  chunkIds?: string[];
+  similarityScore?: number | null;
+  similarityMetric?: string | null;
+  supportsAnswer?: "supported" | "unconfirmed" | "unsupported";
 }
 
 export interface EvidenceSummary {
   retrievalExecuted: boolean;
+  retrievalError: string | null;
+  unsupportedByDocuments: boolean;
   sources: EvidenceSourceItem[];
   groundedByVerification: boolean | null;
   statusNote: string;
@@ -34,11 +42,20 @@ export interface PerformanceSummary {
   latencyDisplay: string;
   costDisplay: string;
   costBasisLabel: "Actual (provider metered)" | "Estimated" | "Unavailable";
+  tokenUsageBasisLabel: "Provider-reported" | "Estimated" | "Simulated" | "Mixed" | "Unavailable";
+  latencyBasisLabel:
+    | "Live provider timing"
+    | "Local deterministic timing"
+    | "Simulated local execution"
+    | "Mixed live + simulated"
+    | "Unavailable";
   executionModeLabel: string;
   isMockExecution: boolean;
   mockNote: string | null;
   modelCallsDisplay: string;
   tokensDisplay: string | null;
+  retrievalQueries: number;
+  retrievedSourcesCount: number;
   retriesCount: number;
 }
 
@@ -290,8 +307,34 @@ export function extractEvidenceSummary(
   const byKey = new Map<string, EvidenceSourceItem>();
   const allResults = { ...(run?.results || {}), ...(receipt?.node_results || {}) };
 
+  const retrievalNodeIds = new Set(
+    planNodes
+      .filter((n) => n.component_type === "retrieval" || n.component.includes("retrieval"))
+      .map((n) => n.node_id)
+  );
+  let retrievalError: string | null = null;
+  for (const [nid, res] of Object.entries(allResults)) {
+    const isRetNode = retrievalNodeIds.has(nid) || nid.startsWith("ret");
+    if (isRetNode && res?.status === "failed" && res.error) {
+      retrievalError = res.error;
+      break;
+    }
+  }
+
   // Collect passage snippets indexed by source_id
-  const snippetBySource = new Map<string, { snippet: string; url: string | null; title: string | null }>();
+  const snippetBySource = new Map<
+    string,
+    {
+      snippet: string;
+      url: string | null;
+      title: string | null;
+      filename: string | null;
+      pageNumbers: number[];
+      chunkIds: string[];
+      similarityScore: number | null;
+      similarityMetric: string | null;
+    }
+  >();
   for (const res of Object.values(allResults)) {
     const out = res?.output;
     if (out && typeof out === "object") {
@@ -302,12 +345,36 @@ export function extractEvidenceSummary(
         const sid = String(p.source_id || p.chunk_id || "");
         if (!sid) continue;
         const snippet = typeof p.snippet === "string" ? p.snippet : null;
-        if (snippet && !snippetBySource.has(sid)) {
-          snippetBySource.set(sid, {
-            snippet,
-            url: sanitizeExternalUrl(p.source_url),
-            title: typeof p.source_title === "string" ? p.source_title : null,
-          });
+        const pageNum = typeof p.page_number === "number" && p.page_number > 0 ? p.page_number : null;
+        const chunkId = typeof p.chunk_id === "string" && p.chunk_id ? p.chunk_id : null;
+        const simScore = typeof p.similarity_score === "number" ? p.similarity_score : null;
+        const simMetric = typeof p.similarity_metric === "string" ? p.similarity_metric : null;
+
+        const prev = snippetBySource.get(sid);
+        if (!prev) {
+          if (snippet) {
+            snippetBySource.set(sid, {
+              snippet,
+              url: sanitizeExternalUrl(p.source_url),
+              title: typeof p.source_title === "string" ? p.source_title : null,
+              filename: typeof p.filename === "string" ? p.filename : null,
+              pageNumbers: pageNum !== null ? [pageNum] : [],
+              chunkIds: chunkId !== null ? [chunkId] : [],
+              similarityScore: simScore,
+              similarityMetric: simMetric,
+            });
+          }
+        } else {
+          if (pageNum !== null && !prev.pageNumbers.includes(pageNum)) {
+            prev.pageNumbers.push(pageNum);
+          }
+          if (chunkId !== null && !prev.chunkIds.includes(chunkId)) {
+            prev.chunkIds.push(chunkId);
+          }
+          if (simScore !== null && (prev.similarityScore === null || simScore > prev.similarityScore)) {
+            prev.similarityScore = simScore;
+            prev.similarityMetric = simMetric;
+          }
         }
       }
     }
@@ -316,12 +383,19 @@ export function extractEvidenceSummary(
   for (const cit of receipt?.citations || []) {
     const sid = cit.source_id || cit.title;
     const extra = snippetBySource.get(cit.source_id);
+    const citPages = Array.isArray(cit.page_numbers) ? cit.page_numbers : [];
+    const citChunks = Array.isArray(cit.chunk_ids) ? cit.chunk_ids : [];
     byKey.set(sid, {
       sourceId: cit.source_id,
       title: cit.title || extra?.title || cit.source_id,
+      filename: cit.filename || extra?.filename || null,
       url: sanitizeExternalUrl(cit.url) || extra?.url || null,
       timestamp: cit.timestamp || null,
       snippet: extra?.snippet || null,
+      pageNumbers: citPages.length > 0 ? citPages : extra?.pageNumbers || [],
+      chunkIds: citChunks.length > 0 ? citChunks : extra?.chunkIds || [],
+      similarityScore: extra?.similarityScore ?? null,
+      similarityMetric: extra?.similarityMetric ?? null,
     });
   }
 
@@ -330,13 +404,35 @@ export function extractEvidenceSummary(
   const hasSupportedClaims = verificationEntries.some(
     (v) => v.passed && Array.isArray(v.supported_claims) && v.supported_claims.length > 0
   );
-  const sources = Array.from(byKey.values());
+  const answerLower = (receipt?.answer || "").toLowerCase();
+  const supportedClaimsText = verificationEntries
+    .flatMap((v) => (Array.isArray(v.supported_claims) ? v.supported_claims : []))
+    .join(" ")
+    .toLowerCase();
 
   let groundedByVerification: boolean | null = null;
   let statusNote = "";
-  if (sources.length === 0 && !retrievalExecuted) {
+  const unsupportedByDocuments =
+    receipt?.stop_reason === "abstained_insufficient_evidence" ||
+    receipt?.verification_outcome === "abstained" ||
+    (retrievalExecuted &&
+      verificationEntries.some((v) =>
+        Array.isArray(v.evidence)
+          ? (v.evidence as Array<Record<string, unknown>>).some(
+              (ev) =>
+                (ev.check === "document_grounding" || ev.check === "source_support") &&
+                (ev.status === "unsupported" || ev.status === "failed" || ev.passed === false)
+            )
+          : false
+      ));
+
+  const rawSources = Array.from(byKey.values());
+  if (retrievalError) {
+    groundedByVerification = false;
+    statusNote = `Vector retrieval failed (${retrievalError}); claims cannot be treated as document-grounded.`;
+  } else if (rawSources.length === 0 && !retrievalExecuted) {
     statusNote = "No retrieval component was executed for this request.";
-  } else if (sources.length === 0 && retrievalExecuted) {
+  } else if (rawSources.length === 0 && retrievalExecuted) {
     groundedByVerification = false;
     statusNote =
       "Retrieval ran, but no supporting source passages were returned; response is ungrounded.";
@@ -351,15 +447,34 @@ export function extractEvidenceSummary(
   ) {
     groundedByVerification = true;
     statusNote =
-      "Retrieved sources shown separately from the model-generated response below.";
+      "Document-derived statements are traced to the retrieved passages marked below.";
   } else {
     groundedByVerification = false;
     statusNote =
       "Sources were retrieved, but claims have not been independently verified against them.";
   }
 
+  const sources: EvidenceSourceItem[] = rawSources.map((src) => {
+    let supportsAnswer: "supported" | "unconfirmed" | "unsupported" = "unconfirmed";
+    if (hasFailedVerification || unsupportedByDocuments || retrievalError) {
+      supportsAnswer = "unsupported";
+    } else if (groundedByVerification === true) {
+      const snippetWords = (src.snippet || "")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 5);
+      const overlapsAnswerOrClaims =
+        snippetWords.length === 0 ||
+        snippetWords.some((w) => answerLower.includes(w) || supportedClaimsText.includes(w));
+      supportsAnswer = overlapsAnswerOrClaims ? "supported" : "unconfirmed";
+    }
+    return { ...src, supportsAnswer };
+  });
+
   return {
     retrievalExecuted,
+    retrievalError,
+    unsupportedByDocuments,
     sources,
     groundedByVerification,
     statusNote,
@@ -564,15 +679,59 @@ export function formatPerformanceSummary(receipt: Receipt | null | undefined): P
       ? `${usage.prompt_tokens ?? 0} in / ${usage.completion_tokens ?? 0} out`
       : null;
 
+  let tokenUsageBasisLabel: PerformanceSummary["tokenUsageBasisLabel"] = "Unavailable";
+  if (usage?.token_usage_basis === "provider_reported") {
+    tokenUsageBasisLabel = "Provider-reported";
+  } else if (usage?.token_usage_basis === "estimated") {
+    tokenUsageBasisLabel = "Estimated";
+  } else if (usage?.token_usage_basis === "simulated") {
+    tokenUsageBasisLabel = "Simulated";
+  } else if (usage?.token_usage_basis === "mixed") {
+    tokenUsageBasisLabel = "Mixed";
+  } else if (isMockExecution && (usage?.total_tokens ?? 0) > 0) {
+    tokenUsageBasisLabel = "Simulated";
+  } else if ((usage?.total_tokens ?? 0) > 0) {
+    tokenUsageBasisLabel = basis === "metered" ? "Provider-reported" : "Estimated";
+  }
+
+  let latencyBasisLabel: PerformanceSummary["latencyBasisLabel"] = "Unavailable";
+  const rawExecMode = receipt?.execution_mode || "";
+  if (usage?.latency_basis === "measured_live_provider") {
+    latencyBasisLabel = "Live provider timing";
+  } else if (usage?.latency_basis === "measured_local_deterministic") {
+    latencyBasisLabel = "Local deterministic timing";
+  } else if (usage?.latency_basis === "simulated_mock") {
+    latencyBasisLabel = "Simulated local execution";
+  } else if (usage?.latency_basis === "mixed") {
+    latencyBasisLabel = "Mixed live + simulated";
+  } else if (rawExecMode === "live_gemini" || rawExecMode === "live_gemini_multimodal" || rawExecMode === "live_hf") {
+    latencyBasisLabel = "Live provider timing";
+  } else if (rawExecMode === "deterministic") {
+    latencyBasisLabel = "Local deterministic timing";
+  } else if (rawExecMode === "demo_mock") {
+    latencyBasisLabel = "Simulated local execution";
+  } else if (rawExecMode === "mixed") {
+    latencyBasisLabel = "Mixed live + simulated";
+  }
+
+  const retrievalQueries = usage?.retrieval_queries ?? 0;
+  const retrievedSourcesCount = Array.isArray(usage?.retrieved_source_ids)
+    ? usage.retrieved_source_ids.length
+    : 0;
+
   return {
     latencyDisplay,
     costDisplay,
     costBasisLabel,
+    tokenUsageBasisLabel,
+    latencyBasisLabel,
     executionModeLabel,
     isMockExecution,
     mockNote,
     modelCallsDisplay: `${liveCalls} live · ${simCalls} sim · ${toolCalls} tools`,
     tokensDisplay,
+    retrievalQueries,
+    retrievedSourcesCount,
     retriesCount: receipt?.retry_count ?? 0,
   };
 }

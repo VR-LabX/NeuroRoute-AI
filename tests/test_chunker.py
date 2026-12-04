@@ -41,3 +41,11 @@ def test_chunk_overlap():
     # Consecutive chunks should have overlapping character ranges
     for i in range(len(chunks) - 1):
         assert chunks[i].end_char > chunks[i + 1].start_char
+
+
+def test_chunk_document_type_hints_resolve():
+    """Type annotations in chunker must resolve via typing.get_type_hints."""
+    import typing
+
+    hints = typing.get_type_hints(chunk_document)
+    assert "return" in hints

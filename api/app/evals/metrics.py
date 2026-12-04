@@ -119,6 +119,7 @@ def compute_case_result(
     case_expected: str | None,
     pipeline_output: dict[str, Any],
     expected_aliases: list[str] | None = None,
+    expected_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Compute per-case metrics comparing output to expected answer honestly."""
     output = pipeline_output.get("output")
@@ -140,7 +141,10 @@ def compute_case_result(
         correctness, correctness_method = _check_correctness_with_method(
             case_category, case_expected, output, expected_aliases=expected_aliases
         )
-    evidence_support = _check_evidence_support(case_category, pipeline_output)
+    relevant_source_hit = _check_relevant_source_hit(pipeline_output, expected_sources)
+    evidence_support = _check_evidence_support(
+        case_category, pipeline_output, expected_sources=expected_sources
+    )
     arith_semantic_match = _check_arithmetic_prose_match(case_category, case_expected, output)
 
     basis = pipeline_output.get("cost_basis", "unavailable")
@@ -159,15 +163,31 @@ def compute_case_result(
         else:
             exec_mode = "live"
 
+    from api.app.config import redact_secrets
+
+    raw_preview = redact_secrets(str(output)) if output is not None else None
+    output_preview = (
+        (raw_preview[:397] + "...") if (raw_preview and len(raw_preview) > 400) else raw_preview
+    )
+
     return {
         "correctness": correctness,
         "correctness_method": correctness_method,
         "simulated_plumbing_only": is_simulated_multimodal,
         "arithmetic_semantic_correct": arith_semantic_match,
         "evidence_support": evidence_support,
+        "relevant_source_hit": relevant_source_hit,
         "elapsed_ms": pipeline_output.get("elapsed_ms"),
         "cost_usd": pipeline_output.get("cost_usd"),
         "cost_basis": basis_str,
+        "cost_calculation_method": pipeline_output.get("cost_calculation_method"),
+        "prompt_tokens": int(pipeline_output.get("prompt_tokens") or 0),
+        "completion_tokens": int(pipeline_output.get("completion_tokens") or 0),
+        "total_tokens": int(pipeline_output.get("total_tokens") or 0),
+        "provider_reported_tokens": int(pipeline_output.get("provider_reported_tokens") or 0),
+        "token_usage_basis": pipeline_output.get("token_usage_basis", "unavailable"),
+        "retrieval_queries": int(pipeline_output.get("retrieval_queries") or 0),
+        "retrieved_source_ids": list(pipeline_output.get("retrieved_source_ids") or []),
         "model_calls": pipeline_output.get("model_calls", 0),
         "live_model_calls": pipeline_output.get("live_model_calls", 0),
         "simulated_model_calls": pipeline_output.get("simulated_model_calls", 0),
@@ -179,9 +199,13 @@ def compute_case_result(
         "stop_reason": stop_reason,
         "status": status,
         "error": pipeline_output.get("error"),
+        "error_category": pipeline_output.get("error_category"),
+        "http_status": pipeline_output.get("http_status"),
+        "output_preview": output_preview,
         "confidence_level": pipeline_output.get("confidence_level"),
         "confidence_score": pipeline_output.get("confidence_score"),
         "provider": provider,
+        "model": pipeline_output.get("model"),
         "execution_mode": exec_mode,
         "budget_violation": budget_violation,
     }
@@ -259,7 +283,47 @@ def _check_correctness(
     return label
 
 
-def _check_evidence_support(category: str, output: dict[str, Any]) -> str | None:
+def _check_relevant_source_hit(
+    output: dict[str, Any],
+    expected_sources: list[str] | None = None,
+) -> bool | None:
+    """Check whether at least one cited/retrieved source matches expected source identifiers."""
+    if not expected_sources:
+        return None
+    if output.get("status") == "failed" or output.get("abstained"):
+        return False
+    raw_sources = output.get("sources") or output.get("citations") or []
+    retrieved_ids = output.get("retrieved_source_ids") or []
+    candidates: list[str] = [str(sid).lower() for sid in retrieved_ids if sid]
+    for src in raw_sources:
+        if isinstance(src, dict):
+            for key in ("source_id", "title", "filename", "url"):
+                val = src.get(key)
+                if val:
+                    candidates.append(str(val).lower())
+        elif src:
+            candidates.append(str(src).lower())
+    if not candidates:
+        return False
+    def _norm(val: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "_", val.strip().lower()).strip("_")
+
+    norm_candidates = [_norm(c) for c in candidates if _norm(c)]
+    for exp in expected_sources:
+        exp_l = str(exp).strip().lower()
+        exp_n = _norm(str(exp))
+        if any(exp_l in cand or cand in exp_l for cand in candidates) or (
+            exp_n and any(exp_n in nc or nc in exp_n for nc in norm_candidates)
+        ):
+            return True
+    return False
+
+
+def _check_evidence_support(
+    category: str,
+    output: dict[str, Any],
+    expected_sources: list[str] | None = None,
+) -> str | None:
     """Check whether retrieved/cited sources actually supported evidence-requiring tasks."""
     if category not in ("document_qa", "current_facts", "technical_diagnosis"):
         return None
@@ -269,6 +333,8 @@ def _check_evidence_support(category: str, output: dict[str, Any]) -> str | None
 
     has_sources = bool(output.get("sources") or output.get("citations"))
     if has_sources:
+        if expected_sources and _check_relevant_source_hit(output, expected_sources) is False:
+            return "unsupported"
         return "supported"
 
     # When sources/citations keys were explicitly supplied as empty, retrieval produced no grounding
@@ -304,8 +370,10 @@ def compute_paired_comparison(
     ties = 0
     losses = 0
     missing_or_failed = 0
+    accuracy_regressions: list[dict[str, Any]] = []
+    efficiency_regressions_count = 0
 
-    for b, a in zip(baseline_results, adaptive_results):
+    for idx, (b, a) in enumerate(zip(baseline_results, adaptive_results)):
         b_corr = b.get("correctness")
         a_corr = a.get("correctness")
         if b_corr not in ("correct", "incorrect") or a_corr not in ("correct", "incorrect"):
@@ -316,12 +384,34 @@ def compute_paired_comparison(
         a_ok = 1.0 if a_corr == "correct" else 0.0
         diff = a_ok - b_ok
         acc_diffs.append(diff)
+        case_id = a.get("case_id") or b.get("case_id") or f"case_{idx}"
         if diff > 0:
             wins += 1
         elif diff < 0:
             losses += 1
+            accuracy_regressions.append(
+                {
+                    "case_id": case_id,
+                    "reason": "adaptive_incorrect_where_baseline_correct",
+                    "baseline_correctness": b_corr,
+                    "adaptive_correctness": a_corr,
+                    "baseline_ms": b.get("elapsed_ms"),
+                    "adaptive_ms": a.get("elapsed_ms"),
+                    "baseline_cost_usd": b.get("cost_usd"),
+                    "adaptive_cost_usd": a.get("cost_usd"),
+                }
+            )
         else:
             ties += 1
+            a_cost = a.get("cost_usd")
+            b_cost = b.get("cost_usd")
+            a_ms = a.get("elapsed_ms")
+            b_ms = b.get("elapsed_ms")
+            if (
+                (a_cost is not None and b_cost is not None and float(a_cost) > float(b_cost) + 1e-6)
+                or (a_ms is not None and b_ms is not None and float(a_ms) > float(b_ms) + 100.0)
+            ):
+                efficiency_regressions_count += 1
 
         if b.get("cost_usd") is not None and a.get("cost_usd") is not None:
             cost_diffs.append(float(a["cost_usd"]) - float(b["cost_usd"]))
@@ -349,6 +439,8 @@ def compute_paired_comparison(
         "adaptive_wins": wins,
         "ties": ties,
         "losses": losses,
+        "adaptive_accuracy_regressions": accuracy_regressions,
+        "efficiency_regressions_count": efficiency_regressions_count,
         "accuracy_delta_ci95": acc_ci,
         "cost_delta_ci95": _paired_ci95(cost_diffs),
         "latency_delta_ci95_ms": _paired_ci95(latency_diffs),
@@ -529,6 +621,27 @@ def aggregate(results: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_confidence_correct": round(statistics.mean(conf_correct), 3) if conf_correct else None,
         "mean_confidence_incorrect": round(statistics.mean(conf_incorrect), 3) if conf_incorrect else None,
         "evidence_support_rate": _rate(evidence_vals, "supported"),
+        "relevant_source_hit_rate": (
+            sum(1 for r in results if r.get("relevant_source_hit") is True)
+            / sum(1 for r in results if r.get("relevant_source_hit") is not None)
+            if any(r.get("relevant_source_hit") is not None for r in results)
+            else None
+        ),
+        "total_prompt_tokens": sum(int(r.get("prompt_tokens") or 0) for r in results),
+        "total_completion_tokens": sum(int(r.get("completion_tokens") or 0) for r in results),
+        "total_tokens": sum(int(r.get("total_tokens") or 0) for r in results),
+        "provider_reported_tokens": sum(int(r.get("provider_reported_tokens") or 0) for r in results),
+        "mean_tokens": round(
+            statistics.mean([int(r.get("total_tokens") or 0) for r in results]), 2
+        )
+        if results
+        else None,
+        "token_usage_basis_distribution": _distribution(
+            [str(r.get("token_usage_basis") or "unavailable") for r in results]
+        ),
+        "cost_calculation_methods": _distribution(
+            [str(r.get("cost_calculation_method") or "unspecified") for r in results]
+        ),
     }
 
 

@@ -112,18 +112,21 @@ export default function BenchmarkPage() {
     }
   }, []);
 
-  const runBenchmark = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const data = await runEvals();
-      setReport(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Benchmark failed");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const runBenchmark = useCallback(
+    async (opts?: { mode?: "auto" | "mock" | "live"; smoke?: boolean }) => {
+      setLoading(true);
+      setError("");
+      try {
+        const data = await runEvals(opts);
+        setReport(data);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Benchmark failed");
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   if (!report) {
     return (
@@ -149,13 +152,22 @@ export default function BenchmarkPage() {
               current facts, general reasoning, high-risk, controlled recovery, and multimodal) and
               compare measured accuracy, evidence support, latency, and cost.
             </p>
-            <button
-              onClick={runBenchmark}
-              disabled={loading}
-              className="w-full py-4 rounded-xl text-sm font-semibold transition-all bg-zinc-950 text-white hover:bg-zinc-800 shadow-xs disabled:bg-zinc-300 disabled:text-zinc-500"
-            >
-              {loading ? "Running Benchmark…" : "Run Benchmark"}
-            </button>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                onClick={() => runBenchmark({ mode: "mock" })}
+                disabled={loading}
+                className="flex-1 py-3.5 px-4 rounded-xl text-sm font-semibold transition-all bg-zinc-950 text-white hover:bg-zinc-800 shadow-xs disabled:bg-zinc-300 disabled:text-zinc-500"
+              >
+                {loading ? "Running Benchmark…" : "Run Offline Benchmark"}
+              </button>
+              <button
+                onClick={() => runBenchmark({ mode: "live", smoke: true })}
+                disabled={loading}
+                className="flex-1 py-3.5 px-4 rounded-xl text-sm font-semibold transition-all border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                {loading ? "Running…" : "Run Live Smoke (6 cases)"}
+              </button>
+            </div>
             {error && <p className="mt-4 text-sm text-rose-600">{error}</p>}
           </div>
         </div>
@@ -187,19 +199,38 @@ export default function BenchmarkPage() {
           <div>
             <h2 className="text-2xl font-bold text-zinc-950">Benchmark Comparison Report</h2>
             <p className="text-sm text-zinc-600">
-              Dataset v{summary.datasetVersion} • {summary.totalCases} cases • Policy{" "}
+              Mode: <span className="font-mono text-zinc-900">{report.benchmark_mode ?? "auto"}</span> • Dataset v
+              {summary.datasetVersion} • {summary.totalCases} cases
+              {typeof report.attempted_cases === "number" && report.attempted_cases !== summary.totalCases
+                ? ` (${report.completed_cases ?? summary.totalCases}/${report.attempted_cases} completed)`
+                : ""}
+              {typeof report.seed === "number" ? ` • seed ${report.seed}` : ""} • Policy{" "}
               <span className="text-zinc-900 font-mono text-xs">{summary.policyVersion}</span>
               {" "}• <span className="text-xs font-mono text-zinc-500">{report.report_id}</span>
             </p>
           </div>
-          <button
-            onClick={runBenchmark}
-            disabled={loading}
-            className="px-4 py-2 rounded-lg text-sm font-medium transition-all bg-zinc-950 text-white hover:bg-zinc-800 disabled:opacity-50"
-          >
-            {loading ? "Re-running…" : "Re-run Benchmark"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => runBenchmark({ mode: "mock" })}
+              disabled={loading}
+              className="px-3.5 py-2 rounded-lg text-xs font-medium transition-all bg-zinc-950 text-white hover:bg-zinc-800 disabled:opacity-50"
+            >
+              {loading ? "Running…" : "Re-run Offline"}
+            </button>
+            <button
+              onClick={() => runBenchmark({ mode: "live", smoke: true })}
+              disabled={loading}
+              className="px-3.5 py-2 rounded-lg text-xs font-medium transition-all border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              {loading ? "Running…" : "Run Live Smoke"}
+            </button>
+          </div>
         </div>
+        {error && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800">
+            <strong>Benchmark Error:</strong> {error}
+          </div>
+        )}
 
         {/* Plain-Language Executive Summary */}
         <section
@@ -221,6 +252,21 @@ export default function BenchmarkPage() {
                 }`}
               >
                 {summary.liveCases} live · {summary.mockCases} mock/local
+              </span>
+              <span
+                className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${
+                  report.live_comparison_status === "executed"
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-amber-50 text-amber-800 border-amber-200"
+                }`}
+              >
+                {report.live_comparison_status === "executed"
+                  ? "Live Comparison Executed"
+                  : report.live_comparison_status === "partial_or_interrupted"
+                  ? "Live Run Partial / Interrupted"
+                  : report.live_comparison_status === "failed_provider_unavailable"
+                  ? "Live Provider Failed"
+                  : "Live Comparison Pending (Offline/Mock Only)"}
               </span>
               <span
                 className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${
@@ -248,6 +294,28 @@ export default function BenchmarkPage() {
             <Info className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
             <span>{summary.significanceNote}</span>
           </p>
+          {report.cost_calculation_method && (
+            <p className="text-[11px] text-zinc-500">
+              <span className="font-semibold text-zinc-700">Cost method:</span>{" "}
+              {report.cost_calculation_method}
+            </p>
+          )}
+          {Array.isArray(report.adaptive_worse_cases) && report.adaptive_worse_cases.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-950 space-y-1">
+              <div className="font-semibold">
+                Paired Trade-offs / Regressions ({report.adaptive_worse_cases.length} cases where adaptive scored lower or incurred extra latency/cost):
+              </div>
+              <ul className="list-disc pl-5 font-mono text-[11px] space-y-0.5">
+                {report.adaptive_worse_cases.slice(0, 6).map((w) => (
+                  <li key={`${w.case_id}-${w.reason}`}>
+                    {w.case_id} ({w.category ?? "unknown"}): {w.reason} — baseline{" "}
+                    {w.baseline_correctness ?? "—"} ({w.baseline_ms ?? "—"}ms) vs adaptive{" "}
+                    {w.adaptive_correctness ?? "—"} ({w.adaptive_ms ?? "—"}ms)
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </section>
 
         {/* Comparison Grid (Quality, Latency, Cost, Failure, Model Calls) */}
@@ -916,6 +984,16 @@ function PipelineTable({
           <tr>
             <td className="text-zinc-600 py-1.5">Evidence Support</td>
             <td className="text-zinc-950 font-mono text-right">{fmtPct(data.evidence_support_rate)}</td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Relevant Source Hit Rate</td>
+            <td className="text-zinc-950 font-mono text-right">{fmtPct(data.relevant_source_hit_rate)}</td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Total / Mean Tokens</td>
+            <td className="text-zinc-950 font-mono text-right">
+              {data.total_tokens ?? 0} ({fmtNum(data.mean_tokens)} / case)
+            </td>
           </tr>
           <tr>
             <td className="text-zinc-600 py-1.5">p50 Latency</td>

@@ -34,14 +34,14 @@ Input + Optional Files + Mode/Budgets
 
 | Component | Type | Purpose | Cost Basis |
 |---|---|---|---|
-| `calculator` | Deterministic tool | AST-whitelisted arithmetic evaluation (`0` LLM calls) | Estimated (`$0.0000`) |
-| `mock-retrieval` | Retrieval | Chunked TF-IDF retrieval over knowledge base + uploaded docs | Estimated (`$0.0015`) |
-| `multimodal-processor` | Multimodal | Structural PNG/JPEG/GIF/SVG/WAV binary inspection + explicit unsupported-semantic reporting | Estimated (`$0.0010`) |
-| `mock-model` | Lightweight LLM | Fast reasoning & passage-grounded synthesis | Estimated (`$0.0008`) |
-| `mock-model-stronger` | Stronger LLM | High-risk, complex, and escalated synthesis | Estimated (`$0.0100`) |
-| `verifier` | Independent Verifier | Grounding, safety policy, and consistency gate | Estimated (`$0.0020`) |
-| `hf-model` / `hf-model-light` | Optional HF Provider | Swappable Hugging Face Inference adapters (`HF_TOKEN` backend-only) | Unavailable until metered/rated |
-| `gemini-model` / `gemini-model-light` | Optional Gemini Provider | Swappable Google Gemini REST API adapters (`GEMINI_API_KEY` backend-only) | Unavailable until rated |
+| `calculator` | Deterministic tool | Restricted AST arithmetic evaluation (`0` LLM calls; rejects booleans, builtins, and unsafe exponents) | Estimated (`$0.0000`) |
+| `vector-retrieval` | Retrieval | Persistent ChromaDB + `all-MiniLM-L6-v2` (384-d cosine) semantic retrieval over SQLite-tracked corpus & uploaded PDF/text chunks | Estimated (`$0.0005`) |
+| `multimodal-processor` | Multimodal | Structural image/audio inspection + live multimodal attachment preparation (`inlineData`); marks semantic vision/audio unsupported when no vision LLM is active | Estimated (`$0.0010`) |
+| `mock-model` | Lightweight LLM (dev/test mock) | Simulated lightweight reasoning & passage-grounded synthesis | Estimated (`$0.0008`) |
+| `mock-model-stronger` | Stronger LLM (dev/test mock) | Simulated stronger reasoning, high-risk, and escalated synthesis | Estimated (`$0.0100`) |
+| `verifier` | Independent Verifier | Deterministic schema, citation/grounding, negation, arithmetic re-computation, and consistency checks | Estimated (`$0.0020`) |
+| `hf-model` / `hf-model-light` | Optional HF Provider | Swappable Hugging Face Inference Providers (`HF_TOKEN` backend-only) | Provider-metered tokens when reported; cost requires configured pricing |
+| `gemini-model` / `gemini-model-light` | Optional Gemini Provider | Swappable Google Gemini REST API adapters with `inlineData` multimodal support (`GEMINI_API_KEY` backend-only) | Provider-metered tokens when reported; cost requires configured pricing |
 
 ## Component Registry & Self-Optimization Workflow
 

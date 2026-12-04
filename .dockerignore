@@ -8,6 +8,7 @@ __pycache__
 *.db
 *.db-shm
 *.db-wal
+.neuroroute_chroma
 apps/web/node_modules
 apps/web/.next
 apps/web/.env.local

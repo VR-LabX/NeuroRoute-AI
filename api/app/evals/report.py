@@ -22,6 +22,14 @@ def generate_report(
     case_comparisons: list[dict[str, Any]] | None = None,
     policy_version: str = "routing-policy-v1.2",
     baseline_version: str = "fixed-stronger-v1",
+    dataset_reconciliation: dict[str, Any] | None = None,
+    seed: int = 42,
+    benchmark_mode: str = "auto",
+    attempted_cases: int | None = None,
+    completed_cases: int | None = None,
+    stopped_reason: str = "completed",
+    fairness_disclosure: dict[str, Any] | None = None,
+    report_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Generate a comparison report between baseline and adaptive results."""
     baseline_agg = aggregate(baseline_results)
@@ -58,15 +66,122 @@ def generate_report(
     )
 
     category_breakdown = _compute_category_breakdown(case_comparisons or [])
+    cat_by_case_id = {
+        str(c.get("case_id")): str(c.get("category"))
+        for c in (case_comparisons or [])
+        if c.get("case_id")
+    }
+    worse_cases: list[dict[str, Any]] = []
+    for item in paired.get("adaptive_accuracy_regressions") or []:
+        cid = str(item.get("case_id") or "")
+        worse_cases.append({**item, "category": cat_by_case_id.get(cid, "unknown")})
+    # Also surface any efficiency regressions (cases where correctness tied/improved? Only where tied & strictly slower/pricier)
+    if case_comparisons:
+        for row in case_comparisons:
+            b_side = row.get("baseline") or {}
+            a_side = row.get("adaptive") or {}
+            if b_side.get("correctness") == a_side.get("correctness") and b_side.get("correctness") == "correct":
+                a_cost = a_side.get("cost_usd")
+                b_cost = b_side.get("cost_usd")
+                a_ms = a_side.get("elapsed_ms")
+                b_ms = b_side.get("elapsed_ms")
+                reasons = []
+                if a_cost is not None and b_cost is not None and float(a_cost) > float(b_cost) + 1e-6:
+                    reasons.append("higher_cost")
+                if a_ms is not None and b_ms is not None and float(a_ms) > float(b_ms) + 100.0:
+                    reasons.append("higher_latency")
+                if reasons:
+                    worse_cases.append(
+                        {
+                            "case_id": row.get("case_id"),
+                            "category": row.get("category"),
+                            "reason": "+".join(reasons),
+                            "baseline_correctness": b_side.get("correctness"),
+                            "adaptive_correctness": a_side.get("correctness"),
+                            "baseline_ms": b_ms,
+                            "adaptive_ms": a_ms,
+                            "baseline_cost_usd": b_cost,
+                            "adaptive_cost_usd": a_cost,
+                        }
+                    )
+
+    n_attempted = attempted_cases if attempted_cases is not None else total_n
+    n_completed = completed_cases if completed_cases is not None else total_n
+    if benchmark_mode == "live":
+        if adaptive_live > 0 or baseline_live > 0:
+            live_status = "executed" if stopped_reason == "completed" else "partial_or_interrupted"
+        else:
+            live_status = "failed_provider_unavailable"
+    else:
+        live_status = "executed" if (adaptive_live > 0 or baseline_live > 0) else "pending_unavailable_credentials"
+
+    baseline_model_name = baseline_results[0].get("model", "mock-model-stronger") if baseline_results else "none"
+    baseline_provider_name = baseline_results[0].get("provider", "mock") if baseline_results else "none"
+    cost_calc_method = (
+        "Live provider-reported token usage multiplied by configured per-model pricing when metered "
+        "(missing pricing leaves cost_usd=None / unavailable); "
+        "local tier-rate estimates for mock steps ($0.0000-$0.0020/call); $0.0000 for 0-LLM deterministic calculator steps."
+    )
+    resolved_fairness = fairness_disclosure or {
+        "baseline": {
+            "version": baseline_version,
+            "provider": baseline_provider_name,
+            "model": baseline_model_name,
+            "tool_access": "none (receives user-attached inline file passages identically to adaptive)",
+            "retrieval_access": "none (no external ChromaDB corpus retrieval)",
+            "retry_policy": "bounded exponential backoff on retryable HTTP 429/5xx/timeout",
+        },
+        "adaptive": {
+            "policy_version": policy_version,
+            "components": ["calculator", "vector-retrieval", "multimodal-processor", "model-tiers", "verifier"],
+            "tool_access": "calculator (AST math), vector-retrieval (ChromaDB corpus + uploads), multimodal-processor, verifier",
+            "retrieval_access": "ChromaDB + all-MiniLM-L6-v2 persistent store",
+            "retry_policy": "per-node retry backoff + bounded recovery/escalation controller",
+        },
+        "audit_notes": (
+            "Arithmetic strict accuracy enforces single numeric token output (0-LLM calculator matches exact float; "
+            "live LLM prose math is reported separately under arithmetic_semantic_accuracy). "
+            "Evidence support credits baseline on user-attached inline files when cited/used, while corpus-only RAG cases "
+            "remain unsupported on baseline due to architectural absence of external retrieval."
+        ),
+    }
 
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "benchmark_mode": benchmark_mode,
         "dataset_version": dataset_version,
+        "dataset_case_count": len(baseline_results),
+        "attempted_cases": n_attempted,
+        "completed_cases": n_completed,
+        "stopped_reason": stopped_reason,
+        "dataset_reconciliation": dataset_reconciliation
+        or {
+            "actual_case_count": len(baseline_results),
+            "expected_case_count": len(baseline_results),
+            "counts_match": len(baseline_results) == len(adaptive_results),
+        },
+        "seed": seed,
         "baseline_version": baseline_version,
         "policy_version": policy_version,
+        "live_comparison_status": live_status,
+        "cost_calculation_method": cost_calc_method,
+        "fairness_disclosure": resolved_fairness,
+        "baseline_config": {
+            "version": baseline_version,
+            "provider": baseline_provider_name,
+            "model": baseline_model_name,
+            "tier": "stronger",
+            "routing": "fixed_single_model_no_rag_no_verifier",
+        },
+        "adaptive_config": {
+            "policy_version": policy_version,
+            "components": ["calculator", "vector-retrieval", "multimodal-processor", "model-tiers", "verifier"],
+            "retrieval_backend": "chromadb_all_minilm_l6_v2",
+            "bounded_escalation": True,
+        },
         "model_config": {
-            "baseline": f"{baseline_version} ({baseline_results[0].get('model', 'mock-model-stronger') if baseline_results else 'none'})",
-            "adaptive": "calculator + mock-retrieval + multimodal-processor + active model tiers + verifier",
+            "baseline": f"{baseline_version} ({baseline_model_name})",
+            "adaptive": "calculator + vector-retrieval + multimodal-processor + active model tiers + verifier",
         },
         "execution_mode_summary": {
             "live_cases": adaptive_live,
@@ -93,6 +208,7 @@ def generate_report(
         "baseline": baseline_agg,
         "adaptive": adaptive_agg,
         "category_breakdown": category_breakdown,
+        "adaptive_worse_cases": worse_cases,
         "comparison": {
             "accuracy_delta": _delta(adaptive_agg.get("accuracy"), baseline_agg.get("accuracy")),
             "latency_delta_ms": _delta(adaptive_agg.get("mean_latency_ms"), baseline_agg.get("mean_latency_ms")),
@@ -114,7 +230,8 @@ def generate_report(
 
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    report_id = f"eval_{timestamp}"
+    prefix = report_prefix or ("live_eval" if benchmark_mode == "live" else "eval")
+    report_id = f"{prefix}_{timestamp}"
 
     report["report_id"] = report_id
 
@@ -181,9 +298,13 @@ def _write_markdown(report: dict[str, Any], path: str) -> None:
         "# NeuroRoute Benchmark Report",
         "",
         f"**Generated:** {report['generated_at']}",
-        f"**Dataset:** {report['dataset_version']}",
+        f"**Benchmark Mode:** {report.get('benchmark_mode', 'auto')}",
+        f"**Dataset:** {report['dataset_version']} (attempted={report.get('attempted_cases', b.get('total_cases', 0))}, completed={report.get('completed_cases', b.get('total_cases', 0))}, seed={report.get('seed', 42)})",
         f"**Report ID:** {report['report_id']}",
+        f"**Stopped Reason:** {report.get('stopped_reason', 'completed')}",
+        f"**Live Comparison Status:** {report.get('live_comparison_status', 'unknown')}",
         f"**Execution Provenance:** live={exec_summary.get('live_cases', 0)}, deterministic={exec_summary.get('deterministic_cases', 0)}, mock={exec_summary.get('mock_cases', 0)}",
+        f"**Cost Calculation Method:** {report.get('cost_calculation_method', 'N/A')}",
         "",
         "## Summary",
         "",
@@ -200,6 +321,8 @@ def _write_markdown(report: dict[str, Any], path: str) -> None:
         f"| Mean Cost (USD) | {_fmt_usd(b.get('mean_cost_usd'))} | {_fmt_usd(a.get('mean_cost_usd'))} | {_fmt_delta_usd(c.get('cost_delta_usd'))} |",
         f"| Total Cost (USD) | {_fmt_usd(b.get('total_cost_usd'))} | {_fmt_usd(a.get('total_cost_usd'))} | {_fmt_delta_usd(c.get('total_cost_delta_usd'))} |",
         f"| Mean Model Calls | {_fmt_float(b.get('mean_model_calls'), 2)} | {_fmt_float(a.get('mean_model_calls'), 2)} | {_fmt_float_delta(c.get('model_calls_delta'), 2)} |",
+        f"| Total Tokens (reported/est) | {b.get('total_tokens', 0)} | {a.get('total_tokens', 0)} | — |",
+        f"| Relevant Source Hit Rate | {_fmt_pct(b.get('relevant_source_hit_rate'))} | {_fmt_pct(a.get('relevant_source_hit_rate'))} | — |",
         f"| Total Tool Executions | {b.get('total_tool_executions', 0)} | {a.get('total_tool_executions', 0)} | — |",
         f"| Escalation Rate | {_fmt_pct(b.get('escalation_rate'))} | {_fmt_pct(a.get('escalation_rate'))} | {_fmt_delta(c.get('escalation_rate_delta'))} |",
         f"| Abstention Rate | {_fmt_pct(b.get('abstention_rate'))} | {_fmt_pct(a.get('abstention_rate'))} | {_fmt_delta(c.get('abstention_rate_delta'))} |",
@@ -224,10 +347,42 @@ def _write_markdown(report: dict[str, Any], path: str) -> None:
                 f"{_fmt_usd(stats.get('adaptive_mean_cost_usd'))} |"
             )
 
+    worse = report.get("adaptive_worse_cases") or []
+    lines.extend([
+        "",
+        "## Cases Where Adaptive Was Worse",
+        "",
+    ])
+    if worse:
+        lines.append("| Case ID | Category | Reason | Baseline | Adaptive |")
+        lines.append("|---------|----------|--------|----------|----------|")
+        for w in worse[:20]:
+            lines.append(
+                f"| {w.get('case_id')} | {w.get('category')} | {w.get('reason')} | "
+                f"{w.get('baseline_correctness')} ({_fmt_ms(w.get('baseline_ms'))}ms) | "
+                f"{w.get('adaptive_correctness')} ({_fmt_ms(w.get('adaptive_ms'))}ms) |"
+            )
+    else:
+        lines.append("0 paired accuracy or efficiency regressions observed in this run.")
+
+    fairness = report.get("fairness_disclosure") or {}
+    if fairness:
+        fb = fairness.get("baseline") or {}
+        fa = fairness.get("adaptive") or {}
+        lines.extend([
+            "",
+            "## Fairness & Methodology Disclosure",
+            "",
+            f"- **Baseline:** model=`{fb.get('model')}`, provider=`{fb.get('provider')}`, tools=`{fb.get('tool_access')}`, retrieval=`{fb.get('retrieval_access')}`, retries=`{fb.get('retry_policy')}`",
+            f"- **Adaptive:** policy=`{fa.get('policy_version')}`, components=`{fa.get('components')}`, retrieval=`{fa.get('retrieval_access')}`, retries=`{fa.get('retry_policy')}`",
+            f"- **Evaluator Audit Note:** {fairness.get('audit_notes', '')}",
+        ])
+
     lines.extend([
         "",
         "## Notes",
         "",
+        "- Fixed seed controls local evaluation ordering/sampling only; external LLM outputs remain non-deterministic.",
         f"- {exec_summary.get('limitation_note', 'No live billing claimed for mock runs.')}",
         *(
             [f"- **Sample size notice:** {exec_summary['sample_size_warning']}"]

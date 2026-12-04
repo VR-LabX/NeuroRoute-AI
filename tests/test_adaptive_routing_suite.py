@@ -116,7 +116,7 @@ async def test_minimum_sufficient_distinct_graphs_and_execution(monkeypatch):
         run_id="r_suite_doc",
         bypass_active_policy=True,
     )
-    assert doc_plan.route == ["mock-retrieval", "gemini-model-light"]
+    assert doc_plan.route == ["vector-retrieval", "gemini-model-light"]
 
     with patch("api.app.adapters.gemini.httpx.AsyncClient") as mock_client:
         mock_client.return_value.__aenter__.return_value.post = AsyncMock(
@@ -145,8 +145,8 @@ async def test_minimum_sufficient_distinct_graphs_and_execution(monkeypatch):
         bypass_active_policy=True,
     )
     assert complex_plan.route == [
-        "mock-retrieval",
-        "mock-retrieval",
+        "vector-retrieval",
+        "vector-retrieval",
         "gemini-model",
         "verifier",
     ]

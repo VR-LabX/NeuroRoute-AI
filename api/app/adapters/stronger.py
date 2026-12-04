@@ -100,6 +100,7 @@ class StrongerMockModelAdapter(ModelAdapter):
         usage = {
             "prompt_tokens": max(1, len(prompt.split())),
             "completion_tokens": max(1, len(output.split())),
+            "usage_basis": "simulated",
         }
         return AdapterResult(
             output=output,

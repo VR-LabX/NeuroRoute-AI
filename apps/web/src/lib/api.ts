@@ -2,6 +2,8 @@ import { API_BASE } from "./utils";
 import type {
   BenchmarkReportData,
   ComponentInfo,
+  DocumentIngestResponse,
+  DocumentListResponse,
   HealthResponse,
   Plan,
   PlanPreview,
@@ -13,6 +15,7 @@ import type {
   RunRequest,
   RunResponse,
   RunSummary,
+  UploadedFilePayload,
 } from "@/types";
 
 async function extractApiError(res: Response, fallback: string): Promise<string> {
@@ -91,8 +94,10 @@ export async function cancelRun(runId: string): Promise<{ run_id: string; status
   return res.json();
 }
 
-export async function getLatestEvals(): Promise<BenchmarkReportData> {
-  const res = await fetch(`${API_BASE}/api/evals/latest`, { cache: "no-store" });
+export async function getLatestEvals(mode: "all" | "live" | "mock" = "all"): Promise<BenchmarkReportData> {
+  const res = await fetch(`${API_BASE}/api/evals/latest?mode=${encodeURIComponent(mode)}`, {
+    cache: "no-store",
+  });
   if (!res.ok) return { available: false };
   return res.json();
 }
@@ -109,8 +114,19 @@ export async function getTrace(runId: string): Promise<{
   return res.json();
 }
 
-export async function runEvals(): Promise<BenchmarkReportData> {
-  const res = await fetch(`${API_BASE}/api/evals/run`, {
+export async function runEvals(options?: {
+  mode?: "auto" | "mock" | "live";
+  smoke?: boolean;
+  maxCases?: number;
+  maxCostUsd?: number;
+}): Promise<BenchmarkReportData> {
+  const params = new URLSearchParams();
+  if (options?.mode) params.set("mode", options.mode);
+  if (options?.smoke) params.set("smoke", "true");
+  if (options?.maxCases != null) params.set("max_cases", String(options.maxCases));
+  if (options?.maxCostUsd != null) params.set("max_cost_usd", String(options.maxCostUsd));
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/api/evals/run${qs ? `?${qs}` : ""}`, {
     method: "POST",
   });
   if (!res.ok) {
@@ -184,5 +200,38 @@ export function subscribeToEvents(
 export async function healthCheck(): Promise<HealthResponse> {
   const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Health check failed: ${res.status}`);
+  return res.json();
+}
+
+export async function listDocuments(): Promise<DocumentListResponse> {
+  const res = await fetch(`${API_BASE}/api/documents`, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, `Vector document store unavailable (${res.status})`));
+  }
+  return res.json();
+}
+
+export async function ingestDocuments(
+  files: UploadedFilePayload[],
+  collection: "docs" | "logs" = "docs"
+): Promise<DocumentIngestResponse> {
+  const res = await fetch(`${API_BASE}/api/documents/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ files, collection, deduplicate_by_hash: true }),
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, `Document ingestion failed (${res.status})`));
+  }
+  return res.json();
+}
+
+export async function deleteDocument(documentId: string): Promise<{ deleted: boolean }> {
+  const res = await fetch(`${API_BASE}/api/documents/${encodeURIComponent(documentId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await extractApiError(res, `Failed to delete document (${res.status})`));
+  }
   return res.json();
 }

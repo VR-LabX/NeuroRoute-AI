@@ -93,7 +93,7 @@ def test_evidence_support_requires_sources_and_non_failing_verification():
     assert (
         _check_evidence_support(
             "document_qa",
-            {"components_used": ["mock-retrieval", "gemini-model"], "sources": []},
+            {"components_used": ["vector-retrieval", "gemini-model"], "sources": []},
         )
         == "unsupported"
     )
@@ -102,7 +102,7 @@ def test_evidence_support_requires_sources_and_non_failing_verification():
         _check_evidence_support(
             "document_qa",
             {
-                "components_used": ["mock-retrieval", "gemini-model"],
+                "components_used": ["vector-retrieval", "gemini-model"],
                 "sources": [{"source_id": "d1"}],
                 "verification_passed": False,
             },
@@ -113,7 +113,7 @@ def test_evidence_support_requires_sources_and_non_failing_verification():
         _check_evidence_support(
             "document_qa",
             {
-                "components_used": ["mock-retrieval", "gemini-model"],
+                "components_used": ["vector-retrieval", "gemini-model"],
                 "sources": [{"source_id": "d1"}],
                 "verification_passed": True,
             },

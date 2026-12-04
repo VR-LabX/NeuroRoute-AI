@@ -34,7 +34,7 @@ def test_compute_case_result_evidence_support():
     result = compute_case_result(
         "document_qa",
         None,
-        {"output": "answer", "components_used": ["mock-retrieval", "mock-model"]},
+        {"output": "answer", "components_used": ["vector-retrieval", "mock-model"]},
     )
     assert result["evidence_support"] == "supported"
 

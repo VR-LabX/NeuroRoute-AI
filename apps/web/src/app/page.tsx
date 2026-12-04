@@ -17,9 +17,20 @@ import {
   History,
   Sparkles,
   CheckCircle2,
+  Database,
+  Trash2,
+  Upload,
 } from "lucide-react";
 import { cn, componentLabel, taskTypeLabel, riskColor, formatCost, formatMs } from "@/lib/utils";
-import { createRun, previewPlan, listRuns, healthCheck } from "@/lib/api";
+import {
+  createRun,
+  deleteDocument,
+  healthCheck,
+  ingestDocuments,
+  listDocuments,
+  listRuns,
+  previewPlan,
+} from "@/lib/api";
 import Navbar from "@/components/Navbar";
 import type {
   RunRequest,
@@ -28,6 +39,9 @@ import type {
   UploadedFilePayload,
   PlanPreview,
   RunSummary,
+  StoredDocumentItem,
+  VectorStoreStats,
+  DocumentIngestItem,
 } from "@/types";
 
 const DEMO_SCENARIOS: DemoScenario[] = [
@@ -38,7 +52,7 @@ const DEMO_SCENARIOS: DemoScenario[] = [
     query:
       "Analyze this production error: ConnectionTimeoutError after 5000ms on db.pool, identify root cause, and recommend a fix using our documentation.",
     mode: "balanced",
-    expectedRoute: ["mock-retrieval", "mock-retrieval", "mock-model", "verifier"],
+    expectedRoute: ["vector-retrieval", "vector-retrieval", "mock-model", "verifier"],
     category: "Parallel DAG",
     icon: "Wrench",
   },
@@ -58,7 +72,7 @@ const DEMO_SCENARIOS: DemoScenario[] = [
     description: "Document query routes to retrieval + synthesis model with cited source provenance.",
     query: "What does the document say about neurons and synapses?",
     mode: "balanced",
-    expectedRoute: ["mock-retrieval", "mock-model"],
+    expectedRoute: ["vector-retrieval", "mock-model"],
     category: "Document QA",
     icon: "Search",
   },
@@ -107,7 +121,7 @@ const ICON_MAP: Record<string, string> = {
 
 const ALL_TOOLS = [
   "calculator",
-  "mock-retrieval",
+  "vector-retrieval",
   "mock-model",
   "mock-model-stronger",
   "gemini-model-light",
@@ -141,6 +155,29 @@ export default function Home() {
   }>({ state: "checking", adapters: 0, executionMode: "demo_mock" });
   const [error, setError] = useState("");
   const [selectedDemo, setSelectedDemo] = useState<string | null>(null);
+  const [kbOpen, setKbOpen] = useState(false);
+  const [kbLoading, setKbLoading] = useState(false);
+  const [kbIngesting, setKbIngesting] = useState(false);
+  const [kbError, setKbError] = useState("");
+  const [kbDocs, setKbDocs] = useState<StoredDocumentItem[]>([]);
+  const [kbStats, setKbStats] = useState<VectorStoreStats | null>(null);
+  const [lastIngested, setLastIngested] = useState<DocumentIngestItem[]>([]);
+
+  const loadKnowledgeBase = useCallback(async () => {
+    setKbLoading(true);
+    setKbError("");
+    try {
+      const res = await listDocuments();
+      setKbStats(res.stats);
+      setKbDocs(res.documents ?? []);
+    } catch (err) {
+      setKbStats(null);
+      setKbDocs([]);
+      setKbError(err instanceof Error ? err.message : "Vector database unavailable");
+    } finally {
+      setKbLoading(false);
+    }
+  }, []);
 
   const checkEngineHealth = useCallback(() => {
     setHealthStatus((prev) => ({ ...prev, state: "checking" }));
@@ -163,6 +200,16 @@ export default function Home() {
         if (active) setRecentRuns(rows);
       })
       .catch(() => {});
+    listDocuments()
+      .then((res) => {
+        if (!active) return;
+        setKbStats(res.stats);
+        setKbDocs(res.documents ?? []);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setKbError(err instanceof Error ? err.message : "Vector database unavailable");
+      });
     healthCheck()
       .then((h) => {
         if (!active) return;
@@ -279,6 +326,41 @@ export default function Home() {
     setFiles(nextFiles);
     setPreview(null);
     e.target.value = "";
+  };
+
+  const handleIngestDocuments = async (targetFiles: UploadedFilePayload[]) => {
+    const docFiles = targetFiles.filter(
+      (f) => !f.mime_type.startsWith("image/") && !f.mime_type.startsWith("audio/")
+    );
+    if (docFiles.length === 0) {
+      setKbError("Attach at least one text, Markdown, CSV, JSON, or PDF document to index into ChromaDB.");
+      return;
+    }
+    setKbIngesting(true);
+    setKbError("");
+    try {
+      const res = await ingestDocuments(docFiles, "docs");
+      setLastIngested(res.ingested ?? []);
+      setKbStats(res.stats);
+      setKbOpen(true);
+      await loadKnowledgeBase();
+    } catch (err) {
+      setLastIngested([]);
+      setKbError(err instanceof Error ? err.message : "Document ingestion failed");
+    } finally {
+      setKbIngesting(false);
+    }
+  };
+
+  const handleDeleteKbDoc = async (docId: string) => {
+    setKbError("");
+    try {
+      await deleteDocument(docId);
+      setLastIngested((prev) => prev.filter((item) => item.document_id !== docId));
+      await loadKnowledgeBase();
+    } catch (err) {
+      setKbError(err instanceof Error ? err.message : "Failed to delete document");
+    }
   };
 
   const toggleTool = (tool: string) => {
@@ -423,6 +505,17 @@ export default function Home() {
                       className="hidden"
                     />
                   </label>
+                  {files.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleIngestDocuments(files)}
+                      disabled={kbIngesting}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-medium text-emerald-800 disabled:opacity-50 transition-all"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{kbIngesting ? "Indexing…" : "Index in Vector Store"}</span>
+                    </button>
+                  )}
                   {files.map((f, idx) => (
                     <span
                       key={`${f.filename}-${idx}`}
@@ -704,6 +797,145 @@ export default function Home() {
               )}
             </div>
           </form>
+        </section>
+
+        {/* Persistent Document Knowledge Base (ChromaDB Ingestion & Status) */}
+        <section className="max-w-4xl mx-auto">
+          <div className="rounded-2xl border border-zinc-200 bg-white px-5 py-4 shadow-2xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setKbOpen((v) => !v)}
+                className="flex items-center gap-2.5 text-left"
+              >
+                <Database className="w-4 h-4 text-zinc-800 shrink-0" />
+                <div>
+                  <div className="text-xs font-bold text-zinc-800 uppercase tracking-wider">
+                    Document Vector Store
+                  </div>
+                  <div className="text-[11px] text-zinc-500">
+                    {kbError
+                      ? "Vector store unavailable — see error below"
+                      : kbStats
+                      ? `${kbStats.document_count} doc(s) · ${kbStats.vector_count} chunks · ${kbStats.embedding_model}`
+                      : "Checking persistent ChromaDB index…"}
+                  </div>
+                </div>
+                {kbOpen ? (
+                  <ChevronUp className="w-4 h-4 text-zinc-500" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-zinc-500" />
+                )}
+              </button>
+              <div className="flex items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-zinc-100 text-xs font-medium text-zinc-800 cursor-pointer transition-colors">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{kbIngesting ? "Ingesting…" : "Ingest Document"}</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".txt,.md,.csv,.json,.pdf"
+                    onChange={async (e) => {
+                      const picked = Array.from(e.target.files ?? []);
+                      if (picked.length === 0) return;
+                      setKbError("");
+                      const payloads: UploadedFilePayload[] = [];
+                      for (const file of picked) {
+                        if (file.size > MAX_FILE_BYTES) {
+                          setKbError(`File '${file.name}' exceeds 5 MB limit.`);
+                          continue;
+                        }
+                        const mime = file.type || "text/plain";
+                        if (mime.startsWith("text/") || mime === "application/json" || /\.(md|csv)$/i.test(file.name)) {
+                          payloads.push({
+                            filename: file.name,
+                            mime_type: mime,
+                            size: file.size,
+                            content: (await file.text()).slice(0, 20000),
+                          });
+                        } else {
+                          const buf = await file.arrayBuffer();
+                          const bytes = new Uint8Array(buf);
+                          let bin = "";
+                          for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+                          payloads.push({
+                            filename: file.name,
+                            mime_type: mime || "application/pdf",
+                            size: file.size,
+                            base64_content: btoa(bin),
+                          });
+                        }
+                      }
+                      e.target.value = "";
+                      if (payloads.length > 0) await handleIngestDocuments(payloads);
+                    }}
+                    className="hidden"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={loadKnowledgeBase}
+                  disabled={kbLoading}
+                  className="px-2.5 py-1.5 rounded-xl border border-zinc-200 bg-white hover:bg-zinc-50 text-xs font-medium text-zinc-700 disabled:opacity-50"
+                >
+                  {kbLoading ? "Refreshing…" : "Refresh"}
+                </button>
+              </div>
+            </div>
+
+            {kbError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800">
+                <strong>Vector DB / Ingestion Error:</strong> {kbError}
+              </div>
+            )}
+
+            {lastIngested.length > 0 && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950 space-y-1">
+                <div className="font-semibold">Ingestion Status</div>
+                <ul className="space-y-0.5 font-mono text-[11px]">
+                  {lastIngested.map((item) => (
+                    <li key={item.document_id}>
+                      {item.filename} ({item.document_id}): {item.status} · {item.chunk_count} chunks
+                      {item.deduplicated ? " (deduplicated)" : item.replaced ? " (replaced)" : ""}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {kbOpen && !kbError && (
+              <div className="pt-2 border-t border-zinc-100 space-y-2">
+                {kbDocs.length === 0 ? (
+                  <p className="text-xs text-zinc-500">No corpus documents stored yet.</p>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {kbDocs.map((doc) => (
+                      <div
+                        key={doc.document_id}
+                        className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-zinc-900 truncate">{doc.filename}</div>
+                          <div className="text-[10px] font-mono text-zinc-500 truncate">
+                            {doc.document_id} · {doc.chunk_count} chunks
+                            {doc.page_count ? ` · ${doc.page_count}p` : ""}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteKbDoc(doc.document_id)}
+                          aria-label={`Delete ${doc.filename}`}
+                          className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-700 hover:bg-rose-50 transition-colors shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Judge Demo Scenarios */}

@@ -56,6 +56,7 @@ _DISCLOSURE_CUES = (
     "not mentioned",
     "not provided",
     "not present",
+    "not found in retrieved",
     "unsupported dimensions",
     "no supporting",
     "no information available",
@@ -232,10 +233,6 @@ class Verifier:
                     )
                 )
 
-        # Task-specific verifiers
-        if task_type == "arithmetic" and provider == "deterministic":
-            _add(self._arithmetic_check(node_id, output))
-
         analysis = plan_dependencies.get("analysis") if isinstance(plan_dependencies, dict) else {}
         analysis = analysis if isinstance(analysis, dict) else {}
         query = str(plan_dependencies.get("query") or "")
@@ -248,6 +245,13 @@ class Verifier:
         freshness_needed = bool(analysis.get("freshness_needed") or False)
         is_retrieval_node = isinstance(output, dict) and "passages_retrieved" in output
         is_clarification = isinstance(output, dict) and bool(output.get("clarification_requested"))
+
+        # Task-specific verifiers
+        if task_type == "arithmetic":
+            if provider == "deterministic":
+                _add(self._arithmetic_check(node_id, output))
+            elif provider in ("mock", "huggingface", "gemini") and not is_retrieval_node:
+                _add(self._arithmetic_text_check(query, output))
 
         if task_type in ("document_qa", "current_facts", "technical_diagnosis") and provider != "multimodal":
             _add(self._source_support_check(node_id, output))
@@ -267,6 +271,7 @@ class Verifier:
                         target_entities=target_entities,
                         required_dimensions=required_dimensions,
                         freshness_needed=freshness_needed,
+                        uploaded_docs=plan_dependencies.get("uploaded_docs"),
                     )
                 )
             if has_attached_evidence:
@@ -356,6 +361,53 @@ class Verifier:
             method="deterministic",
             reason=reason,
             evidence={"expression": expression, "reported": reported, "recomputed": expected if passed else None},
+        )
+
+    def _arithmetic_text_check(
+        self, query: str, output: Dict[str, Any]
+    ) -> VerificationCheck:
+        """Check whether an LLM output on an arithmetic query matches deterministic AST evaluation."""
+        from api.app.analyzer import extract_arithmetic_expression
+        from api.app.tools.calculator import CalculatorError, evaluate
+
+        expr = extract_arithmetic_expression(query or "")
+        text = str((output or {}).get("text") or "").strip()
+        if not expr:
+            return VerificationCheck(
+                name="arithmetic",
+                passed=True,
+                status="unsupported",
+                method="deterministic",
+                reason="could not extract arithmetic expression from query",
+            )
+        try:
+            expected = evaluate(expr)
+        except CalculatorError as exc:
+            return VerificationCheck(
+                name="arithmetic",
+                passed=False,
+                status="failed",
+                method="deterministic",
+                reason=f"could not re-verify: {exc}",
+            )
+
+        nums = _extract_numbers(text)
+        expected_str = str(expected)
+        matched = False
+        for n in nums:
+            try:
+                if float(n) == float(expected):
+                    matched = True
+                    break
+            except ValueError:
+                continue
+        return VerificationCheck(
+            name="arithmetic",
+            passed=matched,
+            status="passed" if matched else "failed",
+            method="deterministic",
+            reason=None if matched else f"model response does not contain exact arithmetic value {expected_str}",
+            evidence={"expression": expr, "expected": expected},
         )
 
     def _source_support_check(
@@ -608,6 +660,7 @@ class Verifier:
         target_entities: List[str],
         required_dimensions: List[str],
         freshness_needed: bool,
+        uploaded_docs: Optional[List[Dict[str, Any]]] = None,
     ) -> VerificationCheck:
         """Check whether attached passages/sources actually align with request entities & dimensions."""
         passages = list(output.get("passages") or [])
@@ -637,6 +690,7 @@ class Verifier:
             target_entities=target_entities,
             required_dimensions=required_dimensions,
             freshness_needed=freshness_needed,
+            uploaded_docs=uploaded_docs,
         )
         if eval_res["quality"] == "irrelevant":
             return VerificationCheck(
@@ -876,9 +930,11 @@ class Verifier:
         all_snip_tokens = _content_tokens(all_snip_text)
         all_snip_nums = _extract_numbers(all_snip_text)
         provenance_meta = " ".join(
-            f"{p.get('source_title') or ''} {p.get('timestamp') or ''}" for p in passages
+            f"{p.get('source_title') or ''} {p.get('filename') or ''} "
+            f"{p.get('page_number') or ''} {p.get('chunk_id') or ''} {p.get('timestamp') or ''}"
+            for p in passages
         ) + " " + " ".join(
-            f"{s.get('title') or ''} {s.get('timestamp') or ''}"
+            f"{s.get('title') or ''} {s.get('filename') or ''} {s.get('timestamp') or ''}"
             for s in (output.get("sources") or [])
             if isinstance(s, dict)
         )
@@ -895,6 +951,9 @@ class Verifier:
                     "verified synthesis across",
                     "missing dimensions",
                     "conflicting evidence",
+                    "supported by retrieved",
+                    "inference derived",
+                    "not found in retrieved",
                 )
             ):
                 continue

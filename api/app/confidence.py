@@ -38,10 +38,20 @@ class ConfidenceChecker:
         evidence: List[str] = []
         score = 0.0
 
-        # Base prior from task type
-        if task_type == "arithmetic":
+        # Base prior from task type (never award deterministic prior unless calculator result exists)
+        has_deterministic_calc = any(
+            r.get("status") == "completed"
+            and isinstance(r.get("output"), dict)
+            and "result" in r["output"]
+            and r.get("provider") in (None, "", "deterministic")
+            for r in results.values()
+        )
+        if task_type == "arithmetic" and has_deterministic_calc:
             score = 0.9
             evidence.append("deterministic arithmetic computation")
+        elif task_type == "arithmetic":
+            score = 0.4
+            evidence.append("arithmetic task without deterministic tool result")
         elif task_type == "technical_diagnosis":
             score = 0.55
             evidence.append("technical diagnosis grounded in logs and docs")

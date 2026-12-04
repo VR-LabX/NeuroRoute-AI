@@ -44,7 +44,7 @@ async def test_complete_optimization_cycle_promotion_and_rollback(tmp_path, monk
         {"category": "general", "adaptive": {"components_used": ["mock-model-stronger", "verifier"], "correctness": "correct", "cost_usd": 0.012, "elapsed_ms": 25, "status": "completed"}}
         for _ in range(3)
     ] + [
-        {"category": "technical_diagnosis", "adaptive": {"components_used": ["mock-retrieval", "mock-retrieval", "mock-model-stronger", "verifier"], "correctness": "correct", "cost_usd": 0.015, "elapsed_ms": 30, "status": "completed"}}
+        {"category": "technical_diagnosis", "adaptive": {"components_used": ["vector-retrieval", "vector-retrieval", "mock-model-stronger", "verifier"], "correctness": "correct", "cost_usd": 0.015, "elapsed_ms": 30, "status": "completed"}}
         for _ in range(4)
     ]
     with open(os.path.join(reports_dir, "eval_20261201_000001.json"), "w", encoding="utf-8") as f:

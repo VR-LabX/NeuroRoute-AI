@@ -13,7 +13,7 @@ import os
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from api.app.adapters.base import registry as adapter_registry
-from api.app.analyzer import is_evidence_required
+from api.app.analyzer import extract_arithmetic_expression, is_evidence_required
 from api.app.retrieval.evidence_gate import rewrite_retrieval_query
 from packages.shared_schemas.schemas import AgentRole, Node, Plan, RecoveryFeedback
 
@@ -371,6 +371,64 @@ class EscalationController:
             None,
         )
 
+        # Strategy A0: Deterministic arithmetic tool recovery when an LLM answered an arithmetic query without calculator
+        extracted_expr = extract_arithmetic_expression(query)
+        has_calc_completed = any(
+            n.component == "calculator"
+            and results.get(n.node_id, {}).get("status") == "completed"
+            for n in plan.nodes
+        )
+        if (
+            extracted_expr is not None
+            and not has_calc_completed
+            and "run_deterministic_tool" not in self.attempted_strategies
+            and not no_progress_repeated
+        ):
+            if not self._is_component_allowed("calculator", allowed_tools):
+                rejected_actions.append(
+                    {
+                        "action": "run_deterministic_tool",
+                        "reason": "calculator excluded by allowed_tools",
+                    }
+                )
+            else:
+                self.escalation_count += 1
+                self.attempted_strategies.add("run_deterministic_tool")
+                self.attempted_components.add("calculator")
+                self.seen_failure_signatures.add(failure_sig)
+                existing_ids = {n.node_id for n in plan.nodes}
+                calc_id = self._unique_id("calculator-esc", self.escalation_count, existing_ids)
+                calc_node = Node(
+                    node_id=calc_id,
+                    component_type="calculator",
+                    component="calculator",
+                    agent_role=AgentRole.TOOL,
+                    input={
+                        "expression": extracted_expr,
+                        "original_query": query,
+                        "node_id": calc_id,
+                    },
+                    depends_on=list(latest_model_ids),
+                    timeout_ms=5000,
+                    max_retries=1,
+                    validators=["arithmetic_schema"],
+                )
+                return {
+                    "action": "escalate",
+                    "trigger": trigger,
+                    "failure_reason": failure_reason,
+                    "failed_checks": failed_check_names,
+                    "selected_action": "run_deterministic_tool",
+                    "rejected_actions": rejected_actions,
+                    "reason": (
+                        f"arithmetic expression '{extracted_expr}' detected after {failure_reason}; "
+                        "routing recovery to deterministic AST calculator ($0.00)"
+                    ),
+                    "additional_nodes": [calc_node],
+                    "superseded_node_ids": [n.node_id for n in completed_model_nodes],
+                    "stop_reason": "escalation_tool",
+                }
+
         # Strategy A: Evidence-needy request executed without retrieval -> add retrieval + strong model
         if task_type in ("document_qa", "current_facts", "technical_diagnosis") and not has_retrieval:
             if "add_retrieval" in self.attempted_strategies:
@@ -378,7 +436,7 @@ class EscalationController:
                     {"action": "add_retrieval", "reason": "retrieval recovery already attempted"}
                 )
             elif allowed_tools and (
-                "mock-retrieval" not in allowed_tools or not fallback_model_comp or fallback_model_comp not in allowed_tools
+                "vector-retrieval" not in allowed_tools or not fallback_model_comp or fallback_model_comp not in allowed_tools
             ):
                 rejected_actions.append(
                     {"action": "add_retrieval", "reason": "required retrieval or model blocked by allowed_tools"}
@@ -386,7 +444,7 @@ class EscalationController:
             elif fallback_model_comp:
                 self.escalation_count += 1
                 self.attempted_strategies.add("add_retrieval")
-                self.attempted_components.add("mock-retrieval")
+                self.attempted_components.add("vector-retrieval")
                 self.attempted_components.add(fallback_model_comp)
                 self.seen_failure_signatures.add(failure_sig)
                 added = self._build_retrieval_model_nodes(
@@ -417,7 +475,7 @@ class EscalationController:
             failure_reason in ("retrieval_irrelevant", "evidence_insufficient", "missing_required_coverage", "evidence_conflict")
             and not no_progress_repeated
             and "rewrite_and_reretrieve" not in self.attempted_strategies
-            and self._is_component_allowed("mock-retrieval", allowed_tools)
+            and self._is_component_allowed("vector-retrieval", allowed_tools)
             and fallback_model_comp
         ):
             target_entities = list(analysis.get("target_entities") or [])
@@ -886,7 +944,7 @@ class EscalationController:
             Node(
                 node_id=ret_id,
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 agent_role=AgentRole.RESEARCH,
                 input={
                     "query": rewritten_query,
@@ -978,7 +1036,7 @@ class EscalationController:
             Node(
                 node_id=retrieval_id,
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 agent_role=AgentRole.RESEARCH,
                 input={
                     "query": query,

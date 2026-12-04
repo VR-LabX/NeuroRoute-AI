@@ -329,7 +329,7 @@ def test_phase_d_evidence_based_routing_explanations_never_contradict_route():
     doc_dec = analyzer.analyze(
         "What does our uploaded Q3 policy document say about retention?", mode="high_assurance"
     )
-    assert "mock-retrieval" in doc_dec.components
+    assert "vector-retrieval" in doc_dec.components
     assert "verifier" in doc_dec.components
     assert "retrieval selected" in doc_dec.rationale.lower()
     assert "high-assurance request; selected verification" in doc_dec.rationale.lower()

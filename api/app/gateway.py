@@ -15,9 +15,10 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import binascii
+import hashlib
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 MAX_FILES = 5
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB per file
@@ -162,6 +163,15 @@ def clear_run_media(run_id: str) -> None:
         _EPHEMERAL_RUN_MEDIA.pop(run_id, None)
 
 
+def _sanitize_upload_filename(file_obj: Dict[str, Any], idx: int) -> str:
+    """Normalize upload filenames and reject path traversal segments."""
+    raw_name = str(file_obj.get("filename") or f"attachment_{idx + 1}").replace("\x00", "").strip()
+    filename = os.path.basename(raw_name)[:255] or f"attachment_{idx + 1}"
+    if ".." in raw_name.split("/") or ".." in raw_name.split("\\"):
+        raise GatewayError(f"Invalid filename '{filename}'")
+    return filename
+
+
 def extract_media_payloads(files: List[Dict[str, Any]] | None) -> List[Dict[str, Any]]:
     """Validate and extract binary image/audio payloads suitable for multimodal adapters."""
     if not files:
@@ -170,8 +180,7 @@ def extract_media_payloads(files: List[Dict[str, Any]] | None) -> List[Dict[str,
     for idx, f in enumerate(files):
         if not isinstance(f, dict):
             continue
-        raw_name = str(f.get("filename") or f"attachment_{idx + 1}").replace("\x00", "").strip()
-        filename = os.path.basename(raw_name)[:255] or f"attachment_{idx + 1}"
+        filename = _sanitize_upload_filename(f, idx)
         mime_raw = str(f.get("mime_type") or "text/plain").lower().split(";")[0].strip()
         canon_mime = canonical_mime_type(mime_raw, filename)
         if not (canon_mime.startswith("image/") or canon_mime.startswith("audio/")):
@@ -213,10 +222,7 @@ def validate_and_process_files(
         if not isinstance(f, dict):
             raise GatewayError("Invalid file metadata entry")
 
-        raw_name = str(f.get("filename") or f"attachment_{idx + 1}").replace("\x00", "").strip()
-        filename = os.path.basename(raw_name)[:255] or f"attachment_{idx + 1}"
-        if ".." in raw_name.split("/") or ".." in raw_name.split("\\"):
-            raise GatewayError(f"Invalid filename '{filename}'")
+        filename = _sanitize_upload_filename(f, idx)
 
         mime_type = str(f.get("mime_type") or "text/plain").lower().split(";")[0].strip()
         size = int(f.get("size") or 0)
@@ -253,31 +259,46 @@ def validate_and_process_files(
                 f"Cumulative upload size exceeds limit ({MAX_TOTAL_UPLOAD_BYTES} bytes)"
             )
 
-        text_content = _extract_text(f, filename, mime_type, raw_bytes=raw_bytes)
+        extracted_text, extracted_pages = _extract_text_and_pages(
+            f, filename, mime_type, raw_bytes=raw_bytes
+        )
 
         sanitized_meta.append(
             {
                 "filename": filename,
                 "mime_type": mime_type,
                 "size": effective_size,
-                "has_text": bool(text_content),
+                "has_text": bool(extracted_text),
+                "page_count": len(extracted_pages),
                 "has_media_bytes": bool(is_media and raw_bytes),
             }
         )
 
-        if text_content:
+        if extracted_text:
+            normalized_content = extracted_text[:MAX_EXTRACTED_CHARS]
+            content_hash = hashlib.sha256(normalized_content.encode("utf-8")).hexdigest()
             doc_id = f"upload_{idx}_{re.sub(r'[^a-zA-Z0-9_]+', '_', filename).lower()}"
             extracted_docs.append(
                 {
                     "document_id": doc_id,
                     "title": filename,
-                    "content": text_content[:MAX_EXTRACTED_CHARS],
+                    "filename": filename,
+                    "content": normalized_content,
+                    "pages": extracted_pages,
+                    "page_count": len(extracted_pages),
+                    "content_hash": content_hash,
                     "url": f"upload://{filename}",
                     "mime_type": mime_type,
                 }
             )
 
     return sanitized_meta, extracted_docs
+
+
+def _normalize_extracted_text(text: str) -> str:
+    cleaned = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def _extract_text(
@@ -288,47 +309,85 @@ def _extract_text(
     raw_bytes: Optional[bytes] = None,
 ) -> str:
     """Safely extract text from inline `content` or decoded bytes."""
+    text, _ = _extract_text_and_pages(file_obj, filename, mime_type, raw_bytes=raw_bytes)
+    return text
+
+
+def _extract_text_and_pages(
+    file_obj: Dict[str, Any],
+    filename: str,
+    mime_type: str,
+    *,
+    raw_bytes: Optional[bytes] = None,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Safely extract normalized text and optional 1-based page entries."""
     raw_text = file_obj.get("content")
     if isinstance(raw_text, str) and raw_text.strip():
-        return raw_text.strip()
+        return _normalize_extracted_text(raw_text), []
 
     if raw_bytes is None:
         raw_bytes, _ = _decode_base64_field(file_obj, filename, strict_media=False)
     if not raw_bytes:
-        return ""
+        return "", []
 
     if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
-        return _extract_pdf_text(raw_bytes)
+        return _extract_pdf_pages(raw_bytes, filename=filename)
 
     if mime_type.startswith("text/") or mime_type == "application/json":
-        return raw_bytes.decode("utf-8", errors="replace").strip()
+        try:
+            decoded = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+        return _normalize_extracted_text(decoded), []
 
-    return ""
+    return "", []
 
 
-def _extract_pdf_text(raw_bytes: bytes) -> str:
-    """Best-effort PDF text extraction using pypdf if installed, else literal text fallback."""
+def _extract_pdf_pages(
+    raw_bytes: bytes, *, filename: str = "document.pdf"
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Extract normalized page-level text from PDF bytes using pypdf.
+
+    Raises GatewayError when non-empty PDF payloads are corrupt or unparseable.
+    """
+    pypdf_error: Optional[Exception] = None
     try:
         import io
         from pypdf import PdfReader  # type: ignore
 
         reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = [page.extract_text() or "" for page in reader.pages[:20]]
-        text = "\n".join(p for p in pages if p.strip()).strip()
-        if text:
-            return text
-    except Exception:
-        pass
+        pages: List[Dict[str, Any]] = []
+        for idx, page in enumerate(reader.pages[:50], start=1):
+            p_text = _normalize_extracted_text(page.extract_text() or "")
+            if p_text:
+                pages.append({"page_number": idx, "text": p_text})
+        joined = "\n\n".join(p["text"] for p in pages).strip()
+        if joined:
+            return joined, pages
+    except Exception as exc:
+        pypdf_error = exc
 
-    # Lightweight pure-Python fallback: extract printable parenthesized PDF strings or UTF-8 text
+    # Fallback for simplified test/synthetic PDF streams or UTF-8 text tagged as PDF
     decoded = raw_bytes.decode("latin-1", errors="ignore")
     paren_strings = re.findall(r"\(([^()\\]{3,200})\)", decoded)
-    cleaned = " ".join(s.strip() for s in paren_strings if any(c.isalpha() for c in s))
-    if cleaned.strip():
-        return cleaned.strip()
+    cleaned = _normalize_extracted_text(
+        " ".join(s.strip() for s in paren_strings if any(c.isalpha() for c in s))
+    )
+    if cleaned:
+        return cleaned, [{"page_number": 1, "text": cleaned}]
 
-    # Fallback if plain UTF-8 text was uploaded with application/pdf mime
-    utf_text = raw_bytes.decode("utf-8", errors="ignore").strip()
+    utf_text = _normalize_extracted_text(raw_bytes.decode("utf-8", errors="ignore"))
     if utf_text and not utf_text.startswith("%PDF"):
-        return utf_text
-    return ""
+        return utf_text, []
+
+    if raw_bytes.startswith(b"%PDF") or pypdf_error is not None:
+        raise GatewayError(
+            f"Corrupt or unreadable PDF file '{filename}': could not extract text."
+        )
+    return "", []
+
+
+def _extract_pdf_text(raw_bytes: bytes) -> str:
+    """Backward-compatible helper returning extracted PDF text."""
+    text, _ = _extract_pdf_pages(raw_bytes)
+    return text

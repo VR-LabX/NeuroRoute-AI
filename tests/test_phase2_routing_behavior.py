@@ -56,7 +56,7 @@ async def test_materially_different_tasks_produce_distinct_actual_execution():
     await doc_exec.execute()
     doc_receipt = doc_exec.build_receipt()
 
-    assert "mock-retrieval" in doc_receipt.executed_components
+    assert "vector-retrieval" in doc_receipt.executed_components
     assert doc_receipt.model_calls == 1
     assert len(doc_receipt.citations) >= 1
     assert "PgBouncer" in (doc_receipt.answer or "")

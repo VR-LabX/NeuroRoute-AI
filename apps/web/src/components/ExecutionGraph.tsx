@@ -119,6 +119,7 @@ function ComponentVectorIcon({
       return <Flag className={iconClass} />;
     case "calculator":
       return <Calculator className={iconClass} />;
+    case "vector-retrieval":
     case "mock-retrieval":
       return <Search className={iconClass} />;
     case "verifier":

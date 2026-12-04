@@ -5,7 +5,9 @@ provenance. No external dependencies — pure Python.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional
+import hashlib
+import re
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -78,6 +80,22 @@ def chunk_text(
     return chunks
 
 
+def normalize_document_text(text: str) -> str:
+    """Normalize line endings and whitespace while preserving paragraph breaks."""
+    if not text:
+        return ""
+    cleaned = text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.split("\n")]
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
+def compute_content_hash(text: str) -> str:
+    """Return a stable SHA-256 hex digest for normalized document/chunk text."""
+    return hashlib.sha256(normalize_document_text(text).encode("utf-8")).hexdigest()
+
+
 def chunk_document(
     document_id: str,
     title: str,
@@ -85,22 +103,67 @@ def chunk_document(
     url: Optional[str] = None,
     chunk_size: int = 500,
     overlap: int = 50,
-) -> List[Dict]:
-    """Chunk a full document and return serializable chunk dicts.
+    *,
+    filename: Optional[str] = None,
+    pages: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Chunk a document (or extracted pages) and return serializable chunk dicts.
 
-    Each chunk includes source metadata for citation/provenance.
+    Each chunk includes source metadata, chunk position, content hash, and
+    optional 1-based page number for citation/provenance.
     """
-    chunks = chunk_text(content, document_id, chunk_size=chunk_size, overlap=overlap)
+    safe_overlap = max(0, min(overlap, max(chunk_size - 1, 0)))
+    display_name = filename or title
+    out: List[Dict[str, Any]] = []
+
+    if pages:
+        pos = 0
+        for page_entry in pages:
+            page_num = page_entry.get("page_number")
+            page_text = normalize_document_text(str(page_entry.get("text") or ""))
+            if not page_text:
+                continue
+            page_chunks = chunk_text(
+                page_text, document_id, chunk_size=chunk_size, overlap=safe_overlap
+            )
+            for c in page_chunks:
+                chunk_id = f"{document_id}-chunk-{pos}"
+                out.append(
+                    {
+                        "chunk_id": chunk_id,
+                        "source_id": document_id,
+                        "source_title": title,
+                        "filename": display_name,
+                        "source_url": url,
+                        "page_number": int(page_num) if page_num is not None else None,
+                        "chunk_position": pos,
+                        "text": c.text,
+                        "content_hash": compute_content_hash(c.text),
+                        "start_char": c.start_char,
+                        "end_char": c.end_char,
+                        "word_count": c.word_count,
+                    }
+                )
+                pos += 1
+        if out:
+            return out
+
+    normalized = normalize_document_text(content)
+    chunks = chunk_text(normalized, document_id, chunk_size=chunk_size, overlap=safe_overlap)
     return [
         {
             "chunk_id": c.chunk_id,
             "source_id": c.source_id,
             "source_title": title,
+            "filename": display_name,
             "source_url": url,
+            "page_number": None,
+            "chunk_position": idx,
             "text": c.text,
+            "content_hash": compute_content_hash(c.text),
             "start_char": c.start_char,
             "end_char": c.end_char,
             "word_count": c.word_count,
         }
-        for c in chunks
+        for idx, c in enumerate(chunks)
     ]

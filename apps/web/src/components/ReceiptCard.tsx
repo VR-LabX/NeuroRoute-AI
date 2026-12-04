@@ -43,6 +43,21 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
   const elapsedMs = Number(budget?.elapsed_ms ?? receipt.elapsed_ms ?? 0);
   const timePct = timeoutMs > 0 ? Math.min(100, Math.round((elapsedMs / timeoutMs) * 100)) : 0;
 
+  const remainingCost =
+    budget?.remaining_cost_usd != null ? Number(budget.remaining_cost_usd) : null;
+  const remainingCalls =
+    budget?.remaining_model_calls != null ? Number(budget.remaining_model_calls) : null;
+  const remainingMs =
+    budget?.remaining_ms != null ? Number(budget.remaining_ms) : null;
+  const tokensUsed = Number(budget?.tokens_used ?? receipt.usage_summary?.total_tokens ?? 0);
+  const maxTokens = budget?.max_tokens != null ? Number(budget.max_tokens) : null;
+  const remainingTokens =
+    budget?.remaining_tokens != null ? Number(budget.remaining_tokens) : null;
+  const tokensPct =
+    maxTokens != null && maxTokens > 0
+      ? Math.min(100, Math.round((tokensUsed / maxTokens) * 100))
+      : 0;
+
   const executedCount = receipt.executed_components?.length ?? receipt.route.length;
   const plannedCount = receipt.route.length;
 
@@ -68,12 +83,30 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
           <dd className="font-mono text-zinc-900 mt-0.5 truncate">{perf.costBasisLabel}</dd>
         </div>
         <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Token Basis</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5 truncate">{perf.tokenUsageBasisLabel}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Timing Basis</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5 truncate">{perf.latencyBasisLabel}</dd>
+        </div>
+        <div>
           <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Model Calls</dt>
           <dd className="font-mono text-zinc-900 mt-0.5">{perf.modelCallsDisplay}</dd>
         </div>
         <div>
           <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Tool Steps</dt>
           <dd className="font-mono text-zinc-900 mt-0.5">{receipt.tool_executions ?? 0}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Retrieval</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5">
+            {perf.retrievalQueries} queries · {perf.retrievedSourcesCount} src
+          </dd>
+        </div>
+        <div>
+          <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Retries</dt>
+          <dd className="font-mono text-zinc-900 mt-0.5">{perf.retriesCount}</dd>
         </div>
       </dl>
 
@@ -123,7 +156,9 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
                 <span className="font-mono text-zinc-900">
                   {costUnavailable || costUsed == null
                     ? `Unavailable / $${maxCost.toFixed(2)}`
-                    : `$${costUsed.toFixed(4)} / $${maxCost.toFixed(2)}`}
+                    : `$${costUsed.toFixed(4)} / $${maxCost.toFixed(2)}${
+                        remainingCost != null ? ` ($${remainingCost.toFixed(4)} left)` : ""
+                      }`}
                 </span>
               </div>
               <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
@@ -136,6 +171,7 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
                 <span>Model call limit</span>
                 <span className="font-mono text-zinc-900">
                   {callsUsed} / {maxCalls} calls
+                  {remainingCalls != null ? ` (${remainingCalls} left)` : ""}
                 </span>
               </div>
               <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
@@ -143,11 +179,30 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
               </div>
             </div>
 
+            {(maxTokens != null || tokensUsed > 0) && (
+              <div>
+                <div className="flex justify-between text-zinc-600 mb-1">
+                  <span>Token consumption</span>
+                  <span className="font-mono text-zinc-900">
+                    {maxTokens != null
+                      ? `${tokensUsed} / ${maxTokens} tok${remainingTokens != null ? ` (${remainingTokens} left)` : ""}`
+                      : `${tokensUsed} tok (${perf.tokenUsageBasisLabel})`}
+                  </span>
+                </div>
+                {maxTokens != null && (
+                  <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
+                    <div className="h-full bg-indigo-600" style={{ width: `${tokensPct}%` }} />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div>
               <div className="flex justify-between text-zinc-600 mb-1">
                 <span>Timeout ceiling</span>
                 <span className="font-mono text-zinc-900">
                   {formatMs(elapsedMs)} / {formatMs(timeoutMs)}
+                  {remainingMs != null ? ` (${formatMs(remainingMs)} left)` : ""}
                 </span>
               </div>
               <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">

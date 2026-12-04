@@ -240,8 +240,11 @@ async def _execute_background(run: Run, plan) -> None:
                 }
             ),
         )
-        _store.save_event(ev_done)
-        await event_bus.publish(ev_done)
+        try:
+            _store.save_event(ev_done)
+            await event_bus.publish(ev_done)
+        except Exception:  # noqa: BLE001 — optional telemetry failure must not abort run
+            pass
     except asyncio.CancelledError:
         run.status = "cancelled"
         run.error = "Run cancelled"
@@ -258,8 +261,11 @@ async def _execute_background(run: Run, plan) -> None:
             status="failed",
             payload={"error": safe_err},
         )
-        _store.save_event(ev_fail)
-        await event_bus.publish(ev_fail)
+        try:
+            _store.save_event(ev_fail)
+            await event_bus.publish(ev_fail)
+        except Exception:  # noqa: BLE001
+            pass
     finally:
         _active_executors.pop(run.run_id, None)
         await event_bus.close(run.run_id)
@@ -339,17 +345,72 @@ async def stream_events(run_id: str) -> StreamingResponse:
 
 @router.get("/api/runs/{run_id}/trace", response_model=Dict[str, Any])
 async def get_trace(run_id: str) -> Dict[str, Any]:
-    """Sanitized trace and execution receipt for a run."""
+    """Sanitized trace, structured telemetry summary, and execution receipt for a run."""
     run = _store.get_run(run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="run not found")
     events = _store.get_events(run_id)
+    node_results = _store.get_node_results(run_id)
+
+    telemetry_summary: Dict[str, Any] = {}
+    try:
+        receipt = run.receipt
+        usage = (receipt.usage_summary if receipt else {}) or {}
+        node_trace = []
+        plan_nodes = run.plan.nodes if run.plan else []
+        for n in plan_nodes:
+            nr = node_results.get(n.node_id) or (
+                receipt.node_results.get(n.node_id) if receipt and receipt.node_results else None
+            )
+            out_dict = nr.output if (nr and isinstance(nr.output, dict)) else {}
+            node_trace.append(
+                {
+                    "node_id": n.node_id,
+                    "component": n.component,
+                    "component_type": n.component_type,
+                    "agent_role": n.agent_role,
+                    "depends_on": list(n.depends_on or []),
+                    "status": nr.status if nr else "planned_only",
+                    "provider": nr.provider if nr else None,
+                    "model": out_dict.get("model"),
+                    "duration_ms": nr.duration_ms if nr else None,
+                    "cost_usd": nr.cost_usd if nr else None,
+                    "cost_basis": str(getattr(nr.cost_basis, "value", nr.cost_basis)) if nr else "unavailable",
+                    "usage": nr.usage if nr else None,
+                    "error": redact_secrets(nr.error) if (nr and nr.error) else None,
+                }
+            )
+        telemetry_summary = sanitize_trace_data(
+            {
+                "run_id": run.run_id,
+                "status": run.status,
+                "stop_reason": receipt.stop_reason if receipt else None,
+                "execution_mode": receipt.execution_mode if receipt else None,
+                "elapsed_ms": receipt.elapsed_ms if receipt else None,
+                "latency_basis": usage.get("latency_basis"),
+                "cost_usd": receipt.cost_usd if receipt else None,
+                "cost_basis": str(getattr(receipt.cost_basis, "value", receipt.cost_basis)) if receipt else "unavailable",
+                "token_usage_basis": usage.get("token_usage_basis", "unavailable"),
+                "usage_summary": usage,
+                "retrieval_queries": usage.get("retrieval_queries", 0),
+                "retrieved_source_ids": usage.get("retrieved_source_ids", []),
+                "retry_count": receipt.retry_count if receipt else 0,
+                "escalation_rounds": len(receipt.escalation_history) if (receipt and receipt.escalation_history) else 0,
+                "budget_consumption": receipt.budget_consumption if receipt else None,
+                "node_trace": node_trace,
+            },
+            max_str_len=2000,
+        )
+    except Exception:  # noqa: BLE001 — optional telemetry must never break /trace
+        telemetry_summary = {"run_id": run.run_id, "status": run.status, "telemetry_error": "partial_unavailable"}
+
     return {
         "run_id": run.run_id,
         "status": run.status,
         "events": [sanitize_trace_data(e.model_dump(), max_str_len=4000) for e in events],
         "receipt": sanitize_trace_data(run.receipt.model_dump(), max_str_len=4000) if run.receipt else None,
         "plan": sanitize_trace_data(run.plan.model_dump(), max_str_len=4000) if run.plan else None,
+        "telemetry_summary": telemetry_summary,
     }
 
 
@@ -538,28 +599,58 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
 
 
 @router.get("/api/evals/latest", response_model=Dict[str, Any])
-async def get_latest_eval() -> Dict[str, Any]:
-    """Return the latest persisted benchmark report so page refresh preserves state."""
+async def get_latest_eval(mode: str = "all") -> Dict[str, Any]:
+    """Return the latest persisted benchmark report ('all', 'live', or 'mock')."""
     import glob
     import os
     from api.app.optimizer import DEFAULT_REPORTS_DIR
 
-    files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")))
+    norm_mode = (mode or "all").strip().lower()
+    if norm_mode == "live":
+        files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "live_eval_*.json")))
+    elif norm_mode == "mock":
+        files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")))
+    else:
+        combined = glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")) + glob.glob(
+            os.path.join(DEFAULT_REPORTS_DIR, "live_eval_*.json")
+        )
+        # Sort by embedded YYYYMMDD_HHMMSS suffix so mock and live share chronological order
+        files = sorted(
+            combined,
+            key=lambda p: os.path.basename(p).replace("live_eval_", "").replace("eval_", ""),
+        )
     if not files:
-        return {"available": False}
+        return {"available": False, "requested_mode": norm_mode}
     latest_path = files[-1]
     with open(latest_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     return {
         "available": True,
         "report_id": data.get("report_id"),
+        "benchmark_mode": data.get(
+            "benchmark_mode",
+            "live" if os.path.basename(latest_path).startswith("live_eval_") else "mock",
+        ),
         "dataset_version": data.get("dataset_version"),
+        "dataset_case_count": data.get("dataset_case_count", data.get("baseline", {}).get("total_cases", 0)),
+        "attempted_cases": data.get("attempted_cases", data.get("baseline", {}).get("total_cases", 0)),
+        "completed_cases": data.get("completed_cases", data.get("baseline", {}).get("total_cases", 0)),
+        "stopped_reason": data.get("stopped_reason", "completed"),
+        "dataset_reconciliation": data.get("dataset_reconciliation"),
+        "seed": data.get("seed", 42),
         "baseline_version": data.get("baseline_version", "fixed-stronger-v1"),
         "policy_version": data.get("policy_version", "routing-policy-v1.2"),
+        "live_comparison_status": data.get("live_comparison_status"),
+        "cost_calculation_method": data.get("cost_calculation_method"),
+        "fairness_disclosure": data.get("fairness_disclosure"),
+        "baseline_config": data.get("baseline_config"),
+        "adaptive_config": data.get("adaptive_config"),
         "total_cases": data.get("baseline", {}).get("total_cases", 0),
         "execution_mode_summary": data.get("execution_mode_summary"),
         "baseline_summary": data.get("baseline", {}),
         "adaptive_summary": data.get("adaptive", {}),
+        "category_breakdown": data.get("category_breakdown", {}),
+        "adaptive_worse_cases": data.get("adaptive_worse_cases", []),
         "comparison": data.get("comparison", {}),
         "evaluation_methodology": data.get("evaluation_methodology"),
         "cases": data.get("case_comparisons", []),
@@ -568,14 +659,36 @@ async def get_latest_eval() -> Dict[str, Any]:
 
 
 @router.post("/api/evals/run", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
-async def run_evals() -> Dict[str, Any]:
+async def run_evals(
+    mode: str = "auto",
+    smoke: bool = False,
+    max_cases: int | None = None,
+    max_cost_usd: float | None = None,
+    skip_preflight: bool = False,
+) -> Dict[str, Any]:
     """Run the benchmark suite: baseline vs adaptive on identical cases."""
+    norm_mode = (mode or "auto").strip().lower()
+    if norm_mode not in ("auto", "mock", "live"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported benchmark mode. Expected 'auto', 'mock', or 'live'.",
+        )
     try:
+        from api.app.evals.baseline import LiveBenchmarkConfigurationError
         from api.app.evals.runner import BenchmarkRunner
 
-        runner = BenchmarkRunner()
-        result = await runner.run_dataset()
+        runner = BenchmarkRunner(mode=norm_mode)  # type: ignore[arg-type]
+        result = await runner.run_dataset(
+            smoke=smoke,
+            max_cases=max_cases,
+            max_cost_usd=max_cost_usd,
+            validate_live_preflight=not skip_preflight,
+        )
         return result
+    except LiveBenchmarkConfigurationError as exc:
+        raise HTTPException(
+            status_code=400, detail=redact_secrets(str(exc))
+        ) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500, detail=f"Benchmark failed: {redact_secrets(str(exc))}"

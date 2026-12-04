@@ -39,7 +39,6 @@ mypy.ipynb
 *.db
 *.db-shm
 *.db-wal
-apps/web/.next/
-apps/web/node_modules/
+.neuroroute_chroma/
 apps/web/.next/
 apps/web/node_modules/

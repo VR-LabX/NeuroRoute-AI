@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import logging
 import time
 from typing import Any, Dict, List, Optional
 
@@ -20,7 +21,7 @@ from api.app.adapters.base import AdapterResult, registry as adapter_registry
 from api.app.analyzer import is_evidence_required
 from api.app.budget import BudgetController
 from api.app.confidence import ConfidenceChecker
-from api.app.config import sanitize_trace_data
+from api.app.config import redact_secrets, sanitize_trace_data
 from api.app.escalation import EscalationController
 from api.app.events import event_bus
 from api.app.gateway import clear_run_media, get_run_media
@@ -28,6 +29,9 @@ from api.app.router_enhanced import COST_ESTIMATES
 from api.app.tools.calculator import run_calculator
 from api.app.validator import GraphValidator, ValidationError
 from api.app.verification import Verifier
+
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionError(Exception):
@@ -170,17 +174,48 @@ class BoundedExecutor:
         node_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
     ) -> None:
-        sanitized_payload = sanitize_trace_data(payload) if payload is not None else None
-        event = Event(
-            run_id=self.run.run_id,
-            node_id=node_id,
-            event_type=event_type,
-            status=status,
-            payload=sanitized_payload,
-        )
-        await event_bus.publish(event)
-        if self.store:
-            self.store.save_event(event)
+        try:
+            sanitized_payload = sanitize_trace_data(payload) if payload is not None else None
+            event = Event(
+                run_id=self.run.run_id,
+                node_id=node_id,
+                event_type=event_type,
+                status=status,
+                payload=sanitized_payload,
+            )
+            await event_bus.publish(event)
+            if self.store:
+                self.store.save_event(event)
+        except Exception as exc:  # noqa: BLE001 — optional telemetry must never abort execution
+            logger.warning(
+                "Optional telemetry emission failed for run_id=%s (%s)",
+                self.run.run_id,
+                type(exc).__name__,
+            )
+
+    def _safe_save_node_result(self, result: NodeResult) -> None:
+        if not self.store:
+            return
+        try:
+            self.store.save_node_result(self.run.run_id, result)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Optional node result telemetry save failed for run_id=%s (%s)",
+                self.run.run_id,
+                type(exc).__name__,
+            )
+
+    def _safe_save_plan(self) -> None:
+        if not self.store:
+            return
+        try:
+            self.store.save_plan(self.run.run_id, self.plan)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Optional plan trace save failed for run_id=%s (%s)",
+                self.run.run_id,
+                type(exc).__name__,
+            )
 
     # -- upstream data propagation ---------------------------------------
 
@@ -343,10 +378,12 @@ class BoundedExecutor:
             enriched["is_comparison"] = analysis["is_comparison"]
         if "freshness_needed" not in enriched and "freshness_needed" in analysis:
             enriched["freshness_needed"] = analysis["freshness_needed"]
-        if node.component_type == "retrieval" and "uploaded_docs" not in enriched:
-            dep_docs = (self.plan.dependencies or {}).get("uploaded_docs")
-            if dep_docs:
-                enriched["uploaded_docs"] = dep_docs
+        if node.component_type == "retrieval":
+            enriched.setdefault("run_id", self.run.run_id)
+            if "uploaded_docs" not in enriched:
+                dep_docs = (self.plan.dependencies or {}).get("uploaded_docs")
+                if dep_docs:
+                    enriched["uploaded_docs"] = dep_docs
 
         if node.component_type in ("multimodal", "model") and "media_attachments" not in enriched:
             media_attachments = get_run_media(self.run.run_id)
@@ -367,8 +404,7 @@ class BoundedExecutor:
                 error="Run cancelled before node start",
                 duration_ms=0,
             )
-            if self.store:
-                self.store.save_node_result(self.run.run_id, cancelled)
+            self._safe_save_node_result(cancelled)
             return cancelled
 
         elapsed_ms = int((time.monotonic() - self._started) * 1000)
@@ -386,8 +422,7 @@ class BoundedExecutor:
                 node.node_id,
                 {"reason": violation},
             )
-            if self.store:
-                self.store.save_node_result(self.run.run_id, failed)
+            self._safe_save_node_result(failed)
             return failed
 
         await self._emit(
@@ -412,8 +447,7 @@ class BoundedExecutor:
                     error="Run cancelled",
                     duration_ms=0,
                 )
-                if self.store:
-                    self.store.save_node_result(self.run.run_id, cancelled)
+                self._safe_save_node_result(cancelled)
                 return cancelled
 
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
@@ -432,8 +466,7 @@ class BoundedExecutor:
                         node.node_id,
                         {"error": budget_fail.error, "attempt": attempt + 1, "budget_blocked": True},
                     )
-                    if self.store:
-                        self.store.save_node_result(self.run.run_id, budget_fail)
+                    self._safe_save_node_result(budget_fail)
                     return budget_fail
 
             remaining_global_s = max(0.05, (self.plan.timeout_ms - elapsed_ms) / 1000.0)
@@ -451,17 +484,28 @@ class BoundedExecutor:
                         isinstance(result.output, dict)
                         and result.output.get("retryable", True) is not False
                     )
+                    will_retry = is_retryable and attempt < node.max_retries
+                    backoff_s = min(0.25, 0.03 * (2**attempt)) if will_retry else 0.0
+                    rem_s = max(0.0, (self.plan.timeout_ms - int((time.monotonic() - self._started) * 1000)) / 1000.0)
+                    sleep_s = backoff_s if (will_retry and rem_s > backoff_s + 0.05) else 0.0
                     await self._emit(
                         EventType.NODE_FAILED,
-                        "retrying" if (is_retryable and attempt < node.max_retries) else "failed",
+                        "retrying" if will_retry else "failed",
                         node.node_id,
-                        {"error": last_error, "attempt": attempt + 1, "provider": result.provider},
+                        {
+                            "error": last_error,
+                            "attempt": attempt + 1,
+                            "provider": result.provider,
+                            **({"backoff_ms": int(sleep_s * 1000)} if will_retry else {}),
+                        },
                     )
-                    if not is_retryable or attempt >= node.max_retries:
+                    if not will_retry:
                         if self.store:
                             self.store.save_node_result(self.run.run_id, result)
                         return result
                     self._retry_count += 1
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
                     continue
                 completed_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 if isinstance(result.usage, dict):
@@ -490,11 +534,12 @@ class BoundedExecutor:
                         "attempt": attempt + 1,
                         "retries": attempt,
                         "cost_usd": result.cost_usd,
+                        "cost_basis": str(getattr(result.cost_basis, "value", result.cost_basis)),
+                        "usage": result.usage,
                         "provider": result.provider,
                     },
                 )
-                if self.store:
-                    self.store.save_node_result(self.run.run_id, result)
+                self._safe_save_node_result(result)
                 return result
             except asyncio.CancelledError:
                 cancelled = NodeResult(
@@ -503,29 +548,48 @@ class BoundedExecutor:
                     error="Run cancelled",
                     duration_ms=0,
                 )
-                if self.store:
-                    self.store.save_node_result(self.run.run_id, cancelled)
+                self._safe_save_node_result(cancelled)
                 return cancelled
             except asyncio.TimeoutError:
                 last_error = f"node timed out after {node.timeout_ms}ms"
-                if attempt < node.max_retries:
+                will_retry = attempt < node.max_retries
+                backoff_s = min(0.25, 0.03 * (2**attempt)) if will_retry else 0.0
+                rem_s = max(0.0, (self.plan.timeout_ms - int((time.monotonic() - self._started) * 1000)) / 1000.0)
+                sleep_s = backoff_s if (will_retry and rem_s > backoff_s + 0.05) else 0.0
+                if will_retry:
                     self._retry_count += 1
                 await self._emit(
                     EventType.NODE_FAILED,
-                    "retrying" if attempt < node.max_retries else "failed",
+                    "retrying" if will_retry else "failed",
                     node.node_id,
-                    {"error": last_error, "attempt": attempt + 1},
+                    {
+                        "error": last_error,
+                        "attempt": attempt + 1,
+                        **({"backoff_ms": int(sleep_s * 1000)} if will_retry else {}),
+                    },
                 )
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
             except Exception as exc:  # noqa: BLE001 — boundary
                 last_error = str(exc)
-                if attempt < node.max_retries:
+                will_retry = attempt < node.max_retries
+                backoff_s = min(0.25, 0.03 * (2**attempt)) if will_retry else 0.0
+                rem_s = max(0.0, (self.plan.timeout_ms - int((time.monotonic() - self._started) * 1000)) / 1000.0)
+                sleep_s = backoff_s if (will_retry and rem_s > backoff_s + 0.05) else 0.0
+                if will_retry:
                     self._retry_count += 1
                 await self._emit(
                     EventType.NODE_FAILED,
-                    "retrying" if attempt < node.max_retries else "failed",
+                    "retrying" if will_retry else "failed",
                     node.node_id,
-                    {"error": last_error, "attempt": attempt + 1},
+                    {
+                        "error": last_error,
+                        "attempt": attempt + 1,
+                        **({"backoff_ms": int(sleep_s * 1000)} if will_retry else {}),
+                    },
                 )
+                if sleep_s > 0:
+                    await asyncio.sleep(sleep_s)
 
         failed = NodeResult(
             node_id=node.node_id,
@@ -539,8 +603,7 @@ class BoundedExecutor:
             node.node_id,
             {"error": last_error, "retries_exhausted": True},
         )
-        if self.store:
-            self.store.save_node_result(self.run.run_id, failed)
+        self._safe_save_node_result(failed)
         return failed
 
     async def _execute_once(
@@ -612,8 +675,7 @@ class BoundedExecutor:
                     error=reason_msg,
                 )
                 results[dep_nid] = skipped
-                if self.store:
-                    self.store.save_node_result(self.run.run_id, skipped)
+                self._safe_save_node_result(skipped)
                 await self._emit(
                     EventType.NODE_FAILED,
                     "skipped",
@@ -636,8 +698,7 @@ class BoundedExecutor:
                         results[nid] = NodeResult(
                             node_id=nid, status="cancelled", error="Run cancelled"
                         )
-                        if self.store:
-                            self.store.save_node_result(self.run.run_id, results[nid])
+                        self._safe_save_node_result(results[nid])
                 break
 
             if self._aborted:
@@ -658,15 +719,20 @@ class BoundedExecutor:
                             status="skipped",
                             error="Global timeout reached before node completed",
                         )
-                        if self.store:
-                            self.store.save_node_result(self.run.run_id, results[nid])
+                        self._safe_save_node_result(results[nid])
                 break
+
+            def _est_cost(comp_id: str) -> float:
+                spec = adapter_registry.get_spec(comp_id)
+                if spec is not None and spec.estimated_cost_usd is not None:
+                    return float(spec.estimated_cost_usd)
+                return float(COST_ESTIMATES.get(comp_id, 0.0))
 
             in_flight_models = sum(
                 1 for rid in running if node_map[rid].component_type == "model"
             )
             in_flight_cost = sum(
-                COST_ESTIMATES.get(node_map[rid].component, 0.0) for rid in running
+                _est_cost(node_map[rid].component) for rid in running
             )
 
             while ready:
@@ -675,11 +741,13 @@ class BoundedExecutor:
                     continue
                 node_obj = node_map[nid]
                 cur_elapsed = int((time.monotonic() - self._started) * 1000)
+                candidate_cost = _est_cost(node_obj.component)
                 admission_err = self.budget.check_with_reserved(
                     node_obj.component_type,
                     cur_elapsed,
                     in_flight_model_calls=in_flight_models,
                     in_flight_cost_usd=in_flight_cost,
+                    next_node_cost_usd=candidate_cost,
                 )
                 if admission_err is not None:
                     skipped = NodeResult(
@@ -689,8 +757,7 @@ class BoundedExecutor:
                         duration_ms=0,
                     )
                     results[nid] = skipped
-                    if self.store:
-                        self.store.save_node_result(self.run.run_id, skipped)
+                    self._safe_save_node_result(skipped)
                     await self._emit(
                         EventType.NODE_FAILED,
                         "skipped",
@@ -702,7 +769,7 @@ class BoundedExecutor:
 
                 if node_obj.component_type == "model":
                     in_flight_models += 1
-                in_flight_cost += COST_ESTIMATES.get(node_obj.component, 0.0)
+                in_flight_cost += candidate_cost
                 task = asyncio.create_task(self._run_node(node_obj, results))
                 running[nid] = task
 
@@ -735,8 +802,7 @@ class BoundedExecutor:
                             status="skipped",
                             error="Global timeout reached before node completed",
                         )
-                        if self.store:
-                            self.store.save_node_result(self.run.run_id, results[nid])
+                        self._safe_save_node_result(results[nid])
                 break
 
             for task in done:
@@ -1234,8 +1300,7 @@ class BoundedExecutor:
             self.plan.nodes.extend(new_nodes)
             self.plan.route.extend([n.component for n in new_nodes])
             self.plan.max_nodes = min(validator.MAX_NODES, max(self.plan.max_nodes, len(self.plan.nodes)))
-            if self.store:
-                self.store.save_plan(self.run.run_id, self.plan)
+            self._safe_save_plan()
 
             new_results = await self._execute_dag(new_nodes, existing_results=self.results)
             self.results.update(new_results)
@@ -1262,10 +1327,16 @@ class BoundedExecutor:
         active_final_results = {
             nid: r for nid, r in self.results.items() if nid not in self._superseded_model_ids
         }
+        has_budget_skip = any(
+            r.status == "skipped" and str(r.error or "").startswith("Budget limit:")
+            for r in active_final_results.values()
+        )
         if self._cancelled:
             self._stop_reason = "cancelled_by_user"
         elif self._aborted:
             self._stop_reason = "global_timeout"
+        elif has_budget_skip:
+            self._stop_reason = "budget_exhausted"
         elif decision["action"] == "terminate":
             self._stop_reason = "completed_after_escalation" if self._escalation_rounds > 0 else "completed"
         elif decision["action"] == "abstain":
@@ -1327,8 +1398,7 @@ class BoundedExecutor:
             else:
                 next_step_reasons[n.node_id] = "Passed candidate output to downstream verification."
         self.plan.dependencies["next_step_reasons"] = next_step_reasons
-        if self.store:
-            self.store.save_plan(self.run.run_id, self.plan)
+        self._safe_save_plan()
 
         return self.results
 
@@ -1724,10 +1794,45 @@ class BoundedExecutor:
                         if reason not in limitations:
                             limitations.append(reason)
 
+        retrieval_queries = sum(
+            1
+            for n in self.plan.nodes
+            if n.component_type == "retrieval"
+            and (r := self.results.get(n.node_id)) is not None
+            and r.status == "completed"
+        )
+        retrieved_source_ids = list(
+            dict.fromkeys(str(c["source_id"]) for c in citations if isinstance(c, dict) and c.get("source_id"))
+        )
+
+        has_live_hf = any(
+            r.provider == "huggingface" and r.status == "completed"
+            for r in self.results.values()
+        )
+        has_live_gemini = any(
+            r.provider == "gemini" and r.status == "completed"
+            for r in self.results.values()
+        )
+        has_mock_llm = simulated_model_calls > 0
+        has_det = any(r.provider == "deterministic" for r in self.results.values())
+        if (has_live_gemini or has_live_hf) and has_mock_llm:
+            latency_basis = "mixed"
+        elif has_live_gemini or has_live_hf:
+            latency_basis = "measured_live_provider"
+        elif has_mock_llm or any(r.provider == "mock" for r in self.results.values()):
+            latency_basis = "simulated_mock"
+        else:
+            latency_basis = "measured_local_deterministic"
+
         usage_summary: Dict[str, Any] = {
             "prompt_tokens": self.budget.prompt_tokens_used,
             "completion_tokens": self.budget.completion_tokens_used,
             "total_tokens": self.budget.total_tokens_used,
+            "provider_reported_tokens": self.budget.provider_reported_tokens_used,
+            "token_usage_basis": self.budget.token_usage_basis,
+            "latency_basis": latency_basis,
+            "retrieval_queries": retrieval_queries,
+            "retrieved_source_ids": retrieved_source_ids,
         }
         if media_analyzed_live:
             usage_summary["media_analyzed"] = True
@@ -1750,16 +1855,6 @@ class BoundedExecutor:
             if m and m not in models_used:
                 models_used.append(m)
 
-        has_live_hf = any(
-            r.provider == "huggingface" and r.status == "completed"
-            for r in self.results.values()
-        )
-        has_live_gemini = any(
-            r.provider == "gemini" and r.status == "completed"
-            for r in self.results.values()
-        )
-        has_mock_llm = simulated_model_calls > 0
-        has_det = any(r.provider == "deterministic" for r in self.results.values())
         if has_live_gemini and not has_mock_llm:
             execution_mode = "live_gemini_multimodal" if media_analyzed_live else "live_gemini"
         elif has_live_hf and not has_mock_llm:

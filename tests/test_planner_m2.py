@@ -20,11 +20,11 @@ def test_document_qa_routes_to_retrieval_plus_model():
         files=[{"filename": "paper.pdf", "mime_type": "application/pdf", "size": 1000}],
     )
     components = [n.component for n in plan.nodes]
-    assert "mock-retrieval" in components
+    assert "vector-retrieval" in components
     assert any("model" in c for c in components)
     assert len(plan.nodes) == 2
     # Retrieval has no dependencies; model depends on retrieval
-    retrieval = [n for n in plan.nodes if n.component == "mock-retrieval"][0]
+    retrieval = [n for n in plan.nodes if n.component == "vector-retrieval"][0]
     model = [n for n in plan.nodes if "model" in n.component][0]
     assert retrieval.depends_on == []
     assert retrieval.node_id in model.depends_on

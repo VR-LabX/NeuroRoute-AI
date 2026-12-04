@@ -55,7 +55,7 @@ COST_ESTIMATES = {
     "calculator": 0.0,
     "mock-model": 0.0008,
     "mock-model-stronger": 0.01,
-    "mock-retrieval": 0.0015,
+    "vector-retrieval": 0.0005,
     "verifier": 0.002,
     "multimodal-processor": 0.001,
     "hf-model-light": 0.001,
@@ -69,7 +69,7 @@ LATENCY_ESTIMATES = {
     "calculator": 5,
     "mock-model": 120,
     "mock-model-stronger": 800,
-    "mock-retrieval": 250,
+    "vector-retrieval": 120,
     "verifier": 150,
     "multimodal-processor": 200,
     "hf-model-light": 350,
@@ -91,6 +91,54 @@ class EnhancedAnalyzer:
 
     def __init__(self) -> None:
         self._base = RequestAnalyzer()
+
+    def _spec_map(self) -> dict[str, Any]:
+        """Return live ComponentSpec map keyed by component_id from the runtime registry."""
+        return {spec.component_id: spec for spec in adapter_registry.specs()}
+
+    def _component_cost(self, component_id: str) -> float:
+        spec = adapter_registry.get_spec(component_id)
+        if spec is not None and spec.estimated_cost_usd is not None:
+            return float(spec.estimated_cost_usd)
+        return float(COST_ESTIMATES.get(component_id, 0.0))
+
+    def _component_latency(self, component_id: str) -> int:
+        spec = adapter_registry.get_spec(component_id)
+        if spec is not None and spec.estimated_latency_ms is not None:
+            return int(spec.estimated_latency_ms)
+        return int(LATENCY_ESTIMATES.get(component_id, 100))
+
+    def _resolve_available_component(
+        self,
+        component_type: str,
+        *,
+        preferred: str,
+        required_capability: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve an available registered component matching type/capability dynamically."""
+        specs = self._spec_map()
+        pref_spec = specs.get(preferred)
+        if (
+            pref_spec is not None
+            and pref_spec.available
+            and pref_spec.component_type == component_type
+            and (not required_capability or required_capability in pref_spec.capabilities)
+        ):
+            return preferred
+
+        # Otherwise scan all live specs matching type + capability + available
+        candidates = [
+            s
+            for s in specs.values()
+            if s.available
+            and s.component_type == component_type
+            and (not required_capability or required_capability in s.capabilities)
+        ]
+        if candidates:
+            candidates.sort(key=lambda s: (float(s.estimated_cost_usd or 0.0), s.component_id))
+            return candidates[0].component_id
+        # Fallback if registry is empty (e.g. unit test invoking EnhancedAnalyzer in isolation)
+        return preferred if not specs else None
 
     def analyze(
         self,
@@ -154,10 +202,31 @@ class EnhancedAnalyzer:
         ):
             constraints_applied.append(provider_fallback)
 
-        estimated_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in components)
+        if task_type == "current_facts" and not any(
+            s.available and "live_web_search" in (s.capabilities or [])
+            for s in self._spec_map().values()
+        ):
+            constraints_applied.append(
+                "no live_web_search adapter registered; routing to persistent vector-retrieval"
+            )
+
+        estimated_cost = sum(self._component_cost(c) for c in components)
         estimated_latency = self._estimate_latency(components)
         quality_threshold = QUALITY_THRESHOLDS.get(suggested_mode, 0.75)
         distinct_stronger = self._models_are_distinct(light_tier, strong_tier)
+        specs_by_id = self._spec_map()
+        selected_specs = [
+            {
+                "component_id": c,
+                "component_type": specs_by_id[c].component_type if c in specs_by_id else "unknown",
+                "tier": specs_by_id[c].tier if c in specs_by_id else "unknown",
+                "available": specs_by_id[c].available if c in specs_by_id else True,
+                "capabilities": list(specs_by_id[c].capabilities) if c in specs_by_id else [],
+                "estimated_cost_usd": self._component_cost(c),
+                "estimated_latency_ms": self._component_latency(c),
+            }
+            for c in components
+        ]
         budget_summary = {
             "max_cost_usd": max_cost_usd,
             "latency_target_ms": latency_target_ms,
@@ -165,6 +234,7 @@ class EnhancedAnalyzer:
             "max_tokens": max_tokens,
             "estimated_cost_usd": round(estimated_cost, 6),
             "estimated_latency_ms": estimated_latency,
+            "selected_specs": selected_specs,
         }
 
         rationale = self._build_rationale(
@@ -322,33 +392,54 @@ class EnhancedAnalyzer:
         components: list[str] = []
         parts: list[str] = []
 
+        calc_comp = self._resolve_available_component(
+            "calculator",
+            preferred="calculator",
+            required_capability="deterministic_arithmetic",
+        )
+        ret_comp = self._resolve_available_component(
+            "retrieval",
+            preferred="vector-retrieval",
+        )
+        mm_comp = self._resolve_available_component(
+            "multimodal",
+            preferred="multimodal-processor",
+        )
+        ver_comp = self._resolve_available_component(
+            "verifier",
+            preferred="verifier",
+        )
+
         if clarification_needed:
             return [light_model], ["lightweight model to ask a clarifying question instead of guessing"]
 
-        if task_type == "arithmetic":
-            components = ["calculator"]
+        if task_type == "arithmetic" and calc_comp:
+            components = [calc_comp]
             parts.append("deterministic calculator (no LLM needed for exact math)")
             return components, parts
 
-        if has_multimodal:
-            components.append("multimodal-processor")
+        if has_multimodal and mm_comp:
+            components.append(mm_comp)
             parts.append("multimodal pre-processing for image/audio context")
 
         if task_type == "technical_diagnosis":
-            components.extend(["mock-retrieval", "mock-retrieval"])
+            if ret_comp:
+                components.extend([ret_comp, ret_comp])
+                parts.append("parallel log + documentation vector retrieval")
             model_comp = (
                 strong_model
                 if mode == "high_assurance" or risk == "high"
                 else light_model
             )
             components.append(model_comp)
-            parts.append("parallel log + documentation retrieval")
             parts.append(f"{model_comp} model for root-cause synthesis")
-            if mode != "fast":
-                components.append("verifier")
+            if mode != "fast" and ver_comp:
+                components.append(ver_comp)
                 parts.append("independent verifier for evidence-gated diagnosis")
         elif task_type == "document_qa":
-            components.append("mock-retrieval")
+            if ret_comp:
+                components.append(ret_comp)
+                parts.append("semantic vector retrieval for grounded passages")
             use_stronger = (
                 mode == "high_assurance"
                 or risk == "high"
@@ -356,37 +447,39 @@ class EnhancedAnalyzer:
             )
             model_comp = strong_model if use_stronger else light_model
             components.append(model_comp)
-            parts.append("retrieval for grounded passages")
             parts.append(f"{model_comp} model for cited synthesis")
-            if (
+            if ver_comp and (
                 mode == "high_assurance"
                 or risk == "high"
                 or (is_comparison and len(required_dimensions or []) >= 2 and mode != "fast")
             ):
-                components.append("verifier")
+                components.append(ver_comp)
                 parts.append("independent verifier for evidence grounding")
         elif task_type == "current_facts":
-            components.append("mock-retrieval")
+            if ret_comp:
+                components.append(ret_comp)
+                parts.append("semantic vector retrieval for source facts")
             model_comp = (
                 strong_model
                 if risk == "high" or mode == "high_assurance"
                 else light_model
             )
             components.append(model_comp)
-            parts.append("retrieval for fresh source facts")
             parts.append(f"{model_comp} model for synthesis")
-            if risk == "high" or mode == "high_assurance":
-                components.append("verifier")
+            if (risk == "high" or mode == "high_assurance") and ver_comp:
+                components.append(ver_comp)
                 parts.append("independent verifier for citation support")
         elif is_comparison and len(required_dimensions or []) >= 2 and mode != "fast":
-            components.append("mock-retrieval")
+            if ret_comp:
+                components.append(ret_comp)
+                parts.append("retrieval to ground requested comparison dimensions")
             use_stronger = mode == "high_assurance" or risk == "high" or complexity == "high"
             model_comp = strong_model if use_stronger else light_model
             components.append(model_comp)
-            components.append("verifier")
-            parts.append("retrieval to ground requested comparison dimensions")
             parts.append(f"{model_comp} model for structured comparison")
-            parts.append("independent verifier for coverage and entity grounding")
+            if ver_comp:
+                components.append(ver_comp)
+                parts.append("independent verifier for coverage and entity grounding")
         else:
             use_stronger = (
                 mode == "high_assurance" or risk == "high" or complexity == "high"
@@ -394,8 +487,8 @@ class EnhancedAnalyzer:
             model_comp = strong_model if use_stronger else light_model
             components.append(model_comp)
             parts.append(f"{model_comp} model for general reasoning")
-            if risk == "high" or mode == "high_assurance":
-                components.append("verifier")
+            if (risk == "high" or mode == "high_assurance") and ver_comp:
+                components.append(ver_comp)
                 parts.append("independent verifier for safety and consistency")
 
         return components, parts
@@ -472,14 +565,14 @@ class EnhancedAnalyzer:
 
         # Check cost constraint
         if max_cost_usd is not None:
-            est = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            est = sum(self._component_cost(c) for c in current)
             if est > max_cost_usd:
                 current, downgraded = self._downgrade_tier(current, allowed_tools)
                 if downgraded:
                     applied.append(
                         f"downgraded to lightweight model to fit ${max_cost_usd:.4f} max cost"
                     )
-            est = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            est = sum(self._component_cost(c) for c in current)
             if est > max_cost_usd and "verifier" in current and risk != "high":
                 current = [c for c in current if c != "verifier"]
                 applied.append("skipped verifier node to fit cost budget")
@@ -496,7 +589,7 @@ class EnhancedAnalyzer:
 
         feasible = len(current) > 0
         if max_cost_usd is not None:
-            final_cost = sum(COST_ESTIMATES.get(c, 0.0) for c in current)
+            final_cost = sum(self._component_cost(c) for c in current)
             if final_cost > max_cost_usd:
                 applied.append(
                     f"estimated cost ${final_cost:.4f} exceeds max_cost_usd ${max_cost_usd:.4f}"
@@ -542,10 +635,10 @@ class EnhancedAnalyzer:
         if not components:
             return 0
         # Multimodal + retrieval run concurrently when both present
-        parallel_head = [c for c in components if c in ("multimodal-processor", "mock-retrieval")]
-        sequential_tail = [c for c in components if c not in ("multimodal-processor", "mock-retrieval")]
-        head_ms = max((LATENCY_ESTIMATES.get(c, 100) for c in parallel_head), default=0)
-        tail_ms = sum(LATENCY_ESTIMATES.get(c, 100) for c in sequential_tail)
+        parallel_head = [c for c in components if c in ("multimodal-processor", "vector-retrieval")]
+        sequential_tail = [c for c in components if c not in ("multimodal-processor", "vector-retrieval")]
+        head_ms = max((self._component_latency(c) for c in parallel_head), default=0)
+        tail_ms = sum(self._component_latency(c) for c in sequential_tail)
         return head_ms + tail_ms
 
     def _build_rationale(
@@ -569,7 +662,7 @@ class EnhancedAnalyzer:
 
         sentences: list[str] = []
         has_calc = "calculator" in components
-        ret_count = sum(1 for c in components if c == "mock-retrieval")
+        ret_count = sum(1 for c in components if c == "vector-retrieval")
         has_mm = "multimodal-processor" in components
         has_verifier = "verifier" in components
         has_stronger = any(

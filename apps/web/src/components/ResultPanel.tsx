@@ -212,6 +212,18 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
 
           <p className="text-xs text-zinc-600">{evidence.statusNote}</p>
 
+          {evidence.retrievalError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
+              <strong>Vector Retrieval Error:</strong> {evidence.retrievalError}
+            </div>
+          )}
+
+          {!evidence.retrievalError && evidence.unsupportedByDocuments && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+              <strong>Unsupported by Documents:</strong> Available retrieved passages did not sufficiently support this question; unsupported claims were withheld.
+            </div>
+          )}
+
           {evidence.sources.length > 0 && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
               {evidence.sources.map((src, i) => (
@@ -221,14 +233,38 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                        Retrieved Source
+                      <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                        <span
+                          className={cn(
+                            "text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border",
+                            src.supportsAnswer === "supported"
+                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                              : src.supportsAnswer === "unsupported"
+                              ? "bg-rose-50 text-rose-700 border-rose-200"
+                              : "bg-white text-zinc-600 border-zinc-200"
+                          )}
+                        >
+                          {src.supportsAnswer === "supported"
+                            ? "Supports Answer"
+                            : src.supportsAnswer === "unsupported"
+                            ? "Not Grounded"
+                            : "Retrieved · Unconfirmed"}
+                        </span>
                       </div>
                       <div className="text-xs font-semibold text-zinc-950 truncate">
                         {src.title}
                       </div>
                       <div className="text-[10px] font-mono text-zinc-500">
                         ID: {src.sourceId}
+                        {src.pageNumbers && src.pageNumbers.length > 0
+                          ? ` • p. ${src.pageNumbers.join(", ")}`
+                          : ""}
+                        {src.chunkIds && src.chunkIds.length > 0
+                          ? ` • ${src.chunkIds[0]}`
+                          : ""}
+                        {typeof src.similarityScore === "number"
+                          ? ` • cos ${src.similarityScore.toFixed(2)}`
+                          : ""}
                         {src.timestamp ? ` • ${src.timestamp}` : ""}
                       </div>
                     </div>

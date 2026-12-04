@@ -29,7 +29,7 @@ from api.app.adapters.multimodal import MultimodalAdapter
 from api.app.adapters.retrieval import RetrievalAdapter
 from api.app.adapters.stronger import StrongerMockModelAdapter
 from api.app.adapters.verifier import VerifierAdapter
-from api.app.routers import runs
+from api.app.routers import documents, runs
 
 
 def register_default_adapters() -> list[str]:
@@ -101,11 +101,12 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
     allow_credentials=not _has_wildcard,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "Accept"],
 )
 
 app.include_router(runs.router)
+app.include_router(documents.router)
 
 
 @app.get("/health")

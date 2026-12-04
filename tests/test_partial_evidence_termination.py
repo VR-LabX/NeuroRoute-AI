@@ -69,13 +69,29 @@ class _FakeLiveAwsModel(ModelAdapter):
         )
 
 
-def _patch_ret_docs(docs):
-    from api.app.retrieval.keyword import KeywordRetriever
+from contextlib import contextmanager
+import tempfile
 
-    kr = KeywordRetriever()
-    for doc_id, title, body in docs:
-        kr.add_document(doc_id, title, body)
-    return patch("api.app.adapters.retrieval.default_retriever.retrieve", side_effect=kr.retrieve)
+def _patch_ret_docs(docs):
+    @contextmanager
+    def _ctx():
+        from api.app.adapters.retrieval import RetrievalAdapter
+        from api.app.retrieval.vector_store import VectorDocumentStore
+
+        with tempfile.TemporaryDirectory() as d:
+            store = VectorDocumentStore(persist_dir=d, min_similarity=0.0, seed_default_kb=False)
+            for doc_id, title, body in docs:
+                store.ingest_document(
+                    document_id=doc_id,
+                    title=title,
+                    content=body,
+                    deduplicate_by_hash=False,
+                )
+            with patch.object(RetrievalAdapter, "_resolve_store", return_value=store):
+                yield store
+            store.close()
+
+    return _ctx()
 
 
 @pytest.mark.asyncio
@@ -122,7 +138,7 @@ async def test_b_two_of_four_dimensions_honestly_disclosed_gives_partial_success
                 Node(
                     node_id="ret1",
                     component_type="retrieval",
-                    component="mock-retrieval",
+                    component="vector-retrieval",
                     agent_role=AgentRole.RESEARCH,
                     input={
                         "query": AWS_QUERY,
@@ -159,7 +175,7 @@ async def test_b_two_of_four_dimensions_honestly_disclosed_gives_partial_success
                     depends_on=["m1"],
                 ),
             ],
-            route=["mock-retrieval", "fake-live-partial-b", "verifier"],
+            route=["vector-retrieval", "fake-live-partial-b", "verifier"],
             dependencies={
                 "task_type": "document_qa",
                 "mode": "balanced",
@@ -260,7 +276,7 @@ async def test_e_full_evidence_coverage_with_failed_verifier_gives_verification_
                 Node(
                     node_id="ret1",
                     component_type="retrieval",
-                    component="mock-retrieval",
+                    component="vector-retrieval",
                     agent_role=AgentRole.RESEARCH,
                     input={"query": AWS_QUERY},
                 ),
@@ -281,7 +297,7 @@ async def test_e_full_evidence_coverage_with_failed_verifier_gives_verification_
                     depends_on=["m1"],
                 ),
             ],
-            route=["mock-retrieval", "fake-live-bad-e", "verifier"],
+            route=["vector-retrieval", "fake-live-bad-e", "verifier"],
             dependencies={
                 "task_type": "document_qa",
                 "mode": "balanced",
@@ -327,7 +343,7 @@ async def test_f_missing_mandatory_verification_never_verified_success():
                 Node(
                     node_id="ret1",
                     component_type="retrieval",
-                    component="mock-retrieval",
+                    component="vector-retrieval",
                     agent_role=AgentRole.RESEARCH,
                     input={"query": AWS_QUERY},
                 ),
@@ -340,7 +356,7 @@ async def test_f_missing_mandatory_verification_never_verified_success():
                     depends_on=["ret1"],
                 ),
             ],
-            route=["mock-retrieval", "fake-live-nover-f"],
+            route=["vector-retrieval", "fake-live-nover-f"],
             dependencies={
                 "task_type": "document_qa",
                 "mode": "high_assurance",

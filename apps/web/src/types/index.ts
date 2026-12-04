@@ -164,8 +164,11 @@ export interface NodeResult {
 export interface Citation {
   source_id: string;
   title: string;
+  filename?: string | null;
   url?: string | null;
   timestamp?: string;
+  page_numbers?: number[];
+  chunk_ids?: string[];
 }
 
 export interface Receipt {
@@ -192,16 +195,26 @@ export interface Receipt {
     prompt_tokens?: number;
     completion_tokens?: number;
     total_tokens?: number;
+    provider_reported_tokens?: number;
+    token_usage_basis?: "provider_reported" | "estimated" | "simulated" | "mixed" | string;
+    latency_basis?: "measured_live_provider" | "measured_local_deterministic" | "simulated_mock" | "mixed" | string;
+    retrieval_queries?: number;
+    retrieved_source_ids?: string[];
   };
   budget_consumption?: {
     cost_used_usd?: number;
     max_cost_usd?: number;
+    remaining_cost_usd?: number;
     model_calls_used?: number;
     max_model_calls?: number;
+    remaining_model_calls?: number;
     tokens_used?: number;
     max_tokens?: number | null;
+    remaining_tokens?: number | null;
+    token_usage_basis?: string;
     elapsed_ms?: number;
     timeout_ms?: number;
+    remaining_ms?: number;
   };
   escalation_history?: Array<{
     round: number;
@@ -326,6 +339,13 @@ export interface BenchmarkMetricsSummary {
   mean_tool_executions?: number | null;
   cost_basis_distribution?: Record<string, number>;
   evidence_support_rate?: number | null;
+  relevant_source_hit_rate?: number | null;
+  total_prompt_tokens?: number;
+  total_completion_tokens?: number;
+  total_tokens?: number;
+  provider_reported_tokens?: number;
+  mean_tokens?: number | null;
+  timeout_rate?: number | null;
   budget_violation_count?: number | null;
   mock_case_count?: number;
   live_case_count?: number;
@@ -367,11 +387,41 @@ export interface BenchmarkCategoryBreakdown {
   adaptive_mean_cost_usd?: number | null;
 }
 
+export interface BenchmarkWorseCase {
+  case_id: string;
+  category?: string;
+  reason: string;
+  baseline_correctness?: string | null;
+  adaptive_correctness?: string | null;
+  baseline_ms?: number | null;
+  adaptive_ms?: number | null;
+  baseline_cost_usd?: number | null;
+  adaptive_cost_usd?: number | null;
+}
+
 export interface BenchmarkReportData {
   available?: boolean;
   report_id?: string;
+  benchmark_mode?: "live" | "mock" | "auto" | string;
   dataset_version?: string;
+  dataset_case_count?: number;
+  attempted_cases?: number;
+  completed_cases?: number;
+  stopped_reason?: string;
+  seed?: number;
   policy_version?: string;
+  live_comparison_status?:
+    | "executed"
+    | "partial_or_interrupted"
+    | "failed_provider_unavailable"
+    | "pending_unavailable_credentials"
+    | string;
+  cost_calculation_method?: string;
+  fairness_disclosure?: {
+    baseline?: Record<string, unknown>;
+    adaptive?: Record<string, unknown>;
+    audit_notes?: string;
+  };
   total_cases?: number;
   evaluation_methodology?: string;
   baseline?: BenchmarkMetricsSummary;
@@ -379,6 +429,7 @@ export interface BenchmarkReportData {
   baseline_summary?: BenchmarkMetricsSummary;
   adaptive_summary?: BenchmarkMetricsSummary;
   category_breakdown?: Record<string, BenchmarkCategoryBreakdown>;
+  adaptive_worse_cases?: BenchmarkWorseCase[];
   comparison?: {
     accuracy_delta?: number | null;
     cost_delta_usd?: number | null;
@@ -441,4 +492,52 @@ export interface HealthResponse {
   status: string;
   execution_mode?: string;
   adapters?: Record<string, unknown>;
+}
+
+export interface VectorStoreStats {
+  backend: string;
+  collection_name: string;
+  vector_count: number;
+  document_count: number;
+  embedding_model: string;
+  embedding_dim?: number | null;
+  ingestion_version?: string;
+}
+
+export interface StoredDocumentItem {
+  document_id: string;
+  filename: string;
+  title: string;
+  url?: string | null;
+  mime_type?: string;
+  collection?: string;
+  scope?: string;
+  chunk_count: number;
+  page_count?: number;
+  embedding_model?: string;
+  embedding_dim?: number | null;
+  updated_at?: string;
+}
+
+export interface DocumentListResponse {
+  stats: VectorStoreStats;
+  documents: StoredDocumentItem[];
+}
+
+export interface DocumentIngestItem {
+  status: "ingested" | "duplicate" | "replaced" | string;
+  document_id: string;
+  filename: string;
+  title: string;
+  chunk_count: number;
+  page_count?: number;
+  embedding_model?: string;
+  deduplicated?: boolean;
+  replaced?: boolean;
+}
+
+export interface DocumentIngestResponse {
+  status: string;
+  ingested: DocumentIngestItem[];
+  stats: VectorStoreStats;
 }

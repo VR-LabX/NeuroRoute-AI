@@ -7,7 +7,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 VALID_ENVS = ("development", "test", "production")
 
@@ -17,6 +17,7 @@ _API_KEY_PATTERNS = [
     re.compile(r"AQ\.[0-9A-Za-z\-_]{20,}"),
     re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
     re.compile(r"([?&]key=)[^&\s\"']+", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", re.MULTILINE),
     re.compile(r"\b((?:api[_-]?key|password|secret|access[_-]?token|gemini_api_key|hf_token)\s*[:=]\s*)([^\s,;\"']+)", re.IGNORECASE),
 ]
 
@@ -147,6 +148,16 @@ class Settings:
     max_latency_ms: int
     max_request_bytes: int
     rate_limit_per_minute: int
+    vector_db_backend: str
+    vector_db_dir: str
+    vector_collection_name: str
+    embedding_model_name: str
+    embedding_device: str
+    rag_chunk_size: int
+    rag_chunk_overlap: int
+    rag_top_k: int
+    rag_min_similarity: float
+    allow_lexical_retrieval_fallback: bool
 
 
 def get_settings() -> Settings:
@@ -157,6 +168,9 @@ def get_settings() -> Settings:
     default_db = os.path.join(data_dir, "neuroroute.db") if data_dir else "neuroroute.db"
     default_eval_db = (
         os.path.join(data_dir, "neuroroute_eval.db") if data_dir else "neuroroute_eval.db"
+    )
+    default_vector_dir = (
+        os.path.join(data_dir, "chroma_db") if data_dir else ".neuroroute_chroma"
     )
 
     raw_cors = os.environ.get("CORS_ORIGINS", "")
@@ -194,6 +208,36 @@ def get_settings() -> Settings:
             os.environ.get("RATE_LIMIT_PER_MINUTE"),
             60 if app_env == "production" else 0,
             minimum=0,
+        ),
+        vector_db_backend=(
+            os.environ.get("VECTOR_DB_BACKEND", "chromadb").strip().lower() or "chromadb"
+        ),
+        vector_db_dir=(
+            os.environ.get("VECTOR_DB_DIR", "").strip() or default_vector_dir
+        ),
+        vector_collection_name=(
+            os.environ.get("VECTOR_COLLECTION_NAME", "neuroroute_documents").strip()
+            or "neuroroute_documents"
+        ),
+        embedding_model_name=(
+            os.environ.get("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2").strip()
+            or "all-MiniLM-L6-v2"
+        ),
+        embedding_device=(
+            os.environ.get("EMBEDDING_DEVICE", "cpu").strip() or "cpu"
+        ),
+        rag_chunk_size=_parse_int(
+            os.environ.get("RAG_CHUNK_SIZE"), 500, minimum=100
+        ),
+        rag_chunk_overlap=_parse_int(
+            os.environ.get("RAG_CHUNK_OVERLAP"), 50, minimum=0
+        ),
+        rag_top_k=_parse_int(os.environ.get("RAG_TOP_K"), 4, minimum=1),
+        rag_min_similarity=_parse_float(
+            os.environ.get("RAG_MIN_SIMILARITY"), 0.19, minimum=0.0
+        ),
+        allow_lexical_retrieval_fallback=_parse_bool(
+            os.environ.get("ALLOW_LEXICAL_RETRIEVAL_FALLBACK"), default=False
         ),
     )
 

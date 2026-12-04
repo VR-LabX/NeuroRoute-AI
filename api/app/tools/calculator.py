@@ -39,6 +39,8 @@ def _eval_node(node: ast.AST) -> Any:
     if isinstance(node, ast.Expression):
         return _eval_node(node.body)
     if isinstance(node, ast.Constant):  # numbers, bools, None
+        if isinstance(node.value, bool):
+            raise CalculatorError("Boolean literals are not supported in arithmetic expressions")
         if isinstance(node.value, (int, float)):
             return node.value
         raise CalculatorError(f"Unsupported constant: {node.value!r}")
@@ -48,8 +50,9 @@ def _eval_node(node: ast.AST) -> Any:
             raise CalculatorError(f"Unsupported binary operator: {type(node.op).__name__}")
         left = _eval_node(node.left)
         right = _eval_node(node.right)
-        if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-            raise CalculatorError("Exponent exceeds safe limit (|exp| <= 1000)")
+        if isinstance(node.op, ast.Pow):
+            if abs(right) > 1000 or (abs(left) > 1_000_000 and abs(right) > 10):
+                raise CalculatorError("Exponentiation exceeds safe limit (|exp| <= 1000)")
         return op(left, right)
     if isinstance(node, ast.UnaryOp):
         op = _UNARYOPS.get(type(node.op))
@@ -70,6 +73,8 @@ def evaluate(expression: str) -> Any:
     expression = expression.strip()
     if not expression:
         raise CalculatorError("Empty expression")
+    if len(expression) > 512:
+        raise CalculatorError("Expression exceeds maximum length (512 chars)")
     tree = ast.parse(expression, mode="eval")
     return _eval_node(tree)
 

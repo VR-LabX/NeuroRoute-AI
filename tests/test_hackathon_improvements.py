@@ -48,7 +48,7 @@ async def test_uploaded_document_flows_through_retrieval_to_answer():
         ],
     )
     plan = plan_run(req, run_id="r_doc_upload")
-    assert "mock-retrieval" in plan.route
+    assert "vector-retrieval" in plan.route
     run = Run(run_id="r_doc_upload", mode="balanced")
     executor = BoundedExecutor(run, plan)
     await executor.execute()
@@ -71,7 +71,7 @@ async def test_multimodal_plus_document_runs_parallel_heads():
     )
     plan = plan_run(req, run_id="r_mm_par")
     assert "multimodal-processor" in plan.route
-    assert "mock-retrieval" in plan.route
+    assert "vector-retrieval" in plan.route
     # Both multimodal and retrieval should be root nodes (depends_on == [])
     heads = [n for n in plan.nodes if n.depends_on == []]
     assert len(heads) == 2
@@ -143,7 +143,7 @@ async def test_technical_diagnosis_builds_parallel_logs_and_docs_dag():
     )
     plan = plan_run(req, run_id="r_diag_parallel")
     assert plan.dependencies["task_type"] == "technical_diagnosis"
-    retrieval_nodes = [n for n in plan.nodes if n.component == "mock-retrieval"]
+    retrieval_nodes = [n for n in plan.nodes if n.component == "vector-retrieval"]
     assert len(retrieval_nodes) == 2
     assert all(n.depends_on == [] for n in retrieval_nodes)
     assert "verifier" in plan.route
@@ -359,7 +359,7 @@ def test_get_components_endpoint_returns_typed_specs():
         "calculator",
         "mock-model",
         "mock-model-stronger",
-        "mock-retrieval",
+        "vector-retrieval",
         "verifier",
         "multimodal-processor",
     ):
@@ -562,7 +562,7 @@ async def test_live_hf_with_retrieval_does_not_taint_receipt_as_demo(monkeypatch
             Node(
                 node_id="ret_1",
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 input={"query": "neurons synapses"},
                 depends_on=[],
             ),
@@ -574,7 +574,7 @@ async def test_live_hf_with_retrieval_does_not_taint_receipt_as_demo(monkeypatch
                 depends_on=["ret_1"],
             ),
         ],
-        route=["mock-retrieval", "hf-model"],
+        route=["vector-retrieval", "hf-model"],
         dependencies={"task_type": "document_qa", "mode": "balanced"},
     )
     run = Run(run_id="r_live_ret", mode="balanced")
@@ -818,7 +818,7 @@ def test_distinct_requests_produce_distinct_valid_graphs_and_fallback():
     assert simple_plan.route == ["mock-model"]
     assert arith_plan.route == ["calculator"]
     assert arith_no_calc.route == ["mock-model"]
-    assert doc_plan.route == ["mock-retrieval", "mock-model"]
+    assert doc_plan.route == ["vector-retrieval", "mock-model"]
     assert risk_plan.route == ["mock-model-stronger", "verifier"]
 
 

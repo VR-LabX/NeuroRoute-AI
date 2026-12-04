@@ -123,11 +123,11 @@ def plan_run(
                 f"Detected non-text modality ({', '.join(modalities)}); extracting visual/audio context first."
             )
 
-        retrieval_count = components.count("mock-retrieval")
+        retrieval_count = components.count("vector-retrieval")
         if task_type == "technical_diagnosis" and retrieval_count >= 2:
             logs_node = Node(
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,
@@ -142,7 +142,7 @@ def plan_run(
             )
             docs_node = Node(
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,
@@ -166,7 +166,7 @@ def plan_run(
         elif retrieval_count >= 1:
             ret_node = Node(
                 component_type="retrieval",
-                component="mock-retrieval",
+                component="vector-retrieval",
                 agent_role=AgentRole.RESEARCH,
                 input={
                     "query": request.query,

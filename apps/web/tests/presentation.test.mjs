@@ -1061,3 +1061,356 @@ test("Test P: UI presentation never reports Verified for partial_success demo or
   assert.equal(liveVerif.tone, "partial");
   assert.match(liveVerif.explanation, /partially supported/i);
 });
+
+test("Test Q: UI presentation surfaces vector-retrieval page numbers, chunk IDs, and cosine similarity", () => {
+  const vectorRun = {
+    run_id: "r_vec_q",
+    status: "completed",
+    mode: "balanced",
+    created_at: "2026-12-04T00:00:00Z",
+    updated_at: "2026-12-04T00:00:01Z",
+    plan: {
+      plan_id: "p_vec",
+      run_id: "r_vec_q",
+      nodes: [
+        {
+          node_id: "vr1",
+          component_type: "retrieval",
+          component: "vector-retrieval",
+          input: { query: "serverless idle fees" },
+          depends_on: [],
+          timeout_ms: 8000,
+          max_retries: 1,
+          validators: ["source_provenance"],
+        },
+        {
+          node_id: "m1",
+          component_type: "model",
+          component: "gemini-model-light",
+          input: {},
+          depends_on: ["vr1"],
+          timeout_ms: 10000,
+          max_retries: 1,
+          validators: ["schema_check"],
+        },
+      ],
+      dependencies: {},
+      max_depth: 5,
+      max_nodes: 10,
+      timeout_ms: 30000,
+      max_retries: 2,
+      route: ["vector-retrieval", "gemini-model-light"],
+    },
+    results: {
+      vr1: {
+        node_id: "vr1",
+        status: "completed",
+        provider: "chromadb",
+        output: {
+          passages_retrieved: 1,
+          passages: [
+            {
+              chunk_id: "doc_serverless-chunk-1",
+              source_id: "doc_serverless",
+              source_title: "Serverless Guide",
+              filename: "serverless.pdf",
+              page_number: 2,
+              snippet: "Functions incur zero idle billing when inactive.",
+              similarity_score: 0.812,
+              similarity_metric: "cosine_similarity",
+              score_is_calibrated_probability: false,
+            },
+          ],
+        },
+        error: null,
+        duration_ms: 42,
+        usage: { passages_retrieved: 1 },
+        cost_basis: "estimated",
+        cost_usd: 0.0005,
+      },
+    },
+    receipt: {
+      run_id: "r_vec_q",
+      route: ["vector-retrieval", "gemini-model-light"],
+      executed_components: ["vector-retrieval", "gemini-model-light"],
+      elapsed_ms: 120,
+      cost_usd: 0.0015,
+      cost_basis: "estimated",
+      validation_status: "passed",
+      verification_outcome: "verified",
+      stop_reason: "completed",
+      answer: "Functions incur zero idle billing.",
+      citations: [
+        {
+          source_id: "doc_serverless",
+          title: "Serverless Guide",
+          filename: "serverless.pdf",
+          page_numbers: [2],
+          chunk_ids: ["doc_serverless-chunk-1"],
+        },
+      ],
+      evidence: [
+        {
+          confidence_level: "high",
+          confidence_score: 0.9,
+          confidence_evidence: [],
+          escalation_action: "terminate",
+          escalation_reason: "verified",
+          escalation_rounds: 0,
+          verification: [],
+        },
+      ],
+      node_results: {},
+    },
+    error: null,
+  };
+
+  const ev = extractEvidenceSummary(vectorRun, vectorRun.receipt);
+  assert.equal(ev.retrievalExecuted, true);
+  assert.equal(ev.sources.length, 1);
+  assert.deepEqual(ev.sources[0].pageNumbers, [2]);
+  assert.deepEqual(ev.sources[0].chunkIds, ["doc_serverless-chunk-1"]);
+  assert.equal(ev.sources[0].similarityScore, 0.812);
+});
+
+test("Test R: formatPerformanceSummary distinguishes simulated vs provider-reported token and latency bases", () => {
+  const simPerf = formatPerformanceSummary({
+    run_id: "r-sim",
+    route: ["mock-model"],
+    elapsed_ms: 14,
+    cost_usd: 0.0,
+    cost_basis: "estimated",
+    execution_mode: "mock_fallback",
+    model_calls: 1,
+    live_model_calls: 0,
+    simulated_model_calls: 1,
+    tool_executions: 0,
+    retry_count: 0,
+    usage_summary: {
+      prompt_tokens: 40,
+      completion_tokens: 20,
+      total_tokens: 60,
+      token_usage_basis: "simulated",
+      latency_basis: "simulated_mock",
+      retrieval_queries: 0,
+      retrieved_source_ids: [],
+    },
+    validation_status: "passed",
+    verification_outcome: "unverified",
+    stop_reason: "completed",
+    answer: "Mock output.",
+    evidence: [],
+    node_results: {},
+  });
+
+  assert.equal(simPerf.tokenUsageBasisLabel, "Simulated");
+  assert.equal(simPerf.latencyBasisLabel, "Simulated local execution");
+  assert.equal(simPerf.retrievalQueries, 0);
+  assert.equal(simPerf.retrievedSourcesCount, 0);
+
+  const livePerf = formatPerformanceSummary({
+    run_id: "r-live",
+    route: ["vector-retrieval", "gemini-model-light"],
+    elapsed_ms: 612,
+    cost_usd: 0.0004,
+    cost_basis: "metered",
+    execution_mode: "live_gemini",
+    model_calls: 1,
+    live_model_calls: 1,
+    simulated_model_calls: 0,
+    tool_executions: 1,
+    retry_count: 0,
+    usage_summary: {
+      prompt_tokens: 180,
+      completion_tokens: 95,
+      total_tokens: 275,
+      provider_reported_tokens: 275,
+      token_usage_basis: "provider_reported",
+      latency_basis: "measured_live_provider",
+      retrieval_queries: 2,
+      retrieved_source_ids: ["doc_aws_lambda", "doc_ec2"],
+    },
+    validation_status: "passed",
+    verification_outcome: "verified",
+    stop_reason: "completed",
+    answer: "Live output.",
+    evidence: [],
+    node_results: {},
+  });
+
+  assert.equal(livePerf.costBasisLabel, "Actual (provider metered)");
+  assert.equal(livePerf.tokenUsageBasisLabel, "Provider-reported");
+  assert.equal(livePerf.latencyBasisLabel, "Live provider timing");
+  assert.equal(livePerf.retrievalQueries, 2);
+  assert.equal(livePerf.retrievedSourcesCount, 2);
+});
+
+test("Test S: extractEvidenceSummary and ResultPanel distinguish supported passages, unsupported questions, and vector DB failures", () => {
+  const groundedRun = {
+    run_id: "r-doc-ok",
+    status: "completed",
+    mode: "balanced",
+    created_at: "2026-12-04T09:00:00Z",
+    updated_at: "2026-12-04T09:00:01Z",
+    plan: {
+      run_id: "r-doc-ok",
+      route: ["vector-retrieval", "gemini-model-light"],
+      nodes: [
+        {
+          node_id: "ret_1",
+          component_type: "retrieval",
+          component: "vector-retrieval",
+          input: {},
+          depends_on: [],
+          timeout_ms: 5000,
+          max_retries: 0,
+          validators: [],
+        },
+      ],
+    },
+    results: {
+      ret_1: {
+        node_id: "ret_1",
+        status: "completed",
+        output: {
+          passages: [
+            {
+              source_id: "doc_sla",
+              chunk_id: "doc_sla-c1",
+              filename: "sla.txt",
+              source_title: "SLA Guide",
+              page_number: 1,
+              similarity_score: 0.89,
+              snippet: "Production latency target is 400ms p95.",
+            },
+          ],
+        },
+        error: null,
+        duration_ms: 25,
+        provider: "chromadb",
+        usage: null,
+        cost_basis: "estimated",
+        cost_usd: 0,
+      },
+    },
+    receipt: {
+      run_id: "r-doc-ok",
+      route: ["vector-retrieval", "gemini-model-light"],
+      executed_components: ["vector-retrieval", "gemini-model-light"],
+      elapsed_ms: 220,
+      cost_usd: 0.0005,
+      cost_basis: "estimated",
+      validation_status: "passed",
+      verification_outcome: "verified",
+      stop_reason: "completed",
+      answer: "The latency target in the SLA guide is 400ms p95.",
+      citations: [{ source_id: "doc_sla", title: "SLA Guide", filename: "sla.txt", page_numbers: [1], chunk_ids: ["doc_sla-c1"] }],
+      evidence: [
+        {
+          confidence_level: "high",
+          confidence_score: 0.92,
+          confidence_evidence: [],
+          escalation_action: "terminate",
+          escalation_reason: "verified",
+          escalation_rounds: 0,
+          verification: [
+            {
+              node_id: "ver_1",
+              task_type: "document_qa",
+              checks: ["document_grounding"],
+              passed: true,
+              supported_claims: ["latency target is 400ms p95"],
+            },
+          ],
+        },
+      ],
+      node_results: {},
+    },
+    error: null,
+  };
+
+  const evOk = extractEvidenceSummary(groundedRun, groundedRun.receipt);
+  assert.equal(evOk.groundedByVerification, true);
+  assert.equal(evOk.retrievalError, null);
+  assert.equal(evOk.unsupportedByDocuments, false);
+  assert.equal(evOk.sources[0].supportsAnswer, "supported");
+  const okHtml = renderToStaticMarkup(
+    React.createElement(ResultPanel, { run: groundedRun, receipt: groundedRun.receipt, events: [] })
+  );
+  assert.match(okHtml, /Supports Answer/);
+
+  const vecFailRun = {
+    ...groundedRun,
+    run_id: "r-doc-vfail",
+    status: "failed",
+    results: {
+      ret_1: {
+        node_id: "ret_1",
+        status: "failed",
+        output: null,
+        error: "chromadb persistent index unavailable",
+        duration_ms: 10,
+        provider: "chromadb",
+        usage: null,
+        cost_basis: "unavailable",
+        cost_usd: null,
+      },
+    },
+    receipt: {
+      ...groundedRun.receipt,
+      run_id: "r-doc-vfail",
+      validation_status: "failed",
+      verification_outcome: "failed",
+      stop_reason: "node_failure",
+      citations: [],
+    },
+  };
+  const evFail = extractEvidenceSummary(vecFailRun, vecFailRun.receipt);
+  assert.equal(evFail.retrievalError, "chromadb persistent index unavailable");
+  assert.equal(evFail.groundedByVerification, false);
+  const failHtml = renderToStaticMarkup(
+    React.createElement(ResultPanel, { run: vecFailRun, receipt: vecFailRun.receipt, events: [] })
+  );
+  assert.match(failHtml, /Vector Retrieval Error/);
+  assert.match(failHtml, /chromadb persistent index unavailable/);
+
+  const unsupportedRun = {
+    ...groundedRun,
+    run_id: "r-doc-unsup",
+    status: "abstained",
+    receipt: {
+      ...groundedRun.receipt,
+      run_id: "r-doc-unsup",
+      validation_status: "abstained",
+      verification_outcome: "abstained",
+      stop_reason: "abstained_insufficient_evidence",
+      answer: "Insufficient document evidence.",
+      evidence: [
+        {
+          confidence_level: "insufficient",
+          confidence_score: 0.2,
+          confidence_evidence: [],
+          escalation_action: "abstain",
+          escalation_reason: "unsupported",
+          escalation_rounds: 1,
+          verification: [
+            {
+              node_id: "ver_1",
+              task_type: "document_qa",
+              checks: ["document_grounding"],
+              passed: false,
+              evidence: [{ check: "document_grounding", status: "unsupported", passed: false }],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const evUnsup = extractEvidenceSummary(unsupportedRun, unsupportedRun.receipt);
+  assert.equal(evUnsup.unsupportedByDocuments, true);
+  assert.equal(evUnsup.sources[0].supportsAnswer, "unsupported");
+  const unsupHtml = renderToStaticMarkup(
+    React.createElement(ResultPanel, { run: unsupportedRun, receipt: unsupportedRun.receipt, events: [] })
+  );
+  assert.match(unsupHtml, /Unsupported by Documents/);
+});

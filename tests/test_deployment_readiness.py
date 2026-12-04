@@ -161,3 +161,25 @@ def test_production_mode_blocks_silent_mock_fallback(monkeypatch):
     )
     assert res_math.status_code == 200
     assert res_math.json()["route"] == ["calculator"]
+
+
+def test_api_app_type_hints_resolve():
+    """All function and class annotations across api.app must resolve cleanly."""
+    import importlib
+    import inspect
+    import pkgutil
+    import typing
+    import api.app
+
+    unresolved = []
+    for modinfo in pkgutil.walk_packages(api.app.__path__, api.app.__name__ + "."):
+        mod = importlib.import_module(modinfo.name)
+        for name, obj in inspect.getmembers(mod):
+            if getattr(obj, "__module__", None) == mod.__name__ and (
+                inspect.isfunction(obj) or inspect.isclass(obj)
+            ):
+                try:
+                    typing.get_type_hints(obj)
+                except Exception as exc:
+                    unresolved.append(f"{modinfo.name}.{name}: {exc!r}")
+    assert unresolved == []

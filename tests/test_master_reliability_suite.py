@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
 import time
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,9 +15,28 @@ from api.app.adapters.retrieval import RetrievalAdapter
 from api.app.executor import BoundedExecutor, extract_clean_answer
 from api.app.main import app
 from api.app.planner import plan_run
-from api.app.retrieval.keyword import KeywordRetriever, default_retriever
+from api.app.retrieval.vector_store import VectorDocumentStore, get_default_vector_store
 from api.app.verification import Verifier
 from packages.shared_schemas.schemas import AgentRole, Node, NodeResult, Plan, Run, RunRequest
+
+
+def _make_vector_store(tmp_dir: str, docs):
+    store = VectorDocumentStore(persist_dir=tmp_dir, min_similarity=0.0, seed_default_kb=False)
+    for item in docs:
+        if len(item) == 4:
+            doc_id, title, body, url = item
+            ts = None
+        else:
+            doc_id, title, body, url, ts = item
+        store.ingest_document(
+            document_id=doc_id,
+            title=title,
+            content=body,
+            url=url,
+            timestamp=ts,
+            deduplicate_by_hash=False,
+        )
+    return store
 
 
 @pytest.mark.asyncio
@@ -25,7 +46,7 @@ async def test_a_irrelevant_retrieval_aws_lambda_vs_ec2_rejects_postgres_logs():
     req = RunRequest(query=query, mode="balanced")
     plan = plan_run(req, run_id="test_a_lambda_ec2")
 
-    assert "mock-retrieval" in plan.route
+    assert "vector-retrieval" in plan.route
     assert "verifier" in plan.route
 
     run = Run(run_id="test_a_lambda_ec2", mode="balanced", plan=plan)
@@ -46,77 +67,85 @@ async def test_a_irrelevant_retrieval_aws_lambda_vs_ec2_rejects_postgres_logs():
 async def test_a_and_b_targeted_retrieval_recovery_succeeds_when_rewritten_retriever_finds_relevant_docs(monkeypatch):
     """Test A2/B: When recovery retrieval supplies relevant Lambda/EC2 docs covering all 4 dimensions, verification succeeds."""
     query = "Compare AWS Lambda and EC2 across cost, scaling, operational effort, and selection criteria"
-    partial_ret = KeywordRetriever()
-    partial_ret.add_document(
-        "postgres_noise",
-        "PostgreSQL Connection Pool Log",
-        "Upstream /api/orders PostgreSQL pool exhausted.",
-        url="https://logs.internal/pg",
-    )
-    recovered_ret = KeywordRetriever()
-    recovered_ret.add_document(
-        "aws_lambda_ec2_guide",
-        "AWS Compute Comparison: Lambda vs EC2",
-        (
-            "AWS Lambda charges per request duration with zero idle cost, auto-scaling per concurrent API spike, "
-            "and minimal serverless operational effort. EC2 charges hourly instance pricing regardless of idle traffic, "
-            "requires Auto Scaling Groups and OS patching (higher operational effort). "
-            "Selection criteria: choose Lambda for bursty unpredictable-traffic APIs and EC2 for steady high-throughput workloads."
-        ),
-        url="https://docs.aws.example/lambda-vs-ec2",
-    )
+    with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+        partial_store = _make_vector_store(
+            d1,
+            [
+                (
+                    "postgres_noise",
+                    "PostgreSQL Connection Pool Log",
+                    "Upstream /api/orders PostgreSQL pool exhausted.",
+                    "https://logs.internal/pg",
+                )
+            ],
+        )
+        recovered_store = _make_vector_store(
+            d2,
+            [
+                (
+                    "aws_lambda_ec2_guide",
+                    "AWS Compute Comparison: Lambda vs EC2",
+                    (
+                        "AWS Lambda charges per request duration with zero idle cost, auto-scaling per concurrent API spike, "
+                        "and minimal serverless operational effort. EC2 charges hourly instance pricing regardless of idle traffic, "
+                        "requires Auto Scaling Groups and OS patching (higher operational effort). "
+                        "Selection criteria: choose Lambda for bursty unpredictable-traffic APIs and EC2 for steady high-throughput workloads."
+                    ),
+                    "https://docs.aws.example/lambda-vs-ec2",
+                )
+            ],
+        )
 
-    orig_ret = default_retriever
-    call_idx = {"n": 0}
+        call_idx = {"n": 0}
 
-    async def scripted_retrieve(self, req, cfg):
-        call_idx["n"] += 1
-        active_r = partial_ret if call_idx["n"] == 1 else recovered_ret
-        monkeypatch.setattr("api.app.adapters.retrieval.default_retriever", active_r)
-        return await orig_generate(self, req, cfg)
+        def scripted_resolve(self, *, seed_kb: bool = True):
+            call_idx["n"] += 1
+            return partial_store if call_idx["n"] == 1 else recovered_store
 
-    orig_generate = RetrievalAdapter.generate
-    monkeypatch.setattr(RetrievalAdapter, "generate", scripted_retrieve)
-    # Restore afterwards automatically via monkeypatch; run plan -> execute
-    req = RunRequest(query=query, mode="balanced")
-    plan = plan_run(req, run_id="test_a_rec")
-    run = Run(run_id="test_a_rec", mode="balanced", plan=plan)
-    ex = BoundedExecutor(run, plan)
-    await ex.execute()
-    receipt = ex.build_receipt()
+        monkeypatch.setattr(RetrievalAdapter, "_resolve_store", scripted_resolve)
+        req = RunRequest(query=query, mode="balanced")
+        plan = plan_run(req, run_id="test_a_rec")
+        run = Run(run_id="test_a_rec", mode="balanced", plan=plan)
+        ex = BoundedExecutor(run, plan)
+        await ex.execute()
+        receipt = ex.build_receipt()
 
-    assert call_idx["n"] >= 2
-    assert receipt.validation_status == "passed"
-    assert receipt.evidence[0]["task_outcome"] == "verified_success"
-    assert any(c["source_id"] == "aws_lambda_ec2_guide" for c in (receipt.citations or []))
-    assert receipt.escalation_history[0]["resolved"] is True
-    assert orig_ret is not None
+        assert call_idx["n"] >= 2
+        assert receipt.validation_status == "passed"
+        assert receipt.evidence[0]["task_outcome"] == "verified_success"
+        assert any(c["source_id"] == "aws_lambda_ec2_guide" for c in (receipt.citations or []))
+        assert receipt.escalation_history[0]["resolved"] is True
+        partial_store.close()
+        recovered_store.close()
 
 
 @pytest.mark.asyncio
 async def test_b_partially_relevant_evidence_flags_missing_dimensions():
     """Test B: Evidence covering only 2 of 4 requested dimensions detects partial coverage & qualifies gap."""
     query = "Compare AWS Lambda and EC2 across cost, scaling, operational effort, and selection criteria"
-    ret = KeywordRetriever()
-    ret.add_document(
-        "aws_partial",
-        "AWS Lambda & EC2 Pricing and Scaling Notes",
-        "AWS Lambda pay-per-request cost and rapid concurrency scaling compare favorably to EC2 hourly cost and instance auto-scaling.",
-        url="https://docs.aws.example/partial",
-    )
-    adapter = RetrievalAdapter(name="test-ret-partial")
-    try:
-        from unittest.mock import patch
-
-        with patch("api.app.adapters.retrieval.default_retriever", ret):
-            res = await adapter.generate({"query": query}, {"model": "keyword"})
-        ea = res.metadata["evidence_assessment"]
-        assert ea["quality"] == "partial"
-        assert "cost" in ea["covered_dimensions"]
-        assert "scaling" in ea["covered_dimensions"]
-        assert set(ea["missing_dimensions"]) >= {"operational effort", "selection criteria"}
-    finally:
-        adapter_registry._adapters.pop("test-ret-partial", None)
+    with tempfile.TemporaryDirectory() as d:
+        store = _make_vector_store(
+            d,
+            [
+                (
+                    "aws_partial",
+                    "AWS Lambda & EC2 Pricing and Scaling Notes",
+                    "AWS Lambda pay-per-request cost and rapid concurrency scaling compare favorably to EC2 hourly cost and instance auto-scaling.",
+                    "https://docs.aws.example/partial",
+                )
+            ],
+        )
+        adapter = RetrievalAdapter(name="test-ret-partial", vector_store=store)
+        try:
+            res = await adapter.generate({"query": query}, {"model": "chromadb"})
+            ea = res.metadata["evidence_assessment"]
+            assert ea["quality"] == "partial"
+            assert "cost" in ea["covered_dimensions"]
+            assert "scaling" in ea["covered_dimensions"]
+            assert set(ea["missing_dimensions"]) >= {"operational effort", "selection criteria"}
+        finally:
+            adapter_registry._adapters.pop("test-ret-partial", None)
+            store.close()
 
 
 def test_c_relevant_documents_catch_unsupported_material_claims():
@@ -234,63 +263,68 @@ def test_e_citation_mismatch_is_rejected():
 async def test_f_contradictory_evidence_detected_and_qualified():
     """Test F: Conflicting sources fail silent one-sided answers and pass when conflict is disclosed."""
     query = "What is the API gateway timeout limit?"
-    ret = KeywordRetriever()
-    ret.add_document(
-        "api_v1",
-        "API Gateway Guide 2024",
-        "API gateway timeout limit is 5000ms for upstream orders requests.",
-        timestamp="2024-05-01T00:00:00Z",
-    )
-    ret.add_document(
-        "api_v2",
-        "API Gateway Guide 2026",
-        "API gateway timeout limit is 15000ms for upstream orders requests.",
-        timestamp="2026-01-15T00:00:00Z",
-    )
-    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as d:
+        store = _make_vector_store(
+            d,
+            [
+                (
+                    "api_v1",
+                    "API Gateway Guide 2024",
+                    "API gateway timeout limit is 5000ms for upstream orders requests.",
+                    None,
+                    "2024-05-01T00:00:00Z",
+                ),
+                (
+                    "api_v2",
+                    "API Gateway Guide 2026",
+                    "API gateway timeout limit is 15000ms for upstream orders requests.",
+                    None,
+                    "2026-01-15T00:00:00Z",
+                ),
+            ],
+        )
+        adapter = RetrievalAdapter(name="test-ret-conflict", vector_store=store)
+        try:
+            res = await adapter.generate({"query": query}, {"model": "chromadb"})
+            ea = res.metadata["evidence_assessment"]
+            assert ea["quality"] == "conflicting"
+            assert len(ea["conflicts"]) >= 1
 
-    adapter = RetrievalAdapter(name="test-ret-conflict")
-    try:
-        with patch("api.app.adapters.retrieval.default_retriever", ret):
-            res = await adapter.generate({"query": query}, {"model": "keyword"})
-        ea = res.metadata["evidence_assessment"]
-        assert ea["quality"] == "conflicting"
-        assert len(ea["conflicts"]) >= 1
+            v = Verifier()
+            # Silent single-sided claim must FAIL conflict_resolution
+            bad_res = {
+                "m1": NodeResult(
+                    node_id="m1",
+                    status="completed",
+                    provider="mock",
+                    output={
+                        "text": "The API gateway timeout limit is 5000ms.",
+                        "passages": res.metadata["passages"],
+                        "sources": res.metadata["sources"],
+                        "evidence_assessment": ea,
+                    },
+                )
+            }
+            assert v.verify("document_qa", bad_res, plan_dependencies={"query": query})[0].passed is False
 
-        v = Verifier()
-        # Silent single-sided claim must FAIL conflict_resolution
-        bad_res = {
-            "m1": NodeResult(
-                node_id="m1",
-                status="completed",
-                provider="mock",
-                output={
-                    "text": "The API gateway timeout limit is 5000ms.",
-                    "passages": res.metadata["passages"],
-                    "sources": res.metadata["sources"],
-                    "evidence_assessment": ea,
-                },
-            )
-        }
-        assert v.verify("document_qa", bad_res, plan_dependencies={"query": query})[0].passed is False
-
-        # Qualified conflict-aware claim passes conflict_resolution
-        good_res = {
-            "m1": NodeResult(
-                node_id="m1",
-                status="completed",
-                provider="mock",
-                output={
-                    "text": "Sources conflict on the API gateway timeout limit: 5000ms (2024) versus 15000ms (2026).",
-                    "passages": res.metadata["passages"],
-                    "sources": res.metadata["sources"],
-                    "evidence_assessment": ea,
-                },
-            )
-        }
-        assert v.verify("document_qa", good_res, plan_dependencies={"query": query})[0].passed is True
-    finally:
-        adapter_registry._adapters.pop("test-ret-conflict", None)
+            # Qualified conflict-aware claim passes conflict_resolution
+            good_res = {
+                "m1": NodeResult(
+                    node_id="m1",
+                    status="completed",
+                    provider="mock",
+                    output={
+                        "text": "Sources conflict on the API gateway timeout limit: 5000ms (2024) versus 15000ms (2026).",
+                        "passages": res.metadata["passages"],
+                        "sources": res.metadata["sources"],
+                        "evidence_assessment": ea,
+                    },
+                )
+            }
+            assert v.verify("document_qa", good_res, plan_dependencies={"query": query})[0].passed is True
+        finally:
+            adapter_registry._adapters.pop("test-ret-conflict", None)
+            store.close()
 
 
 @pytest.mark.asyncio
@@ -298,23 +332,23 @@ async def test_g_retrieval_empty_or_error_distinguished_and_never_invents_source
     """Test G: Retrieval timeout/error is recorded as failed retrieval and never fabricates citations."""
     class FailingRetrieval(ModelAdapter):
         def __init__(self):
-            super().__init__(name="mock-retrieval", tier="lightweight")
+            super().__init__(name="vector-retrieval", tier="lightweight")
 
         async def generate(self, request, model_config):
             raise TimeoutError("retrieval backend timed out")
 
-    orig_ret_adapter = adapter_registry.get("mock-retrieval")
+    orig_ret_adapter = adapter_registry.get("vector-retrieval")
     fail_ad = FailingRetrieval()
-    monkeypatch.setitem(adapter_registry._adapters, "mock-retrieval", fail_ad)
+    monkeypatch.setitem(adapter_registry._adapters, "vector-retrieval", fail_ad)
     try:
         plan = Plan(
             run_id="test_g",
             max_retries=1,
             nodes=[
-                Node(node_id="r1", component_type="retrieval", component="mock-retrieval", agent_role=AgentRole.RESEARCH, input={"query": "obscure topic"}, max_retries=0),
+                Node(node_id="r1", component_type="retrieval", component="vector-retrieval", agent_role=AgentRole.RESEARCH, input={"query": "obscure topic"}, max_retries=0),
                 Node(node_id="m1", component_type="model", component="mock-model", agent_role=AgentRole.SOLVER, input={"prompt": "obscure topic"}, depends_on=["r1"], max_retries=0),
             ],
-            route=["mock-retrieval", "mock-model"],
+            route=["vector-retrieval", "mock-model"],
             dependencies={"task_type": "document_qa", "query": "obscure topic", "analysis": {"task_type": "document_qa", "evidence_required": "moderate"}},
         )
         ex = BoundedExecutor(Run(run_id="test_g", mode="balanced", plan=plan), plan)
@@ -326,7 +360,7 @@ async def test_g_retrieval_empty_or_error_distinguished_and_never_invents_source
         assert rec.validation_status != "passed"
     finally:
         if orig_ret_adapter is not None:
-            adapter_registry._adapters["mock-retrieval"] = orig_ret_adapter
+            adapter_registry._adapters["vector-retrieval"] = orig_ret_adapter
 
 
 def test_h_false_positive_llm_verifier_cannot_override_deterministic_defects():
@@ -375,10 +409,10 @@ async def test_i_no_progress_recovery_stops_instead_of_repeating_identical_failu
         run_id="test_i",
         max_retries=4,
         nodes=[
-            Node(node_id="ret0", component_type="retrieval", component="mock-retrieval", agent_role=AgentRole.RESEARCH, input={"query": "Compare AWS Lambda and EC2"}),
+            Node(node_id="ret0", component_type="retrieval", component="vector-retrieval", agent_role=AgentRole.RESEARCH, input={"query": "Compare AWS Lambda and EC2"}),
             Node(node_id="m0", component_type="model", component="mock-model", agent_role=AgentRole.SOLVER, input={"prompt": "Compare AWS Lambda and EC2"}, depends_on=["ret0"]),
         ],
-        route=["mock-retrieval", "mock-model"],
+        route=["vector-retrieval", "mock-model"],
         dependencies={
             "query": "Compare AWS Lambda and EC2 across cost and scaling",
             "analysis": {"target_entities": ["aws", "lambda", "ec2"], "required_dimensions": ["cost", "scaling"]},
@@ -429,7 +463,7 @@ async def test_k_simple_requests_skip_unnecessary_retrieval_and_escalation():
     for query, expected_comp in [("What is 6 * 7?", "calculator"), ("Explain how AI inference works", "mock-model")]:
         req = RunRequest(query=query, mode="fast")
         plan = plan_run(req, run_id=f"test_k_{expected_comp}")
-        assert "mock-retrieval" not in plan.route
+        assert "vector-retrieval" not in plan.route
         assert plan.route == [expected_comp]
         ex = BoundedExecutor(Run(run_id=plan.run_id, mode="fast", plan=plan), plan)
         await ex.execute()
@@ -548,7 +582,7 @@ async def test_p_exact_aws_prompt_rejects_neuroroute_leakage_and_verifies_on_rec
     )
     req = RunRequest(query=query, mode="balanced")
     plan = plan_run(req, run_id="test_p_irrel")
-    assert "mock-retrieval" in plan.route
+    assert "vector-retrieval" in plan.route
     assert "verifier" in plan.route
 
     # 1. Irrelevant corpus only: neuroroute_architecture and postgres logs must not be cited
@@ -559,39 +593,49 @@ async def test_p_exact_aws_prompt_rejects_neuroroute_leakage_and_verifies_on_rec
     assert rec1.evidence[0]["task_outcome"] != "verified_success"
 
     # 2. Mixed corpus appearing on recovery: excludes neuroroute_architecture and cites AWS docs cleanly
-    mixed = KeywordRetriever()
-    mixed._chunks = list(default_retriever._chunks)
-    mixed._sources = dict(default_retriever._sources)
-    mixed._indexed = False
-    mixed.add_document(
-        "aws_lambda_ec2",
-        "AWS Lambda vs Amazon EC2 Serverless API Guide",
-        "AWS Lambda uses pay-per-request and millisecond duration billing, scales automatically to bursty unpredictable traffic, and minimizes operational effort. Amazon EC2 bills hourly, scales via Auto Scaling groups, and requires OS patching operational effort.",
-    )
-    mixed.add_document(
-        "aws_selection",
-        "Cloud Compute Selection Guide",
-        "When to choose each: choose AWS Lambda for small intermittent APIs with unpredictable spikes; choose Amazon EC2 for steady workloads or custom runtimes.",
-    )
-    calls = {"n": 0}
+    with tempfile.TemporaryDirectory() as d:
+        mixed_store = _make_vector_store(
+            d,
+            [
+                (
+                    "neuroroute_architecture",
+                    "NeuroRoute Adaptive Inference Architecture",
+                    "NeuroRoute estimates complexity and risk separately.",
+                    "https://example.org/neuroroute-architecture",
+                ),
+                (
+                    "aws_lambda_ec2",
+                    "AWS Lambda vs Amazon EC2 Serverless API Guide",
+                    "AWS Lambda uses pay-per-request and millisecond duration billing, scales automatically to bursty unpredictable traffic, and minimizes operational effort. Amazon EC2 bills hourly, scales via Auto Scaling groups, and requires OS patching operational effort.",
+                    "https://docs.aws.example/lambda-ec2",
+                ),
+                (
+                    "aws_selection",
+                    "Cloud Compute Selection Guide",
+                    "When to choose each: choose AWS Lambda for small intermittent APIs with unpredictable spikes; choose Amazon EC2 for steady workloads or custom runtimes.",
+                    "https://docs.aws.example/selection",
+                ),
+            ],
+        )
+        calls = {"n": 0}
+        default_store = get_default_vector_store(seed_kb=True)
 
-    def pick_ret(q, top_k=5, collection=None):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return default_retriever.retrieve(q, top_k=top_k, collection=collection)
-        return mixed.retrieve(q, top_k=top_k, collection=collection)
+        def pick_store(self, *, seed_kb: bool = True):
+            calls["n"] += 1
+            return default_store if calls["n"] == 1 else mixed_store
 
-    plan2 = plan_run(req, run_id="test_p_rec")
-    ex2 = BoundedExecutor(Run(run_id="test_p_rec", mode="balanced", plan=plan2), plan2)
-    with patch("api.app.adapters.retrieval.default_retriever.retrieve", side_effect=pick_ret):
-        await ex2.execute()
-    rec2 = ex2.build_receipt(answer=extract_clean_answer(plan2, ex2.results))
-    assert calls["n"] >= 2
-    cited_ids = {c["source_id"] for c in rec2.citations}
-    assert "neuroroute_architecture" not in cited_ids
-    assert cited_ids >= {"aws_lambda_ec2", "aws_selection"}
-    assert rec2.validation_status == "passed"
-    assert rec2.evidence[0]["task_outcome"] == "verified_success"
+        plan2 = plan_run(req, run_id="test_p_rec")
+        ex2 = BoundedExecutor(Run(run_id="test_p_rec", mode="balanced", plan=plan2), plan2)
+        with patch.object(RetrievalAdapter, "_resolve_store", pick_store):
+            await ex2.execute()
+        rec2 = ex2.build_receipt(answer=extract_clean_answer(plan2, ex2.results))
+        assert calls["n"] >= 2
+        cited_ids = {c["source_id"] for c in rec2.citations}
+        assert "neuroroute_architecture" not in cited_ids
+        assert cited_ids >= {"aws_lambda_ec2", "aws_selection"}
+        assert rec2.validation_status == "passed"
+        assert rec2.evidence[0]["task_outcome"] == "verified_success"
+        mixed_store.close()
 
 
 def test_q_partial_disclosures_pass_grounding_and_unsupported_mock_never_verified():
