@@ -155,6 +155,17 @@ class FixedBaselinePipeline:
             req["files"] = files
 
         retries_used = 0
+        total_pt = 0
+        total_ct = 0
+        total_cached = 0
+        total_reasoning = 0
+        provider_reported_tokens = 0
+        estimated_tokens = 0
+        simulated_tokens = 0
+        attempt_costs: list[float] = []
+        unpriced_executed_attempt = False
+        model_attempts = 0
+        component_executions: list[dict[str, Any]] = []
         try:
             adapter_result = None
             attempts = (self.max_retries + 1) if self.prefer_live else 1
@@ -167,6 +178,58 @@ class FixedBaselinePipeline:
                     timeout=self.timeout_s,
                 )
                 meta_chk = adapter_result.metadata or {}
+                usage_chk = adapter_result.usage if isinstance(adapter_result.usage, dict) else {}
+                apt = int(usage_chk.get("prompt_tokens") or 0)
+                act = int(usage_chk.get("completion_tokens") or 0)
+                acached = int(usage_chk.get("cached_tokens") or 0)
+                areasoning = int(usage_chk.get("reasoning_tokens") or 0)
+                att = int(usage_chk.get("total_tokens") or (apt + act + areasoning))
+                ubasis = str(
+                    usage_chk.get("usage_basis")
+                    or ("simulated" if adapter_result.provider == "mock" else "unavailable")
+                )
+                total_pt += apt
+                total_ct += act
+                total_cached += acached
+                total_reasoning += areasoning
+                if ubasis == "provider_reported":
+                    provider_reported_tokens += att
+                elif ubasis == "simulated" or adapter_result.provider == "mock":
+                    simulated_tokens += att
+                elif att > 0:
+                    estimated_tokens += att
+
+                is_provider_error = bool(meta_chk.get("provider_error"))
+                http_happened = (not is_provider_error) or (meta_chk.get("http_status") is not None) or ubasis == "provider_reported"
+                if http_happened:
+                    model_attempts += 1
+                    if adapter_result.cost_usd is not None:
+                        attempt_costs.append(float(adapter_result.cost_usd))
+                    elif (not is_provider_error) or (ubasis == "provider_reported" and att > 0):
+                        unpriced_executed_attempt = True
+
+                component_executions.append(
+                    {
+                        "node_id": f"baseline_{attempt + 1}",
+                        "attempt": attempt + 1,
+                        "component": self.adapter.name,
+                        "component_type": "model",
+                        "provider": adapter_result.provider,
+                        "model": adapter_result.model,
+                        "status": "failed" if is_provider_error else "completed",
+                        "duration_ms": adapter_result.duration_ms,
+                        "cost_usd": adapter_result.cost_usd,
+                        "cost_basis": str(getattr(adapter_result.cost_basis, "value", adapter_result.cost_basis)),
+                        "prompt_tokens": apt,
+                        "completion_tokens": act,
+                        "cached_tokens": acached,
+                        "reasoning_tokens": areasoning,
+                        "total_tokens": att,
+                        "token_usage_basis": ubasis,
+                        "error": redact_secrets(str(adapter_result.output)) if is_provider_error else None,
+                    }
+                )
+
                 if not meta_chk.get("provider_error") or not meta_chk.get("retryable") or attempt >= attempts - 1:
                     break
                 retries_used += 1
@@ -199,27 +262,49 @@ class FixedBaselinePipeline:
                 if (extracted_docs and not failed and not unconfigured_or_mock_msg)
                 else []
             )
-            usage = adapter_result.usage if isinstance(adapter_result.usage, dict) else {}
-            pt = int(usage.get("prompt_tokens") or 0)
-            ct = int(usage.get("completion_tokens") or 0)
-            tt = int(usage.get("total_tokens") or (pt + ct))
-            usage_basis = str(
-                usage.get("usage_basis")
-                or ("simulated" if is_mock else ("provider_reported" if tt > 0 else "unavailable"))
-            )
+            tt = total_pt + total_ct + total_reasoning
+            if tt == 0:
+                usage_basis = "unavailable"
+            elif provider_reported_tokens > 0 and simulated_tokens == 0 and estimated_tokens == 0:
+                usage_basis = "provider_reported"
+            elif simulated_tokens > 0 and provider_reported_tokens == 0:
+                usage_basis = "simulated"
+            else:
+                usage_basis = "estimated"
+
+            if unpriced_executed_attempt or not attempt_costs:
+                total_cost_usd: Optional[float] = None
+                final_cost_basis = "unavailable"
+            else:
+                total_cost_usd = round(sum(attempt_costs), 8)
+                final_cost_basis = str(getattr(adapter_result.cost_basis, "value", adapter_result.cost_basis))
+                if final_cost_basis == "unavailable":
+                    final_cost_basis = "estimated"
+
             cost_method = (
-                "provider_metered_rate"
-                if str(adapter_result.cost_basis) == "metered"
+                str(metadata.get("cost_calculation_method"))
+                if metadata.get("cost_calculation_method") and (total_cost_usd is not None or failed)
                 else (
                     "simulated_tier_rate_estimate"
-                    if (is_mock and adapter_result.cost_usd is not None)
+                    if (is_mock and total_cost_usd is not None)
                     else (
-                        "configured_tier_rate_estimate"
-                        if adapter_result.cost_usd is not None
-                        else "unavailable_missing_provider_rate"
+                        "provider_reported_tokens_x_documented_rate"
+                        if (total_cost_usd is not None and metadata.get("pricing_source") == "documented_catalog_rate")
+                        else (
+                            "provider_reported_tokens_x_env_rate"
+                            if total_cost_usd is not None
+                            else (
+                                "unavailable_missing_provider_usage"
+                                if (not failed and provider_reported_tokens == 0 and not is_mock)
+                                else "unavailable_missing_provider_rate"
+                            )
+                        )
                     )
                 )
             )
+            is_timeout = failed and metadata.get("error_category") == "provider_timeout"
+            final_status = "timed_out" if is_timeout else ("failed" if failed else "completed")
+            final_exec_mode = "timed_out" if is_timeout else ("failed" if failed else ("mock" if is_mock else "live"))
             return {
                 "baseline_version": BASELINE_VERSION,
                 "output": output_text,
@@ -227,28 +312,40 @@ class FixedBaselinePipeline:
                 "error_category": metadata.get("error_category"),
                 "http_status": metadata.get("http_status"),
                 "elapsed_ms": elapsed_ms,
-                "cost_usd": adapter_result.cost_usd,
-                "cost_basis": adapter_result.cost_basis,
+                "cost_usd": total_cost_usd,
+                "cost_basis": final_cost_basis,
                 "cost_calculation_method": cost_method,
-                "prompt_tokens": pt,
-                "completion_tokens": ct,
+                "pricing_source": metadata.get("pricing_source", "simulated_tier" if is_mock else "unavailable"),
+                "actual_billed_cost_usd": None,
+                "actual_billing_verified": False,
+                "prompt_tokens": total_pt,
+                "completion_tokens": total_ct,
+                "cached_tokens": total_cached,
+                "reasoning_tokens": total_reasoning,
                 "total_tokens": tt,
-                "provider_reported_tokens": tt if usage_basis == "provider_reported" else 0,
+                "provider_reported_tokens": provider_reported_tokens,
                 "token_usage_basis": usage_basis,
+                "retrieval_queries": 0,
+                "retrieval_attempts": 0,
+                "retrieved_source_ids": [],
                 "model_calls": 0 if failed else 1,
+                "model_attempts": model_attempts,
                 "live_model_calls": 0 if (failed or is_mock) else 1,
                 "simulated_model_calls": 1 if (not failed and is_mock) else 0,
                 "tool_executions": 0,
                 "retries": retries_used,
                 "components_used": [self.adapter.name],
+                "component_executions": component_executions,
+                "component_execution_count": len(component_executions),
                 "sources": attached_sources,
                 "escalated": False,
                 "abstained": False,
                 "verification_passed": None,  # No verification in baseline
                 "provider": adapter_result.provider,
                 "model": adapter_result.model,
-                "execution_mode": "failed" if failed else ("mock" if is_mock else "live"),
-                "status": "failed" if failed else "completed",
+                "stop_reason": "provider_timeout" if is_timeout else (metadata.get("error_category") or "provider_error" if failed else "completed"),
+                "execution_mode": final_exec_mode,
+                "status": final_status,
             }
         except LiveBenchmarkConfigurationError:
             raise
@@ -263,26 +360,36 @@ class FixedBaselinePipeline:
                 "cost_usd": None,
                 "cost_basis": "unavailable",
                 "cost_calculation_method": "unavailable_execution_error",
+                "actual_billed_cost_usd": None,
+                "actual_billing_verified": False,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
                 "total_tokens": 0,
                 "provider_reported_tokens": 0,
                 "token_usage_basis": "unavailable",
+                "retrieval_queries": 0,
+                "retrieval_attempts": 0,
+                "retrieved_source_ids": [],
                 "model_calls": 0,
+                "model_attempts": model_attempts,
                 "live_model_calls": 0,
                 "simulated_model_calls": 0,
                 "tool_executions": 0,
                 "retries": retries_used,
                 "components_used": [self.adapter.name],
+                "component_executions": component_executions,
+                "component_execution_count": len(component_executions),
                 "sources": [],
                 "escalated": False,
                 "abstained": False,
                 "verification_passed": None,
                 "provider": self.adapter.describe().provider if self.adapter is not None else "error",
                 "model": getattr(self.adapter, "model", self.adapter.name),
-                "execution_mode": "failed",
+                "execution_mode": "timed_out",
                 "stop_reason": "global_timeout",
-                "status": "failed",
+                "status": "timed_out",
             }
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - start) * 1000)

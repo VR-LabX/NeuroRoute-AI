@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEventSource } from "@/lib/useEventSource";
 import { deriveExecutionState, mergeEvents } from "@/lib/executionState";
 import { buildExecutionGraphLayout, buildNodeInspection } from "@/lib/graphLayout";
-import { getRun, replayRun, cancelRun } from "@/lib/api";
+import { createRun, getRun, replayRun, cancelRun } from "@/lib/api";
 import ExecutionGraph from "@/components/ExecutionGraph";
 import ReceiptCard from "@/components/ReceiptCard";
 import TracePanel from "@/components/TracePanel";
@@ -43,6 +43,9 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronRight,
+  Send,
+  Zap,
+  User,
 } from "lucide-react";
 import type { AnalysisSummary, ReplayProofResponse, Run, RunEvent, RunMode } from "@/types";
 
@@ -76,6 +79,11 @@ export default function RunView({
   const [replayLoading, setReplayLoading] = useState(false);
   const [replayError, setReplayError] = useState("");
   const [scrubberIndex, setScrubberIndex] = useState<number>(-1);
+  const [followUpQuery, setFollowUpQuery] = useState("");
+  const [followUpMode, setFollowUpMode] = useState<RunMode>(initialRun?.mode ?? "balanced");
+  const [includePriorContext, setIncludePriorContext] = useState(true);
+  const [followUpSubmitting, setFollowUpSubmitting] = useState(false);
+  const [followUpError, setFollowUpError] = useState("");
 
   const pollRun = useCallback(async () => {
     try {
@@ -226,7 +234,7 @@ export default function RunView({
                 <div className="space-y-1">
                   <h1 className="text-sm font-bold text-zinc-950">Loading execution workspace…</h1>
                   <p className="text-xs text-zinc-600">
-                    Fetching routing assessment, dependency graph, and run telemetry for{" "}
+                    Fetching routing analysis, dependency graph, and run telemetry for{" "}
                     <span className="font-mono">{runId}</span>.
                   </p>
                 </div>
@@ -255,6 +263,34 @@ export default function RunView({
     receipt || derived.isTerminal || derived.escalations.length > 0
       ? buildRouteExplanation(run.plan, receipt, events)
       : derived.rationale;
+
+  const handleFollowUpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = followUpQuery.trim();
+    if (!trimmed || followUpSubmitting) return;
+    setFollowUpError("");
+    setFollowUpSubmitting(true);
+    try {
+      const priorAnswer = run?.receipt?.answer?.trim();
+      const priorPrompt = typeof run?.plan?.dependencies?.query === "string"
+        ? run.plan.dependencies.query.trim()
+        : "";
+      const composedQuery =
+        includePriorContext && priorAnswer
+          ? `Prior prompt: ${priorPrompt.slice(0, 400)}\nPrior answer summary: ${priorAnswer.slice(0, 800)}\n\nFollow-up question: ${trimmed}`.slice(0, 4000)
+          : trimmed;
+      const res = await createRun({
+        query: composedQuery,
+        mode: followUpMode,
+      });
+      setFollowUpQuery("");
+      router.push(`/run/${res.run_id}`);
+    } catch (err) {
+      setFollowUpError(err instanceof Error ? err.message : "Failed to start follow-up run");
+    } finally {
+      setFollowUpSubmitting(false);
+    }
+  };
 
   const timelineEvents = replayData?.recorded_run.events ?? events;
   const activeScrubberIdx =
@@ -374,20 +410,24 @@ export default function RunView({
           ))}
         </div>
 
-        {/* 1. COMPACT ROUTING ASSESSMENT BAR */}
+        {/* 1. USER PROMPT & COMPACT ROUTING ASSESSMENT */}
         <section
           aria-label="Routing assessment"
-          className="rounded-2xl border border-zinc-200 bg-white p-4 sm:px-5 shadow-2xs space-y-3"
+          className="nr-card-surface bg-white rounded-2xl border border-zinc-200 p-4 sm:px-5 space-y-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] font-mono text-zinc-600 bg-zinc-100 border border-zinc-200 px-2 py-0.5 rounded max-w-full truncate">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-zinc-700 bg-zinc-100 border border-zinc-200 px-2 py-0.5 rounded-full">
+                  <User className="w-3 h-3 text-zinc-600" />
+                  Prompt
+                </span>
+                <span className="text-[11px] font-mono text-zinc-500 bg-zinc-50 border border-zinc-200/90 px-2 py-0.5 rounded-md max-w-full truncate">
                   {run.run_id}
                 </span>
                 <span
                   className={cn(
-                    "px-2 py-0.5 rounded text-[11px] font-semibold capitalize border",
+                    "px-2 py-0.5 rounded-md text-[11px] font-semibold capitalize border",
                     derived.runStatus === "completed"
                       ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                       : derived.runStatus === "abstained"
@@ -396,20 +436,20 @@ export default function RunView({
                       ? "bg-zinc-100 text-zinc-700 border-zinc-300"
                       : derived.runStatus === "failed"
                       ? "bg-rose-50 text-rose-700 border-rose-200"
-                      : "bg-zinc-900 text-white border-zinc-900"
+                      : "bg-zinc-950 text-white border-zinc-950"
                   )}
                 >
                   {derived.runStatus}
                 </span>
-                <span className="text-[11px] font-medium text-zinc-700 bg-zinc-50 border border-zinc-200 px-2 py-0.5 rounded">
+                <span className="text-[11px] font-medium text-zinc-700 bg-zinc-50 border border-zinc-200 px-2 py-0.5 rounded-md">
                   {MODE_LABELS[run.mode] ?? run.mode}
                 </span>
-                <span className="text-[11px] font-mono text-zinc-600 inline-flex items-center gap-1">
+                <span className="text-[11px] font-mono nr-tabular text-zinc-600 inline-flex items-center gap-1">
                   <Clock className="w-3 h-3 text-zinc-500" />
                   {formatMs(derived.elapsedMs)}
                 </span>
                 {receipt && (
-                  <span className="text-[11px] font-mono text-zinc-600">
+                  <span className="text-[11px] font-mono nr-tabular text-emerald-700">
                     ·{" "}
                     {receipt.cost_usd != null
                       ? `${formatCost(receipt.cost_usd)} (${receipt.cost_basis})`
@@ -418,7 +458,10 @@ export default function RunView({
                 )}
               </div>
               {queryText && (
-                <p className="text-sm font-medium text-zinc-950 break-words" title={queryText}>
+                <p
+                  className="text-sm sm:text-[15px] font-medium text-zinc-950 break-words leading-relaxed bg-zinc-50 border border-zinc-200 rounded-xl px-3.5 py-2.5"
+                  title={queryText}
+                >
                   {queryText}
                 </p>
               )}
@@ -433,7 +476,7 @@ export default function RunView({
                 }}
                 className="px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-950 text-xs font-medium text-white hover:bg-zinc-800 flex items-center gap-1.5 shrink-0"
               >
-                <GitCompare className="w-3.5 h-3.5" /> Compare vs. Fixed Baseline
+                <GitCompare className="w-3.5 h-3.5" /> Compare Baseline
               </button>
             )}
           </div>
@@ -479,7 +522,7 @@ export default function RunView({
               aria-labelledby="execution-graph-heading"
               className="rounded-2xl border border-zinc-200 bg-white shadow-sm overflow-hidden flex flex-col"
             >
-              <div className="px-4 sm:px-5 py-3 border-b border-zinc-200 bg-zinc-50/80 flex flex-wrap items-center justify-between gap-3">
+              <div className="px-4 sm:px-5 py-3 border-b border-zinc-200 bg-zinc-50 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <Activity
                     className={cn(
@@ -537,7 +580,7 @@ export default function RunView({
 
               {/* Unified Explainable Node Inspector (both real execution nodes & lifecycle markers) */}
               {selectedInspection && (
-                <div className="border-t border-zinc-200 bg-zinc-50/70 p-4 sm:p-5 space-y-4">
+                <div className="border-t border-zinc-200 bg-zinc-50 p-4 sm:p-5 space-y-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -913,10 +956,10 @@ export default function RunView({
               </div>
             )}
 
-            {/* Compact Judge Summary Strip (Verification, Cost Basis, Model Calls, Tool Executions, Stop Reason) */}
+            {/* Compact Run Summary Strip (Verification, Cost Basis, Model Calls, Tool Executions, Stop Reason) */}
             {receipt && verifSummary && perfSummary && (
               <section
-                aria-label="Judge summary metrics"
+                aria-label="Run summary metrics"
                 className="rounded-2xl border border-zinc-200 bg-white px-4 py-3 shadow-2xs grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 text-xs"
               >
                 <div className="min-w-0">
@@ -981,10 +1024,106 @@ export default function RunView({
                     </p>
                   </div>
                 ) : (
-                  <div className="rounded-2xl border border-zinc-200 bg-white p-6 text-sm text-zinc-700 shadow-2xs">
-                    Executing adaptive pathway… Live node states and verification checks are updating in the graph above.
+                  <div className="nr-card-surface bg-white rounded-2xl border border-zinc-200 p-6 space-y-4">
+                    <div className="flex items-center gap-2.5 text-sm font-semibold text-zinc-900">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse motion-reduce:animate-none" />
+                      <span>
+                        Executing adaptive pipeline… Node states stream live into the graph above.
+                      </span>
+                    </div>
+                    <div className="space-y-2.5" aria-hidden="true">
+                      <div className="h-3.5 w-3/4 rounded-full nr-shimmer" />
+                      <div className="h-3.5 w-full rounded-full nr-shimmer" />
+                      <div className="h-3.5 w-5/6 rounded-full nr-shimmer" />
+                    </div>
                   </div>
                 )}
+
+                {/* Interactive Follow-Up Console */}
+                <form
+                  onSubmit={handleFollowUpSubmit}
+                  className="mt-4 nr-console-surface bg-white rounded-2xl border border-zinc-200 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                      <label
+                        htmlFor="nr-followup-input"
+                        className="text-[11px] font-bold uppercase tracking-[0.08em] text-zinc-700"
+                      >
+                        Follow-up or New Run
+                      </label>
+                    </div>
+                    {receipt?.answer && (
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={includePriorContext}
+                          onChange={(e) => setIncludePriorContext(e.target.checked)}
+                          className="rounded border-zinc-300 accent-zinc-950"
+                        />
+                        <span>Include prior prompt &amp; answer context</span>
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-zinc-200 bg-zinc-50 focus-within:bg-white focus-within:border-zinc-950 focus-within:ring-4 focus-within:ring-zinc-950/[0.06] transition-all duration-150 p-2.5 flex flex-col sm:flex-row sm:items-end gap-2.5">
+                    <textarea
+                      id="nr-followup-input"
+                      value={followUpQuery}
+                      maxLength={3200}
+                      rows={2}
+                      onChange={(e) => setFollowUpQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && followUpQuery.trim() && !followUpSubmitting) {
+                          e.preventDefault();
+                          e.currentTarget.form?.requestSubmit();
+                        }
+                      }}
+                      placeholder="Ask a follow-up question or run a related task…"
+                      className="flex-1 bg-transparent px-1.5 py-1 text-sm text-zinc-950 placeholder:text-zinc-400 outline-none resize-none"
+                    />
+                    <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
+                      <select
+                        value={followUpMode}
+                        onChange={(e) => setFollowUpMode(e.target.value as RunMode)}
+                        aria-label="Follow-up response mode"
+                        className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 outline-none focus:border-zinc-900"
+                      >
+                        <option value="fast">Fast</option>
+                        <option value="balanced">Balanced</option>
+                        <option value="high_assurance">High Assurance</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={!followUpQuery.trim() || followUpSubmitting}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all duration-150",
+                          !followUpQuery.trim() || followUpSubmitting
+                            ? "bg-zinc-200 text-zinc-400 cursor-not-allowed"
+                            : "bg-zinc-950 text-white hover:bg-zinc-800 active:scale-[0.98] motion-reduce:active:scale-100"
+                        )}
+                      >
+                        {followUpSubmitting ? (
+                          <>
+                            <Zap className="w-3.5 h-3.5 animate-pulse" />
+                            <span>Running…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send className="w-3.5 h-3.5" />
+                            <span>Run</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  {followUpError && (
+                    <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5">
+                      {followUpError}
+                    </p>
+                  )}
+                </form>
               </div>
 
               <div className="lg:col-span-4 min-w-0 space-y-4">
@@ -995,7 +1134,7 @@ export default function RunView({
                     <div className="font-bold uppercase tracking-wider text-zinc-700">
                       Guardrails &amp; Receipt
                     </div>
-                    <p>Waiting for terminal receipt and budget accounting…</p>
+                    <p>Waiting for execution completion and budget accounting…</p>
                   </div>
                 )}
               </div>
@@ -1011,10 +1150,10 @@ export default function RunView({
                 <div>
                   <h3 className="text-lg font-bold text-zinc-950 flex items-center gap-2">
                     <GitCompare className="w-5 h-5 text-zinc-900" />
-                    Route Replay &amp; Counterfactual Proof
+                    Route Replay &amp; Counterfactual Comparison
                   </h3>
                   <p className="text-xs text-zinc-600 mt-0.5">
-                    Compare the recorded NeuroRoute execution against experimental counterfactual reruns on this exact input.
+                    Compare this recorded NeuroRoute run against counterfactual reruns on the same input.
                   </p>
                 </div>
                 <button
@@ -1024,7 +1163,7 @@ export default function RunView({
                   className="px-4 py-2 rounded-xl bg-zinc-950 hover:bg-zinc-800 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  {replayLoading ? "Running Counterfactuals…" : "Re-run Counterfactual Proof"}
+                  {replayLoading ? "Running Counterfactuals…" : "Re-run Counterfactuals"}
                 </button>
               </div>
 
@@ -1167,9 +1306,11 @@ export default function RunView({
                         </span>
                       </div>
                       <div className="text-xs font-mono text-zinc-600">
-                        {(replayData.counterfactuals.fast_only.route ?? ["mock-model"])
-                          .map(componentLabel)
-                          .join(" → ")}
+                        {(replayData.counterfactuals.fast_only.route ?? []).length > 0
+                          ? (replayData.counterfactuals.fast_only.route ?? [])
+                              .map(componentLabel)
+                              .join(" → ")
+                          : "Unavailable"}
                       </div>
                       <div className="grid grid-cols-2 gap-2 text-xs">
                         <div>
@@ -1214,7 +1355,7 @@ export default function RunView({
             <TracePanel events={events} showTrace={true} onToggle={() => {}} />
             <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-3 shadow-xs">
               <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-                Sanitized JSON Execution Receipt
+                Sanitized Execution Receipt (JSON)
               </h3>
               <pre className="text-[11px] text-zinc-800 bg-zinc-50 border border-zinc-200 rounded-xl p-4 overflow-x-auto max-h-[420px]">
                 {JSON.stringify(receipt ?? { status: run.status, plan: run.plan }, null, 2)}

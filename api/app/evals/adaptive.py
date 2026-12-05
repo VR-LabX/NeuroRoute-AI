@@ -104,6 +104,7 @@ class AdaptivePipelineRunner:
         file_list = files or []
         request = RunRequest(query=query, mode=mode, files=file_list)  # type: ignore[arg-type]
         run = Run(run_id=run_id, status="created", mode=mode)  # type: ignore[arg-type]
+        executor: Optional[BoundedExecutor] = None
 
         try:
             saved_adapters: dict[str, Any] = {}
@@ -152,7 +153,13 @@ class AdaptivePipelineRunner:
             receipt = executor.build_receipt(answer=answer)
             run.receipt = receipt
 
-            if receipt.validation_status == "failed" or receipt.verification_outcome == "failed":
+            if (
+                receipt.validation_status == "timeout"
+                or receipt.stop_reason == "global_timeout"
+                or receipt.verification_outcome == "timeout"
+            ):
+                final_status = "timed_out"
+            elif receipt.validation_status == "failed" or receipt.verification_outcome == "failed":
                 final_status = "failed"
             elif receipt.validation_status == "abstained":
                 final_status = "abstained"
@@ -185,7 +192,9 @@ class AdaptivePipelineRunner:
                     "Strict live adaptive run executed a simulated mock model; aborting to preserve live provenance."
                 )
 
-            if final_status == "failed":
+            if final_status == "timed_out":
+                case_exec_mode = "timed_out"
+            elif final_status == "failed":
                 case_exec_mode = "failed"
             elif receipt.live_model_calls > 0 and receipt.simulated_model_calls == 0:
                 case_exec_mode = "live"
@@ -199,17 +208,26 @@ class AdaptivePipelineRunner:
             usage = receipt.usage_summary if isinstance(receipt.usage_summary, dict) else {}
             pt = int(usage.get("prompt_tokens") or 0)
             ct = int(usage.get("completion_tokens") or 0)
-            tt = int(usage.get("total_tokens") or (pt + ct))
+            cached_t = int(usage.get("cached_tokens") or 0)
+            reasoning_t = int(usage.get("reasoning_tokens") or 0)
+            tt = int(usage.get("total_tokens") or (pt + ct + reasoning_t))
             token_basis = str(usage.get("token_usage_basis") or "unavailable")
             cost_basis_val = str(getattr(receipt.cost_basis, "value", receipt.cost_basis))
             if cost_basis_val == "metered":
                 cost_method = "provider_metered_sum"
             elif receipt.cost_usd is not None and case_exec_mode == "deterministic":
                 cost_method = "deterministic_zero_llm_cost"
+            elif receipt.cost_usd is not None and receipt.live_model_calls > 0:
+                cost_method = "provider_reported_tokens_x_documented_or_env_rate"
             elif receipt.cost_usd is not None:
                 cost_method = "adapter_tier_estimate_sum"
+            elif int(usage.get("provider_reported_tokens") or 0) == 0 and receipt.live_model_calls > 0:
+                cost_method = "unavailable_missing_provider_usage"
             else:
                 cost_method = "unavailable_missing_provider_rate"
+
+            comp_execs = list(usage.get("component_executions") or [])
+            retrieval_attempts = sum(1 for rec in comp_execs if rec.get("component_type") == "retrieval")
 
             return {
                 "run_id": run_id,
@@ -219,19 +237,27 @@ class AdaptivePipelineRunner:
                 "cost_usd": receipt.cost_usd,
                 "cost_basis": cost_basis_val,
                 "cost_calculation_method": cost_method,
+                "actual_billed_cost_usd": None,
+                "actual_billing_verified": False,
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
+                "cached_tokens": cached_t,
+                "reasoning_tokens": reasoning_t,
                 "total_tokens": tt,
                 "provider_reported_tokens": int(usage.get("provider_reported_tokens") or 0),
                 "token_usage_basis": token_basis,
                 "retrieval_queries": int(usage.get("retrieval_queries") or 0),
+                "retrieval_attempts": retrieval_attempts,
                 "retrieved_source_ids": list(usage.get("retrieved_source_ids") or []),
                 "model_calls": receipt.model_calls,
+                "model_attempts": int(usage.get("model_attempts") or receipt.model_calls),
                 "live_model_calls": receipt.live_model_calls,
                 "simulated_model_calls": receipt.simulated_model_calls,
                 "tool_executions": receipt.tool_executions,
                 "retries": receipt.retry_count,
                 "components_used": receipt.executed_components or receipt.route,
+                "component_executions": comp_execs,
+                "component_execution_count": len(comp_execs),
                 "escalated": ev0.get("escalation_action", "") == "escalate" or bool(receipt.escalation_history),
                 "abstained": receipt.validation_status == "abstained",
                 "verification_passed": receipt.validation_status == "passed",
@@ -243,6 +269,7 @@ class AdaptivePipelineRunner:
                 "provider": live_provider or ("deterministic" if case_exec_mode == "deterministic" else "mock"),
                 "model": ", ".join(receipt.models_used) if receipt.models_used else "adaptive",
                 "execution_mode": case_exec_mode,
+                "budget_consumption": receipt.budget_consumption,
                 "simulated_multimodal": any(
                     isinstance(r.output, dict) and r.output.get("simulated_multimodal") is True
                     for r in results.values()
@@ -251,27 +278,32 @@ class AdaptivePipelineRunner:
             }
         except asyncio.TimeoutError:
             elapsed_ms = int((time.monotonic() - start) * 1000)
+            bc_sum = executor.budget.summary(elapsed_ms) if executor is not None else None
             return {
                 "run_id": run_id,
                 "output": None,
                 "error": f"Adaptive run timed out after {self.per_case_timeout_s:.1f}s.",
                 "elapsed_ms": elapsed_ms,
-                "cost_usd": None,
+                "cost_usd": bc_sum.get("cost_used_usd") if (bc_sum and bc_sum.get("unpriced_model_attempts", 0) == 0 and bc_sum.get("cost_used_usd")) else None,
                 "cost_basis": "unavailable",
                 "cost_calculation_method": "unavailable_execution_error",
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "provider_reported_tokens": 0,
-                "token_usage_basis": "unavailable",
+                "prompt_tokens": executor.budget.prompt_tokens_used if executor is not None else 0,
+                "completion_tokens": executor.budget.completion_tokens_used if executor is not None else 0,
+                "total_tokens": bc_sum.get("tokens_used", 0) if bc_sum else 0,
+                "provider_reported_tokens": executor.budget.provider_reported_tokens_used if executor is not None else 0,
+                "token_usage_basis": bc_sum.get("token_usage_basis", "unavailable") if bc_sum else "unavailable",
                 "retrieval_queries": 0,
                 "retrieved_source_ids": [],
-                "model_calls": 0,
+                "model_calls": bc_sum.get("model_calls_used", 0) if bc_sum else 0,
+                "model_attempts": bc_sum.get("model_attempts_used", 0) if bc_sum else 0,
                 "live_model_calls": 0,
                 "simulated_model_calls": 0,
                 "tool_executions": 0,
-                "retries": 0,
+                "retries": executor._retry_count if executor is not None else 0,
                 "components_used": [],
+                "component_executions": list(executor.budget.execution_records) if executor is not None else [],
+                "component_execution_count": len(executor.budget.execution_records) if executor is not None else 0,
+                "retrieval_attempts": 0,
                 "escalated": False,
                 "abstained": False,
                 "verification_passed": False,
@@ -282,8 +314,9 @@ class AdaptivePipelineRunner:
                 "sources": [],
                 "provider": "error",
                 "model": "adaptive",
-                "execution_mode": "failed",
-                "status": "failed",
+                "execution_mode": "timed_out",
+                "budget_consumption": bc_sum,
+                "status": "timed_out",
             }
         except LiveBenchmarkConfigurationError:
             raise

@@ -13,12 +13,10 @@ from typing import Any, Dict, List
 
 from api.app.adapters.base import AdapterResult, ComponentSpec, ModelAdapter, registry as _registry
 from api.app.verification import (
-    _NEGATION_TOKENS,
-    _WORD_RE,
     Verifier,
     _content_tokens,
     _extract_numbers,
-    is_honest_disclosure,
+    has_clause_polarity_conflict,
 )
 
 _SECRET_LEAK_RES = (
@@ -133,8 +131,6 @@ class VerifierAdapter(ModelAdapter):
             checks_run.append("source_grounding")
             cand_tokens = _content_tokens(candidate)
             cand_nums = _extract_numbers(candidate)
-            cand_negs = set(_WORD_RE.findall(candidate.lower())) & _NEGATION_TOKENS
-            is_disclosure = is_honest_disclosure(candidate)
             grounded = False
             polarity_conflict = False
             for p in passages:
@@ -148,8 +144,7 @@ class VerifierAdapter(ModelAdapter):
                     p_nums = _extract_numbers(snippet)
                     if p_nums and cand_nums and cand_nums.isdisjoint(p_nums):
                         continue
-                    p_negs = set(_WORD_RE.findall(snippet.lower())) & _NEGATION_TOKENS
-                    if bool(cand_negs) != bool(p_negs) and not is_disclosure:
+                    if has_clause_polarity_conflict(snippet, candidate):
                         polarity_conflict = True
                         continue
                     grounded = True
@@ -215,7 +210,10 @@ class VerifierAdapter(ModelAdapter):
             if not cit_chk.passed or cit_chk.status == "failed":
                 issues.append(cit_chk.reason or "Citation correctness check failed")
 
-            fact_chk = ver._factual_support_check({"text": candidate, "passages": passages})
+            fact_chk = ver._factual_support_check(
+                {"text": candidate, "passages": passages},
+                query=str(request.get("prompt") or ""),
+            )
             checks_run.append("factual_support")
             check_results.append(
                 {"name": "factual_support", "status": fact_chk.status, "method": fact_chk.method}

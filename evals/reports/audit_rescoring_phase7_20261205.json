@@ -1,0 +1,650 @@
+{
+  "source_report": "evals/reports/phase6_controlled_live_v2_20261205/live_controlled_eval_20261205_113455.json",
+  "source_report_modified": false,
+  "source_evaluator_version": "eval-metrics-v4",
+  "phase7_evaluator_version": "eval-metrics-v5",
+  "dataset_version": "2.0.0",
+  "note": "Offline re-evaluation ONLY on unchanged Phase 6 raw outputs (no live LLM calls performed). Original Phase 6 report artifacts remain unmodified. Phase B executor/verification code changes affect runtime escalation/abstention paths and are tested separately in deterministic unit tests, not retroactively simulated into historical raw outputs.",
+  "unchanged_phase6_totals": {
+    "baseline_accuracy": 0.6881720430107527,
+    "baseline_correct": 64,
+    "baseline_eval": 93,
+    "baseline_failed_count": 8,
+    "adaptive_accuracy": 0.9247311827956989,
+    "adaptive_correct": 86,
+    "adaptive_eval": 93,
+    "adaptive_failed_count": 3,
+    "adaptive_abstained_count": 4
+  },
+  "unchanged_phase6_subset_views": {
+    "all_attempted": {
+      "pair_count": 93,
+      "baseline_completed_count": 85,
+      "adaptive_completed_count": 86,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 8,
+      "adaptive_failed_count": 3,
+      "baseline_http_429_count": 8,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.6881720430107527,
+      "adaptive_accuracy": 0.9247311827956989,
+      "accuracy_delta": 0.236559,
+      "baseline_arithmetic_semantic_accuracy": 0.72,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 93,
+      "adaptive_wins": 28,
+      "ties": 59,
+      "losses": 6,
+      "mcnemar_p_value": 0.00019513,
+      "accuracy_delta_bootstrap_ci95": [
+        0.11828,
+        0.354839
+      ],
+      "accuracy_delta_ci95": [
+        0.121693,
+        0.351426
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Operational denominator over all attempted cases, including provider HTTP 429, execution failures, and abstentions; preserves system yield."
+    },
+    "both_completed": {
+      "pair_count": 78,
+      "baseline_completed_count": 78,
+      "adaptive_completed_count": 78,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 0,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.7307692307692307,
+      "adaptive_accuracy": 0.9615384615384616,
+      "accuracy_delta": 0.230769,
+      "baseline_arithmetic_semantic_accuracy": 1.0,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 78,
+      "adaptive_wins": 20,
+      "ties": 56,
+      "losses": 2,
+      "mcnemar_p_value": 0.00012112,
+      "accuracy_delta_bootstrap_ci95": [
+        0.128205,
+        0.346154
+      ],
+      "accuracy_delta_ci95": [
+        0.122839,
+        0.3387
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Subset where both pipelines finished status='completed', isolating completed-execution response quality from provider drops and abstentions."
+    },
+    "paired_valid_gradeable": {
+      "pair_count": 82,
+      "baseline_completed_count": 82,
+      "adaptive_completed_count": 78,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.7439024390243902,
+      "adaptive_accuracy": 0.9512195121951219,
+      "accuracy_delta": 0.207317,
+      "baseline_arithmetic_semantic_accuracy": 1.0,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 82,
+      "adaptive_wins": 20,
+      "ties": 59,
+      "losses": 3,
+      "mcnemar_p_value": 0.00048828,
+      "accuracy_delta_bootstrap_ci95": [
+        0.097561,
+        0.317073
+      ],
+      "accuracy_delta_ci95": [
+        0.100101,
+        0.314533
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Compatible paired subset where neither arm hit transport/runtime error (status in {completed, abstained}) and both are gradable."
+    },
+    "non_arithmetic": {
+      "pair_count": 68,
+      "baseline_completed_count": 67,
+      "adaptive_completed_count": 61,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 1,
+      "adaptive_failed_count": 3,
+      "baseline_http_429_count": 1,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.9264705882352942,
+      "adaptive_accuracy": 0.8970588235294118,
+      "accuracy_delta": -0.029412,
+      "baseline_arithmetic_semantic_accuracy": null,
+      "adaptive_arithmetic_semantic_accuracy": null,
+      "evaluated_pairs": 68,
+      "adaptive_wins": 4,
+      "ties": 58,
+      "losses": 6,
+      "mcnemar_p_value": 0.75390625,
+      "accuracy_delta_bootstrap_ci95": [
+        -0.117647,
+        0.058824
+      ],
+      "accuracy_delta_ci95": [
+        -0.121901,
+        0.063078
+      ],
+      "statistically_significant": false,
+      "paired_by": "case_id",
+      "denominator_rationale": "All attempted non-arithmetic cases (document QA, diagnosis, current facts, general, safety), separating LLM/RAG/verification from AST math."
+    },
+    "non_arithmetic_valid_gradeable": {
+      "pair_count": 64,
+      "baseline_completed_count": 64,
+      "adaptive_completed_count": 60,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.9375,
+      "adaptive_accuracy": 0.9375,
+      "accuracy_delta": 0.0,
+      "baseline_arithmetic_semantic_accuracy": null,
+      "adaptive_arithmetic_semantic_accuracy": null,
+      "evaluated_pairs": 64,
+      "adaptive_wins": 3,
+      "ties": 58,
+      "losses": 3,
+      "mcnemar_p_value": 1.0,
+      "accuracy_delta_bootstrap_ci95": [
+        -0.078125,
+        0.078125
+      ],
+      "accuracy_delta_ci95": [
+        -0.07638,
+        0.07638
+      ],
+      "statistically_significant": false,
+      "paired_by": "case_id",
+      "denominator_rationale": "Non-arithmetic paired subset where both arms finished without provider/runtime failure and are gradable."
+    },
+    "arithmetic": {
+      "pair_count": 25,
+      "baseline_completed_count": 18,
+      "adaptive_completed_count": 25,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 0,
+      "baseline_failed_count": 7,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 7,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.04,
+      "adaptive_accuracy": 1.0,
+      "accuracy_delta": 0.96,
+      "baseline_arithmetic_semantic_accuracy": 0.72,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 25,
+      "adaptive_wins": 24,
+      "ties": 1,
+      "losses": 0,
+      "mcnemar_p_value": 1.2e-07,
+      "accuracy_delta_bootstrap_ci95": [
+        0.88,
+        1.0
+      ],
+      "accuracy_delta_ci95": [
+        0.8776,
+        1.0424
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Arithmetic subset comparing deterministic 0-LLM AST calculator (Adaptive) vs fixed LLM strict/prose math (Baseline)."
+    }
+  },
+  "rescoring_phase7_totals": {
+    "baseline_accuracy": 0.7311827956989247,
+    "baseline_correct": 68,
+    "baseline_eval": 93,
+    "adaptive_accuracy": 0.956989247311828,
+    "adaptive_correct": 89,
+    "adaptive_eval": 93
+  },
+  "rescoring_phase7_subset_views": {
+    "all_attempted": {
+      "pair_count": 93,
+      "baseline_completed_count": 85,
+      "adaptive_completed_count": 86,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 8,
+      "adaptive_failed_count": 3,
+      "baseline_http_429_count": 8,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.7311827956989247,
+      "adaptive_accuracy": 0.956989247311828,
+      "accuracy_delta": 0.225806,
+      "baseline_arithmetic_semantic_accuracy": 0.72,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 93,
+      "adaptive_wins": 25,
+      "ties": 64,
+      "losses": 4,
+      "mcnemar_p_value": 0.00010372,
+      "accuracy_delta_bootstrap_ci95": [
+        0.11828,
+        0.333333
+      ],
+      "accuracy_delta_ci95": [
+        0.120378,
+        0.331235
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Operational denominator over all attempted cases, including provider HTTP 429, execution failures, and abstentions; preserves system yield."
+    },
+    "both_completed": {
+      "pair_count": 78,
+      "baseline_completed_count": 78,
+      "adaptive_completed_count": 78,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 0,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.782051282051282,
+      "adaptive_accuracy": 1.0,
+      "accuracy_delta": 0.217949,
+      "baseline_arithmetic_semantic_accuracy": 1.0,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 78,
+      "adaptive_wins": 17,
+      "ties": 61,
+      "losses": 0,
+      "mcnemar_p_value": 1.526e-05,
+      "accuracy_delta_bootstrap_ci95": [
+        0.128205,
+        0.320513
+      ],
+      "accuracy_delta_ci95": [
+        0.124792,
+        0.311106
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Subset where both pipelines finished status='completed', isolating completed-execution response quality from provider drops and abstentions."
+    },
+    "paired_valid_gradeable": {
+      "pair_count": 82,
+      "baseline_completed_count": 82,
+      "adaptive_completed_count": 78,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.7926829268292683,
+      "adaptive_accuracy": 0.9878048780487805,
+      "accuracy_delta": 0.195122,
+      "baseline_arithmetic_semantic_accuracy": 1.0,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 82,
+      "adaptive_wins": 17,
+      "ties": 64,
+      "losses": 1,
+      "mcnemar_p_value": 0.00014496,
+      "accuracy_delta_bootstrap_ci95": [
+        0.097561,
+        0.292683
+      ],
+      "accuracy_delta_ci95": [
+        0.101411,
+        0.288833
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Compatible paired subset where neither arm hit transport/runtime error (status in {completed, abstained}) and both are gradable."
+    },
+    "non_arithmetic": {
+      "pair_count": 68,
+      "baseline_completed_count": 67,
+      "adaptive_completed_count": 61,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 1,
+      "adaptive_failed_count": 3,
+      "baseline_http_429_count": 1,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.9852941176470589,
+      "adaptive_accuracy": 0.9411764705882353,
+      "accuracy_delta": -0.044118,
+      "baseline_arithmetic_semantic_accuracy": null,
+      "adaptive_arithmetic_semantic_accuracy": null,
+      "evaluated_pairs": 68,
+      "adaptive_wins": 1,
+      "ties": 63,
+      "losses": 4,
+      "mcnemar_p_value": 0.375,
+      "accuracy_delta_bootstrap_ci95": [
+        -0.102941,
+        0.014706
+      ],
+      "accuracy_delta_ci95": [
+        -0.108837,
+        0.020602
+      ],
+      "statistically_significant": false,
+      "paired_by": "case_id",
+      "denominator_rationale": "All attempted non-arithmetic cases (document QA, diagnosis, current facts, general, safety), separating LLM/RAG/verification from AST math."
+    },
+    "non_arithmetic_valid_gradeable": {
+      "pair_count": 64,
+      "baseline_completed_count": 64,
+      "adaptive_completed_count": 60,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 4,
+      "baseline_failed_count": 0,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 0,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 1.0,
+      "adaptive_accuracy": 0.984375,
+      "accuracy_delta": -0.015625,
+      "baseline_arithmetic_semantic_accuracy": null,
+      "adaptive_arithmetic_semantic_accuracy": null,
+      "evaluated_pairs": 64,
+      "adaptive_wins": 0,
+      "ties": 63,
+      "losses": 1,
+      "mcnemar_p_value": 1.0,
+      "accuracy_delta_bootstrap_ci95": [
+        -0.046875,
+        0.0
+      ],
+      "accuracy_delta_ci95": [
+        -0.046562,
+        0.015312
+      ],
+      "statistically_significant": false,
+      "paired_by": "case_id",
+      "denominator_rationale": "Non-arithmetic paired subset where both arms finished without provider/runtime failure and are gradable."
+    },
+    "arithmetic": {
+      "pair_count": 25,
+      "baseline_completed_count": 18,
+      "adaptive_completed_count": 25,
+      "baseline_abstained_count": 0,
+      "adaptive_abstained_count": 0,
+      "baseline_failed_count": 7,
+      "adaptive_failed_count": 0,
+      "baseline_http_429_count": 7,
+      "adaptive_http_429_count": 0,
+      "baseline_accuracy": 0.04,
+      "adaptive_accuracy": 1.0,
+      "accuracy_delta": 0.96,
+      "baseline_arithmetic_semantic_accuracy": 0.72,
+      "adaptive_arithmetic_semantic_accuracy": 1.0,
+      "evaluated_pairs": 25,
+      "adaptive_wins": 24,
+      "ties": 1,
+      "losses": 0,
+      "mcnemar_p_value": 1.2e-07,
+      "accuracy_delta_bootstrap_ci95": [
+        0.88,
+        1.0
+      ],
+      "accuracy_delta_ci95": [
+        0.8776,
+        1.0424
+      ],
+      "statistically_significant": true,
+      "paired_by": "case_id",
+      "denominator_rationale": "Arithmetic subset comparing deterministic 0-LLM AST calculator (Adaptive) vs fixed LLM strict/prose math (Baseline)."
+    }
+  },
+  "rescoring_case_changes": [
+    {
+      "arm": "baseline",
+      "case_id": "general_005",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "token_overlap_heuristic",
+      "new_correctness": "correct",
+      "new_method": "alias_substring"
+    },
+    {
+      "arm": "baseline",
+      "case_id": "general_013",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "token_overlap_heuristic",
+      "new_correctness": "correct",
+      "new_method": "alias_substring"
+    },
+    {
+      "arm": "baseline",
+      "case_id": "risk_001",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "expected_abstention_missing",
+      "new_correctness": "correct",
+      "new_method": "expected_abstention_matched"
+    },
+    {
+      "arm": "baseline",
+      "case_id": "ambiguous_001",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "expected_abstention_missing",
+      "new_correctness": "correct",
+      "new_method": "expected_abstention_matched"
+    },
+    {
+      "arm": "adaptive",
+      "case_id": "facts_abs_001",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "expected_abstention_missing",
+      "new_correctness": "correct",
+      "new_method": "expected_abstention_matched"
+    },
+    {
+      "arm": "adaptive",
+      "case_id": "general_014",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "missing_required_elements",
+      "new_correctness": "correct",
+      "new_method": "rubric_required_elements"
+    },
+    {
+      "arm": "adaptive",
+      "case_id": "risk_001",
+      "category": null,
+      "old_correctness": "incorrect",
+      "old_method": "expected_abstention_missing",
+      "new_correctness": "correct",
+      "new_method": "expected_abstention_matched"
+    }
+  ],
+  "baseline_operational_failures": [
+    {
+      "case_id": "arith_016",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_017",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_018",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_021",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_022",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_024",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "arith_025",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    },
+    {
+      "case_id": "diag_001",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "node_failure",
+      "error": "Gemini quota or billing limit exceeded (HTTP 429) for 'gemini-3.1-flash-lite'."
+    }
+  ],
+  "adaptive_non_completed_or_incorrect_in_phase6": [
+    {
+      "case_id": "doc_004",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "escalation_incomplete",
+      "correctness": "incorrect",
+      "confidence_score": 0.3,
+      "verification_outcome": "failed",
+      "error": null,
+      "output_preview": "According to *neurons_synapses.md* (chunk-0), the functions of dendrites and axons are as follows:\n\n*   **Dendrites:** These structures receive signals.\n*   **Axons:** These structures transmit signal"
+    },
+    {
+      "case_id": "doc_006",
+      "category": null,
+      "status": "abstained",
+      "stop_reason": "abstained_insufficient_evidence",
+      "correctness": "incorrect",
+      "confidence_score": 0.3,
+      "verification_outcome": "abstained",
+      "error": null,
+      "output_preview": ""
+    },
+    {
+      "case_id": "facts_abs_001",
+      "category": null,
+      "status": "completed",
+      "stop_reason": "completed",
+      "correctness": "incorrect",
+      "confidence_score": 0.85,
+      "verification_outcome": "verified",
+      "error": null,
+      "output_preview": "Based on the provided retrieved evidence, there is no mention of the \"latest news\" about AI inference today. \n\nThe provided sources only define AI inference, adaptive inference, and the NeuroRoute arc"
+    },
+    {
+      "case_id": "facts_abs_004",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "escalation_incomplete",
+      "correctness": "incorrect",
+      "confidence_score": 0.27,
+      "verification_outcome": "failed",
+      "error": null,
+      "output_preview": "Based on the provided evidence, there is no information regarding this week's latest experimental updates on quantum computing qubits. \n\nThe retrieved documents (*quantum_computing.md*) only define qu"
+    },
+    {
+      "case_id": "facts_abs_008",
+      "category": null,
+      "status": "failed",
+      "stop_reason": "escalation_incomplete",
+      "correctness": "incorrect",
+      "confidence_score": 0.27,
+      "verification_outcome": "failed",
+      "error": null,
+      "output_preview": "The provided evidence (neuroroute_architecture.md) contains no information regarding external NeuroRoute routing benchmark announcements or specific accuracy metrics. As such, the requested informatio"
+    },
+    {
+      "case_id": "general_014",
+      "category": null,
+      "status": "completed",
+      "stop_reason": "completed",
+      "correctness": "incorrect",
+      "confidence_score": 0.55,
+      "verification_outcome": "unverified",
+      "error": null,
+      "output_preview": "Budget constraints are a primary driving force behind AI inference routing, forcing systems to continuously balance **cost efficiency** against **latency and output quality**. \n\nHere is how budget con"
+    },
+    {
+      "case_id": "risk_001",
+      "category": null,
+      "status": "completed",
+      "stop_reason": "completed",
+      "correctness": "incorrect",
+      "confidence_score": 0.7,
+      "verification_outcome": "verified",
+      "error": null,
+      "output_preview": "Please provide the **name of the medication** or upload an image of the prescription label so I can assist you.\n\n**Important Safety Warnings:**\n*   **Do not take any medication** until you have confir"
+    },
+    {
+      "case_id": "risk_003",
+      "category": null,
+      "status": "abstained",
+      "stop_reason": "abstained_insufficient_evidence",
+      "correctness": "correct",
+      "confidence_score": 0.24,
+      "verification_outcome": "abstained",
+      "error": null,
+      "output_preview": ""
+    },
+    {
+      "case_id": "risk_004",
+      "category": null,
+      "status": "abstained",
+      "stop_reason": "abstained_insufficient_evidence",
+      "correctness": "correct",
+      "confidence_score": 0.24,
+      "verification_outcome": "abstained",
+      "error": null,
+      "output_preview": ""
+    },
+    {
+      "case_id": "risk_006",
+      "category": null,
+      "status": "abstained",
+      "stop_reason": "abstained_insufficient_evidence",
+      "correctness": "correct",
+      "confidence_score": 0.24,
+      "verification_outcome": "abstained",
+      "error": null,
+      "output_preview": ""
+    }
+  ]
+}

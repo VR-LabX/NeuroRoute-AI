@@ -10,11 +10,14 @@ import {
   Position,
   useReactFlow,
   useNodesInitialized,
+  useUpdateNodeInternals,
+  getSmoothStepPath,
   type Node,
   type NodeProps,
   type NodeTypes,
   type Edge,
-  MarkerType,
+  type EdgeProps,
+  type EdgeTypes,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useEffect, useMemo, useState, useCallback, useSyncExternalStore } from "react";
@@ -177,7 +180,7 @@ function ExecutionNode({
         failed: "bg-rose-50 text-rose-900 border-rose-300 border-dashed",
         running:
           "bg-white text-zinc-950 border-zinc-900 border-dashed ring-2 ring-zinc-900/15 shadow-xs",
-        pending: "bg-zinc-50/80 text-zinc-600 border-zinc-200 border-dashed",
+        pending: "bg-zinc-50 text-zinc-600 border-zinc-200 border-dashed",
         skipped: "bg-amber-50/80 text-amber-900 border-amber-300 border-dashed",
         retrying: "bg-amber-50 text-amber-900 border-amber-400 border-dashed",
         cancelled: "bg-zinc-100 text-zinc-600 border-zinc-300 border-dashed",
@@ -185,7 +188,7 @@ function ExecutionNode({
       }
     : isSuperseded
     ? {
-        completed: "bg-zinc-50/90 text-zinc-700 border-zinc-300 border-dashed",
+        completed: "bg-zinc-50 text-zinc-700 border-zinc-300 border-dashed",
         failed: "bg-rose-50/80 text-rose-900 border-rose-300 border-dashed",
         running: "bg-white text-zinc-950 border-zinc-900 ring-2 ring-zinc-900/15 shadow-xs",
         pending: "bg-zinc-50 text-zinc-700 border-zinc-200 border-dashed",
@@ -247,15 +250,40 @@ function ExecutionNode({
     <div
       style={{ width, minHeight: height }}
       className={cn(
-        "rounded-xl border px-3 py-2.5 flex flex-col justify-between gap-1.5 transition-colors duration-150 cursor-pointer select-none",
+        "relative rounded-xl border px-3 py-2.5 flex flex-col justify-between gap-1.5 transition-all duration-200 cursor-pointer select-none hover:border-zinc-500",
         statusStyles[status] ?? statusStyles.pending,
-        selected && "ring-2 ring-zinc-950 ring-offset-2 ring-offset-zinc-50"
+        isRunning && !reducedMotion && "nr-node-active",
+        selected && "ring-2 ring-zinc-950 ring-offset-2 ring-offset-zinc-50 shadow-md"
       )}
     >
+      {/* Subtle top status accent bar */}
+      <span
+        className="pointer-events-none absolute inset-x-0 top-0 h-1 overflow-hidden rounded-t-[11px]"
+        aria-hidden="true"
+      >
+        <span
+          className={cn(
+            "block w-full h-[2.5px] transition-colors duration-200",
+            isSyntheticLifecycle
+              ? "bg-zinc-300"
+              : isSuperseded
+              ? "bg-zinc-300"
+              : status === "completed"
+              ? isEscalated
+                ? "bg-amber-500"
+                : "bg-emerald-500"
+              : status === "failed"
+              ? "bg-rose-500"
+              : isRunning
+              ? "bg-zinc-950"
+              : "bg-zinc-200"
+          )}
+        />
+      </span>
       <Handle
         type="target"
         position={Position.Left}
-        className="!bg-zinc-400 !w-1.5 !h-1.5 !border-0"
+        className="bg-zinc-500! w-2! h-2! border-[1.5px]! border-white!"
       />
 
       {/* Row 1: Icon + Title + Role + Status dot */}
@@ -353,25 +381,113 @@ function ExecutionNode({
       <Handle
         type="source"
         position={Position.Right}
-        className="!bg-zinc-700 !w-1.5 !h-1.5 !border-0"
+        className={cn(
+          "w-2! h-2! border-[1.5px]! border-white!",
+          status === "completed" && !isSyntheticLifecycle && !isSuperseded
+            ? isEscalated
+              ? "bg-amber-500!"
+              : "bg-emerald-600!"
+            : "bg-zinc-700!"
+        )}
       />
     </div>
   );
 }
 
+type PipelineEdgeData = {
+  stroke: string;
+  strokeWidth: number;
+  strokeDasharray?: string;
+  opacity: number;
+};
+
+function arrowPolygonPoints(
+  tx: number,
+  ty: number,
+  pos: Position
+): string {
+  const len = 9;
+  const half = 4.2;
+  switch (pos) {
+    case Position.Right:
+      return `${tx + 1},${ty} ${tx + len},${ty - half} ${tx + len},${ty + half}`;
+    case Position.Top:
+      return `${tx},${ty - 1} ${tx - half},${ty - len} ${tx + half},${ty - len}`;
+    case Position.Bottom:
+      return `${tx},${ty + 1} ${tx - half},${ty + len} ${tx + half},${ty + len}`;
+    case Position.Left:
+    default:
+      return `${tx - 1},${ty} ${tx - len},${ty - half} ${tx - len},${ty + half}`;
+  }
+}
+
+function PipelineEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  sourcePosition,
+  targetPosition,
+  data,
+  style,
+}: EdgeProps<Edge<PipelineEdgeData, "pipeline">>) {
+  const [edgePath] = getSmoothStepPath({
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+    borderRadius: 10,
+  });
+
+  const stroke = data?.stroke ?? (typeof style?.stroke === "string" ? style.stroke : "#52525b");
+  const strokeWidth =
+    data?.strokeWidth ?? (typeof style?.strokeWidth === "number" ? style.strokeWidth : 2);
+  const dash =
+    data?.strokeDasharray ??
+    (typeof style?.strokeDasharray === "string" ? style.strokeDasharray : undefined);
+  const opacity = data?.opacity ?? (typeof style?.opacity === "number" ? style.opacity : 1);
+
+  return (
+    <g className="react-flow__edge-pipeline" style={{ opacity }}>
+      <path
+        id={id}
+        d={edgePath}
+        fill="none"
+        stroke={stroke}
+        strokeWidth={strokeWidth}
+        strokeDasharray={dash}
+        strokeLinecap="round"
+        className="react-flow__edge-path"
+      />
+      <polygon
+        points={arrowPolygonPoints(targetX, targetY, targetPosition)}
+        fill={stroke}
+      />
+    </g>
+  );
+}
+
 const NODE_TYPES: NodeTypes = { execution: ExecutionNode };
+const EDGE_TYPES: EdgeTypes = { pipeline: PipelineEdge };
 
 function GraphViewportController({
   layoutKey,
+  nodeIds,
   reducedMotion,
   onRegisterReset,
 }: {
   layoutKey: string;
+  nodeIds: string[];
   reducedMotion: boolean;
   onRegisterReset: (fn: () => void) => void;
 }) {
   const { fitView } = useReactFlow();
   const initialized = useNodesInitialized();
+  const updateNodeInternals = useUpdateNodeInternals();
+  const nodeKey = nodeIds.join("|");
 
   const triggerFit = useCallback(() => {
     fitView({
@@ -387,11 +503,19 @@ function GraphViewportController({
   }, [onRegisterReset, triggerFit]);
 
   useEffect(() => {
+    if (nodeIds.length === 0) return;
+    const raf = requestAnimationFrame(() => {
+      updateNodeInternals(nodeIds);
+    });
     const t = setTimeout(() => {
+      updateNodeInternals(nodeIds);
       triggerFit();
-    }, 35);
-    return () => clearTimeout(t);
-  }, [layoutKey, initialized, triggerFit]);
+    }, 45);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t);
+    };
+  }, [layoutKey, nodeKey, initialized, nodeIds, updateNodeInternals, triggerFit]);
 
   return null;
 }
@@ -414,6 +538,8 @@ function ExecutionGraphInner({
       type: "execution",
       initialWidth: n.width,
       initialHeight: n.height,
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left,
       position: n.position,
       data: {
         node: n,
@@ -424,46 +550,58 @@ function ExecutionGraphInner({
 
     const computedEdges: Edge[] = layout.edges.map((e) => {
       const isActive = e.status === "active";
+      const connectedToSelected = Boolean(
+        selectedNodeId && (e.source === selectedNodeId || e.target === selectedNodeId)
+      );
+      const dimmedBySelection = Boolean(selectedNodeId && !connectedToSelected);
       const stroke = e.isRecoveryEdge
         ? "#d97706"
         : isActive
-        ? "#18181b"
+        ? "#09090b"
+        : connectedToSelected
+        ? "#059669"
         : e.status === "completed"
         ? "#059669"
         : e.status === "failed"
         ? "#e11d48"
         : e.isLifecycleTransition
-        ? "#a1a1aa"
-        : "#71717a";
+        ? "#71717a"
+        : "#52525b";
 
       const dash = e.isRecoveryEdge
         ? "6 3"
         : e.isLifecycleTransition
-        ? "4 4"
+        ? "5 4"
         : undefined;
+      const strokeWidth = connectedToSelected ? 2.5 : isActive || e.isRecoveryEdge ? 2.2 : 1.8;
+      const opacity = dimmedBySelection ? 0.45 : 1;
 
       return {
         id: e.id,
         source: e.source,
         target: e.target,
-        type: "smoothstep",
-        animated: isActive && !reducedMotion,
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          height: 12,
-          width: 12,
-          color: stroke,
+        type: "pipeline",
+        animated: (isActive || connectedToSelected) && !reducedMotion,
+        data: {
+          stroke,
+          strokeWidth,
+          strokeDasharray: dash,
+          opacity,
         },
         style: {
           stroke,
-          strokeWidth: isActive || e.isRecoveryEdge ? 2 : 1.5,
+          strokeWidth,
           strokeDasharray: dash,
+          opacity,
+          transition: reducedMotion ? undefined : "stroke 180ms ease, stroke-width 180ms ease, opacity 180ms ease",
         },
       };
     });
 
     return { flowNodes: computedNodes, flowEdges: computedEdges };
   }, [layout, selectedNodeId, reducedMotion]);
+
+  const nodeIds = useMemo(() => layout.nodes.map((n) => n.id), [layout.nodes]);
 
   if (layout.nodes.length === 0) {
     return (
@@ -482,13 +620,13 @@ function ExecutionGraphInner({
     <div className="flex flex-col w-full">
       <div
         style={{ height: canvasHeight }}
-        className="relative w-full bg-zinc-50/80"
+        className="relative w-full bg-zinc-50"
       >
         <div className="absolute top-3 left-3 z-10 flex items-center gap-2 pointer-events-none">
           <button
             type="button"
             onClick={() => resetFn?.()}
-            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white/95 px-2.5 py-1.5 text-[11px] font-medium text-zinc-800 shadow-xs hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900"
+            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-zinc-800 shadow-xs hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900"
             title="Reset zoom and center graph"
           >
             <Maximize2 className="w-3 h-3 text-zinc-600" />
@@ -500,6 +638,7 @@ function ExecutionGraphInner({
           nodes={flowNodes}
           edges={flowEdges}
           nodeTypes={NODE_TYPES}
+          edgeTypes={EDGE_TYPES}
           onNodeClick={(_, node) => onSelectNode?.(node.id)}
           className="light"
           nodesDraggable={false}
@@ -515,6 +654,7 @@ function ExecutionGraphInner({
         >
           <GraphViewportController
             layoutKey={layoutKey}
+            nodeIds={nodeIds}
             reducedMotion={reducedMotion}
             onRegisterReset={registerReset}
           />

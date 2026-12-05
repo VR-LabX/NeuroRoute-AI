@@ -37,6 +37,28 @@ async function extractApiError(res: Response, fallback: string): Promise<string>
   return text;
 }
 
+async function fetchWithWakeRetry(
+  url: string,
+  init?: RequestInit,
+  attempts = 3
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, init);
+      if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+        return res;
+      }
+      if (i === attempts - 1) return res;
+    } catch (err) {
+      lastErr = err;
+      if (i === attempts - 1) throw err;
+    }
+    await new Promise((r) => setTimeout(r, (i + 1) * 3500));
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Request failed");
+}
+
 export async function createRun(request: RunRequest): Promise<RunResponse> {
   const res = await fetch(`${API_BASE}/api/runs`, {
     method: "POST",
@@ -62,7 +84,7 @@ export async function previewPlan(request: RunRequest): Promise<PlanPreview> {
 }
 
 export async function listRuns(limit = 8): Promise<RunSummary[]> {
-  const res = await fetch(`${API_BASE}/api/runs?limit=${limit}`, { cache: "no-store" });
+  const res = await fetchWithWakeRetry(`${API_BASE}/api/runs?limit=${limit}`, { cache: "no-store" });
   if (!res.ok) return [];
   const data = await res.json();
   return data.runs ?? [];
@@ -95,7 +117,7 @@ export async function cancelRun(runId: string): Promise<{ run_id: string; status
 }
 
 export async function getLatestEvals(mode: "all" | "live" | "mock" = "all"): Promise<BenchmarkReportData> {
-  const res = await fetch(`${API_BASE}/api/evals/latest?mode=${encodeURIComponent(mode)}`, {
+  const res = await fetchWithWakeRetry(`${API_BASE}/api/evals/latest?mode=${encodeURIComponent(mode)}`, {
     cache: "no-store",
   });
   if (!res.ok) return { available: false };
@@ -136,14 +158,14 @@ export async function runEvals(options?: {
 }
 
 export async function getComponents(): Promise<ComponentInfo[]> {
-  const res = await fetch(`${API_BASE}/api/components`, { cache: "no-store" });
+  const res = await fetchWithWakeRetry(`${API_BASE}/api/components`, { cache: "no-store" });
   if (!res.ok) return [];
   const data = (await res.json()) as { components?: ComponentInfo[] };
   return data.components ?? [];
 }
 
 export async function getLatestPolicyEval(): Promise<PolicyEvalResponse> {
-  const res = await fetch(`${API_BASE}/api/optimizer/latest`, { cache: "no-store" });
+  const res = await fetchWithWakeRetry(`${API_BASE}/api/optimizer/latest`, { cache: "no-store" });
   if (!res.ok) return { available: false };
   return res.json();
 }
@@ -198,13 +220,13 @@ export function subscribeToEvents(
 }
 
 export async function healthCheck(): Promise<HealthResponse> {
-  const res = await fetch(`${API_BASE}/health`, { cache: "no-store" });
+  const res = await fetchWithWakeRetry(`${API_BASE}/health`, { cache: "no-store" });
   if (!res.ok) throw new Error(`Health check failed: ${res.status}`);
   return res.json();
 }
 
 export async function listDocuments(): Promise<DocumentListResponse> {
-  const res = await fetch(`${API_BASE}/api/documents`, { cache: "no-store" });
+  const res = await fetchWithWakeRetry(`${API_BASE}/api/documents`, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(await extractApiError(res, `Vector document store unavailable (${res.status})`));
   }

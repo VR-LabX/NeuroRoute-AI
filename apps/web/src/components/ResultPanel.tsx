@@ -93,23 +93,31 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
 
   return (
     <div className="space-y-4">
-      <div className="nr-fade-slide-in rounded-2xl border border-zinc-200 bg-white shadow-sm overflow-hidden divide-y divide-zinc-200">
+      <div className="nr-fade-slide-in nr-card-surface bg-white rounded-2xl border border-zinc-200 overflow-hidden divide-y divide-zinc-200">
         {/* 1. ANSWER */}
-        <section aria-labelledby="section-answer" className="p-6 space-y-3">
+        <section aria-labelledby="section-answer" className="p-5 sm:p-6 space-y-3.5 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2
-              id="section-answer"
-              className="text-xs font-bold text-zinc-500 uppercase tracking-wider"
-            >
-              1. Answer
-            </h2>
+            <div className="flex items-center gap-2.5">
+              <span
+                className="w-6 h-6 rounded-lg bg-zinc-950 text-white flex items-center justify-center shadow-2xs shrink-0"
+                aria-hidden="true"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              </span>
+              <h2
+                id="section-answer"
+                className="text-xs font-bold text-zinc-700 uppercase tracking-[0.08em]"
+              >
+                1. Answer
+              </h2>
+            </div>
             <div className="flex items-center gap-2">
               {answerText && (
                 <button
                   type="button"
                   onClick={handleCopy}
                   aria-label="Copy answer"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-950 transition-all active:scale-[0.98] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900"
                 >
                   {copied ? (
                     <>
@@ -138,7 +146,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
           {copyError && <p className="text-xs text-rose-600">{copyError}</p>}
 
           {answerText ? (
-            <div className="pt-1">
+            <div className="pt-0.5 pl-0 sm:pl-8">
               <MarkdownRenderer content={answerText} />
             </div>
           ) : (
@@ -152,7 +160,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
         </section>
 
         {/* 2. WHY THIS ROUTE? */}
-        <section aria-labelledby="section-why-route" className="p-5 sm:px-6 bg-zinc-50/50 space-y-2">
+        <section aria-labelledby="section-why-route" className="p-5 sm:px-6 bg-zinc-50 space-y-2">
           <div className="flex items-center gap-2">
             <GitBranch className="w-3.5 h-3.5 text-zinc-700" />
             <h3
@@ -229,11 +237,11 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
               {evidence.sources.map((src, i) => (
                 <div
                   key={`${src.sourceId}-${i}`}
-                  className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 space-y-1.5"
+                  className="rounded-xl border border-zinc-200 bg-zinc-50 hover:bg-white p-3.5 space-y-2 transition-colors"
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5 mb-1">
                         <span
                           className={cn(
                             "text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded border",
@@ -250,11 +258,16 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
                             ? "Not Grounded"
                             : "Retrieved · Unconfirmed"}
                         </span>
+                        {typeof src.similarityScore === "number" && (
+                          <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50/70 border border-emerald-200/80 px-1.5 py-0.5 rounded nr-tabular">
+                            sim {(src.similarityScore * 100).toFixed(0)}%
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs font-semibold text-zinc-950 truncate">
                         {src.title}
                       </div>
-                      <div className="text-[10px] font-mono text-zinc-500">
+                      <div className="text-[10px] font-mono text-zinc-500 mt-0.5">
                         ID: {src.sourceId}
                         {src.pageNumbers && src.pageNumbers.length > 0
                           ? ` • p. ${src.pageNumbers.join(", ")}`
@@ -274,7 +287,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
                         target="_blank"
                         rel="noopener noreferrer"
                         aria-label={`Open source ${src.title}`}
-                        className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-800 hover:bg-zinc-100 shrink-0"
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-800 hover:bg-zinc-100 shrink-0 transition-colors"
                       >
                         <span>Source</span>
                         <ExternalLink className="w-3 h-3" />
@@ -293,7 +306,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
         </section>
 
         {/* 4. VERIFICATION */}
-        <section aria-labelledby="section-verification" className="p-5 sm:px-6 bg-zinc-50/50 space-y-2.5">
+        <section aria-labelledby="section-verification" className="p-5 sm:px-6 bg-zinc-50 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <VerificationIcon tone={verification.tone} />
@@ -356,7 +369,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3">
               <div className="text-[10px] font-semibold uppercase text-zinc-500">
-                Measured Latency
+                Latency
               </div>
               <div className="font-mono font-bold text-sm text-zinc-950 mt-0.5">
                 {perf.latencyDisplay}
@@ -422,7 +435,7 @@ export default function ResultPanel({ run, receipt, events }: ResultPanelProps) 
         </button>
 
         {showAdvanced && (
-          <div className="border-t border-zinc-200 p-5 space-y-5 bg-zinc-50/40">
+          <div className="border-t border-zinc-200 p-5 space-y-5 bg-zinc-50">
             {/* Classification, Components, Rejected Alternatives, Budget */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
               <div className="rounded-xl border border-zinc-200 bg-white p-4 space-y-2">

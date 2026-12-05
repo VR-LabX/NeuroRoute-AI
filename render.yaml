@@ -2,12 +2,9 @@ services:
   - type: web
     name: neuroroute-api
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /ready
-    disk:
-      name: neuroroute-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: APP_ENV
         value: production
@@ -16,9 +13,19 @@ services:
       - key: ALLOW_MOCK_IN_PRODUCTION
         value: "false"
       - key: NEUROROUTE_DATA_DIR
-        value: /var/data
+        value: /tmp/neuroroute_data
       - key: NEUROROUTE_EVAL_DIR
-        value: /var/data/evals
+        value: /tmp/neuroroute_data/evals
+      - key: VECTOR_DB_BACKEND
+        value: chromadb
+      - key: VECTOR_DB_DIR
+        value: /tmp/neuroroute_data/chroma_db
+      - key: EMBEDDING_PROVIDER
+        value: onnx
+      - key: EMBEDDING_MODEL_NAME
+        value: all-MiniLM-L6-v2
+      - key: EMBEDDING_DEVICE
+        value: cpu
       - key: RATE_LIMIT_PER_MINUTE
         value: "60"
       - key: MAX_REQUEST_BYTES
@@ -36,4 +43,20 @@ services:
       - key: USE_LIVE_HF
         value: "false"
       - key: HF_TOKEN
+        sync: false
+
+  - type: web
+    name: neuroroute-web
+    runtime: node
+    plan: free
+    rootDir: apps/web
+    buildCommand: npm ci && npm run build
+    startCommand: npx next start -H 0.0.0.0 -p $PORT
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384
+      - key: NEXT_PUBLIC_API_BASE
         sync: false

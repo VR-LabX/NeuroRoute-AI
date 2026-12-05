@@ -145,12 +145,12 @@ export default function BenchmarkPage() {
               <BarChartIcon className="w-8 h-8 text-zinc-900" />
             </div>
             <h2 className="text-2xl font-bold text-zinc-950 mb-2">
-              Fixed Baseline vs. NeuroRoute Adaptive
+              Benchmark: Fixed Baseline vs. Adaptive Execution
             </h2>
             <p className="text-zinc-600 mb-6 text-sm">
-              Execute both pipelines on the exact same benchmark dataset (arithmetic, document Q&A,
-              current facts, general reasoning, high-risk, controlled recovery, and multimodal) and
-              compare measured accuracy, evidence support, latency, and cost.
+              Evaluate both pipelines on identical benchmark cases across arithmetic, document Q&amp;A,
+              current facts, general reasoning, technical diagnosis, and multimodal inputs to compare
+              accuracy, evidence support, latency, and estimated cost.
             </p>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <button
@@ -158,14 +158,14 @@ export default function BenchmarkPage() {
                 disabled={loading}
                 className="flex-1 py-3.5 px-4 rounded-xl text-sm font-semibold transition-all bg-zinc-950 text-white hover:bg-zinc-800 shadow-xs disabled:bg-zinc-300 disabled:text-zinc-500"
               >
-                {loading ? "Running Benchmark…" : "Run Offline Benchmark"}
+                {loading ? "Running Benchmark…" : "Run Offline Benchmark (Mock)"}
               </button>
               <button
                 onClick={() => runBenchmark({ mode: "live", smoke: true })}
                 disabled={loading}
                 className="flex-1 py-3.5 px-4 rounded-xl text-sm font-semibold transition-all border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
               >
-                {loading ? "Running…" : "Run Live Smoke (6 cases)"}
+                {loading ? "Running…" : "Run Live Smoke Test (6 cases)"}
               </button>
             </div>
             {error && <p className="mt-4 text-sm text-rose-600">{error}</p>}
@@ -215,14 +215,14 @@ export default function BenchmarkPage() {
               disabled={loading}
               className="px-3.5 py-2 rounded-lg text-xs font-medium transition-all bg-zinc-950 text-white hover:bg-zinc-800 disabled:opacity-50"
             >
-              {loading ? "Running…" : "Re-run Offline"}
+              {loading ? "Running…" : "Re-run Offline (Mock)"}
             </button>
             <button
               onClick={() => runBenchmark({ mode: "live", smoke: true })}
               disabled={loading}
               className="px-3.5 py-2 rounded-lg text-xs font-medium transition-all border border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
             >
-              {loading ? "Running…" : "Run Live Smoke"}
+              {loading ? "Running…" : "Run Live Smoke (6 cases)"}
             </button>
           </div>
         </div>
@@ -251,7 +251,8 @@ export default function BenchmarkPage() {
                     : "bg-zinc-100 text-zinc-700 border-zinc-300"
                 }`}
               >
-                {summary.liveCases} live · {summary.mockCases} mock/local
+                {summary.liveCases} live · {summary.deterministicCases} deterministic ·{" "}
+                {summary.mockCases} mock
               </span>
               <span
                 className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${
@@ -266,7 +267,7 @@ export default function BenchmarkPage() {
                   ? "Live Run Partial / Interrupted"
                   : report.live_comparison_status === "failed_provider_unavailable"
                   ? "Live Provider Failed"
-                  : "Live Comparison Pending (Offline/Mock Only)"}
+                  : "Offline / Mock Only (Live Not Run)"}
               </span>
               <span
                 className={`px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${
@@ -284,6 +285,27 @@ export default function BenchmarkPage() {
             </div>
           </div>
           <p className="text-sm text-zinc-800 leading-relaxed">{summary.plainLanguageSummary}</p>
+          {(report.is_incomplete_run || report.case_reconciliation?.reconciles === false) && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 space-y-1">
+              <div className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                <span>
+                  {report.case_reconciliation?.reconciles === false
+                    ? "Incomplete or Unreconciled Benchmark Report"
+                    : "Incomplete Benchmark Run"}
+                </span>
+              </div>
+              {report.incomplete_run_warning && <p>{report.incomplete_run_warning}</p>}
+              {Array.isArray(report.case_reconciliation?.diagnostics) &&
+                report.case_reconciliation.diagnostics.length > 0 && (
+                  <ul className="list-disc pl-5 font-mono text-[11px] space-y-0.5">
+                    {report.case_reconciliation.diagnostics.slice(0, 5).map((diag, idx) => (
+                      <li key={idx}>{diag}</li>
+                    ))}
+                  </ul>
+                )}
+            </div>
+          )}
           {summary.sampleSizeWarning && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-900 flex items-start gap-2">
               <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
@@ -322,7 +344,7 @@ export default function BenchmarkPage() {
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
           <ComparisonCard
             title="Accuracy"
-            tooltip="Share of benchmark cases passing deterministic answer checks on identical tasks."
+            tooltip="Share of benchmark cases passing evaluation checks on identical tasks."
             baseline={b.accuracy}
             adaptive={a.accuracy}
             delta={c.accuracy_delta ?? nullableDelta(a.accuracy, b.accuracy)}
@@ -342,7 +364,7 @@ export default function BenchmarkPage() {
           />
           <ComparisonCard
             title="Mean Cost"
-            tooltip="Average cost per request in USD (estimated for mock runs, metered only when live provider pricing is reported)."
+            tooltip="Average estimated or simulated cost per request in USD; actual provider billing is not verified."
             baseline={b.mean_cost_usd}
             adaptive={a.mean_cost_usd}
             delta={c.cost_delta_usd ?? nullableDelta(a.mean_cost_usd, b.mean_cost_usd)}
@@ -352,7 +374,7 @@ export default function BenchmarkPage() {
           />
           <ComparisonCard
             title="Failure Rate"
-            tooltip="Percentage of requests that failed or timed out without returning a valid answer."
+            tooltip="Share of attempted cases that terminated with an execution error (excludes timeouts and abstentions; see Timeout Rate and Abstention Rate below)."
             baseline={b.failure_rate}
             adaptive={a.failure_rate}
             delta={nullableDelta(a.failure_rate, b.failure_rate)}
@@ -362,7 +384,7 @@ export default function BenchmarkPage() {
           />
           <ComparisonCard
             title="Model Calls"
-            tooltip="Average number of LLM calls per request; 0-LLM deterministic tool routes reduce this average."
+            tooltip="Average LLM calls per case; deterministic tools run without LLM calls."
             baseline={b.mean_model_calls}
             adaptive={a.mean_model_calls}
             delta={c.model_calls_delta ?? nullableDelta(a.mean_model_calls, b.mean_model_calls)}
@@ -410,7 +432,7 @@ export default function BenchmarkPage() {
               <span>Budget Violations</span>
               <InfoTooltip
                 label="Budget Violations"
-                description="Runs that hit max_cost_usd or max_escalations_reached boundaries."
+                description="Runs that overspent a budget ceiling or stopped at budget_exhausted; bounded max_escalations_reached stops are tracked separately."
               />
             </p>
             <p className="font-mono text-zinc-900 mt-0.5">
@@ -442,9 +464,9 @@ export default function BenchmarkPage() {
                 zeroCostFallback: false,
               },
               {
-                title: "Deterministic Tools Subset (0 LLM)",
+                title: "Deterministic Tools Subset (0 LLM calls)",
                 bucket: a.deterministic_summary,
-                costNote: "zero LLM cost",
+                costNote: "no LLM calls",
                 zeroCostFallback: true,
               },
               {
@@ -484,11 +506,24 @@ export default function BenchmarkPage() {
           </div>
         )}
 
-        {/* Visual Trade-off Bars */}
-        <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-4 shadow-2xs">
-          <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-            Baseline vs. Adaptive Visual Comparison
-          </h3>
+        {/* Visual Trade-off Bars, Paired Outcome Bar & Category Chart */}
+        <div className="nr-card-surface bg-white rounded-2xl border border-zinc-200 p-5 sm:p-6 space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold text-zinc-600 uppercase tracking-[0.08em]">
+              Baseline vs. Adaptive Visual Comparison
+            </h3>
+            <div className="flex items-center gap-3 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 text-zinc-600">
+                <span className="w-2.5 h-2.5 rounded-xs bg-zinc-400" />
+                Controlled Baseline
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-zinc-950 font-medium">
+                <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600" />
+                NeuroRoute Adaptive
+              </span>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <ComparisonBar
               label="Task Accuracy"
@@ -520,18 +555,116 @@ export default function BenchmarkPage() {
               unit="m$"
             />
           </div>
+
+          {/* Paired Outcomes Stacked Bar + Category Accuracy Visual Bars */}
+          {(summary.wins + summary.ties + summary.losses > 0 ||
+            Object.keys(categoryBreakdown).length > 0) && (
+            <div className="pt-5 border-t border-zinc-200/80 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {summary.wins + summary.ties + summary.losses > 0 && (
+                <div className="lg:col-span-5 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-zinc-900">Paired Win / Tie / Loss Split</span>
+                    <span className="font-mono text-[11px] text-zinc-500 nr-tabular">
+                      n = {summary.wins + summary.ties + summary.losses} pairs
+                    </span>
+                  </div>
+                  <div
+                    className="h-3.5 w-full rounded-full bg-zinc-100 overflow-hidden flex border border-zinc-200/80"
+                    role="img"
+                    aria-label={`Paired outcomes: ${summary.wins} adaptive wins, ${summary.ties} ties, ${summary.losses} losses`}
+                  >
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-500 motion-reduce:transition-none"
+                      style={{
+                        width: `${(summary.wins / Math.max(1, summary.wins + summary.ties + summary.losses)) * 100}%`,
+                      }}
+                    />
+                    <div
+                      className="h-full bg-zinc-300 transition-all duration-500 motion-reduce:transition-none"
+                      style={{
+                        width: `${(summary.ties / Math.max(1, summary.wins + summary.ties + summary.losses)) * 100}%`,
+                      }}
+                    />
+                    <div
+                      className="h-full bg-rose-500 transition-all duration-500 motion-reduce:transition-none"
+                      style={{
+                        width: `${(summary.losses / Math.max(1, summary.wins + summary.ties + summary.losses)) * 100}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono nr-tabular">
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700 font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-emerald-600" />
+                      {summary.wins} Adaptive wins
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-zinc-600">
+                      <span className="w-2 h-2 rounded-full bg-zinc-400" />
+                      {summary.ties} Ties
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-rose-700 font-semibold">
+                      <span className="w-2 h-2 rounded-full bg-rose-500" />
+                      {summary.losses} Baseline wins
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {Object.keys(categoryBreakdown).length > 0 && (
+                <div className={`${summary.wins + summary.ties + summary.losses > 0 ? "lg:col-span-7" : "lg:col-span-12"} space-y-2.5`}>
+                  <div className="text-xs font-semibold text-zinc-900">
+                    Accuracy by Benchmark Category
+                  </div>
+                  <div className="space-y-2">
+                    {Object.entries(categoryBreakdown).map(([cat, stats]) => {
+                      const bPct = typeof stats.baseline_accuracy === "number" ? stats.baseline_accuracy * 100 : 0;
+                      const aPct = typeof stats.adaptive_accuracy === "number" ? stats.adaptive_accuracy * 100 : 0;
+                      return (
+                        <div key={cat} className="grid grid-cols-12 items-center gap-2 text-[11px]">
+                          <div className="col-span-4 sm:col-span-3 truncate font-medium text-zinc-700 capitalize">
+                            {cat.replace(/_/g, " ")}{" "}
+                            <span className="font-mono text-[10px] text-zinc-400">({stats.count})</span>
+                          </div>
+                          <div className="col-span-5 sm:col-span-6 space-y-1">
+                            <div className="h-1.5 rounded-full bg-zinc-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-zinc-400 transition-all duration-500 motion-reduce:transition-none"
+                                style={{ width: `${bPct}%` }}
+                              />
+                            </div>
+                            <div className="h-1.5 rounded-full bg-zinc-100 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-emerald-600 transition-all duration-500 motion-reduce:transition-none"
+                                style={{ width: `${aPct}%` }}
+                              />
+                            </div>
+                          </div>
+                          <div className="col-span-3 text-right font-mono text-[10px] nr-tabular text-zinc-700">
+                            <span className="text-zinc-500">{stats.baseline_accuracy != null ? `${bPct.toFixed(0)}%` : "N/A"}</span>
+                            {" / "}
+                            <span className="font-semibold text-emerald-700">
+                              {stats.adaptive_accuracy != null ? `${aPct.toFixed(0)}%` : "N/A"}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Detailed Tables */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <PipelineTable
             title="Baseline (Fixed Pipeline)"
-            subtitle="Stronger model only, no routing or verification"
+            subtitle="Fixed stronger model without routing, tools, or verification"
             data={b}
           />
           <PipelineTable
             title="Adaptive (NeuroRoute)"
-            subtitle="Dynamic routing, retrieval, multimodal, and verification"
+            subtitle="Adaptive routing with retrieval, tools, and verification when supported"
             data={a}
           />
         </div>
@@ -681,12 +814,12 @@ export default function BenchmarkPage() {
           </p>
         </div>
 
-        {/* Self-Optimization & Held-Out Policy Promotion */}
+        {/* Routing Policy Evaluation & Promotion Gates */}
         <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-4 shadow-2xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h3 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
-                Self-Optimization & Held-Out Policy Gates
+                Routing Policy Evaluation &amp; Promotion Gates
               </h3>
               <p className="text-xs text-zinc-600 mt-0.5">
                 Active policy:{" "}
@@ -856,17 +989,23 @@ function ComparisonBar({
             {typeof baselineVal === "number" ? `${baselineVal.toFixed(1)}${unit}` : "N/A"}
           </span>
         </div>
-        <div className="h-2 bg-zinc-200 rounded-full overflow-hidden">
-          <div className="h-full bg-zinc-400" style={{ width: `${bPct}%` }} />
+        <div className="h-2 bg-zinc-100 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-zinc-400 rounded-full transition-all duration-500 motion-reduce:transition-none"
+            style={{ width: `${bPct}%` }}
+          />
         </div>
         <div className="flex items-center justify-between text-zinc-950 font-medium">
           <span>NeuroRoute</span>
-          <span className="font-mono">
+          <span className="font-mono nr-tabular">
             {typeof adaptiveVal === "number" ? `${adaptiveVal.toFixed(1)}${unit}` : "N/A"}
           </span>
         </div>
-        <div className="h-2 bg-zinc-200 rounded-full overflow-hidden">
-          <div className="h-full bg-zinc-950" style={{ width: `${aPct}%` }} />
+        <div className="h-2 bg-zinc-100 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-emerald-600 rounded-full transition-all duration-500 motion-reduce:transition-none"
+            style={{ width: `${aPct}%` }}
+          />
         </div>
       </div>
     </div>
@@ -894,12 +1033,6 @@ function ComparisonCard({
 }) {
   const isBetter =
     typeof delta === "number" ? (lowerIsBetter ? delta <= 0 : delta >= 0) : true;
-  const deltaColor =
-    typeof delta !== "number"
-      ? "text-zinc-500"
-      : isBetter
-      ? "text-emerald-700"
-      : "text-rose-700";
 
   const fmt = (v: number | null | undefined) => {
     if (typeof v !== "number") return "N/A";
@@ -916,21 +1049,33 @@ function ComparisonCard({
   };
 
   return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-2xs">
-      <div className="flex items-center justify-between mb-2">
+    <div className="nr-card-surface bg-white rounded-2xl border border-zinc-200 p-4 transition-all hover:border-zinc-300">
+      <div className="flex items-center justify-between mb-2.5">
         <div className="flex items-center gap-1.5">
-          <h4 className="text-xs font-bold text-zinc-500 uppercase tracking-wider">{title}</h4>
+          <h4 className="text-[11px] font-bold text-zinc-600 uppercase tracking-[0.06em]">
+            {title}
+          </h4>
           {tooltip && <InfoTooltip label={title} description={tooltip} />}
         </div>
         {icon}
       </div>
-      <div className="flex items-baseline gap-2">
-        <span className="text-2xl font-bold text-zinc-950">{fmt(adaptive)}</span>
-        <span className={`text-xs font-bold ${deltaColor}`}>
+      <div className="flex items-baseline gap-2 nr-tabular">
+        <span className="text-2xl font-bold text-zinc-950 tracking-tight">{fmt(adaptive)}</span>
+        <span
+          className={`text-[11px] font-mono font-bold px-1.5 py-0.5 rounded-md ${
+            typeof delta !== "number"
+              ? "text-zinc-500 bg-zinc-100"
+              : isBetter
+              ? "text-emerald-700 bg-emerald-50 border border-emerald-200/80"
+              : "text-rose-700 bg-rose-50 border border-rose-200/80"
+          }`}
+        >
           {typeof delta === "number" ? `${delta >= 0 ? "+" : ""}${fmt(delta)}` : "—"}
         </span>
       </div>
-      <div className="mt-1 text-[11px] text-zinc-500">baseline: {fmt(baseline)}</div>
+      <div className="mt-1.5 text-[11px] font-mono text-zinc-500 nr-tabular">
+        baseline: {fmt(baseline)}
+      </div>
     </div>
   );
 }
@@ -1014,6 +1159,10 @@ function PipelineTable({
           <tr>
             <td className="text-zinc-600 py-1.5">Escalation Rate</td>
             <td className="text-zinc-950 font-mono text-right">{fmtPct(data.escalation_rate)}</td>
+          </tr>
+          <tr>
+            <td className="text-zinc-600 py-1.5">Timeout Rate</td>
+            <td className="text-zinc-950 font-mono text-right">{fmtPct(data.timeout_rate)}</td>
           </tr>
           <tr>
             <td className="text-zinc-600 py-1.5">Abstention Rate</td>

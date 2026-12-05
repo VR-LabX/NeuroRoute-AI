@@ -13,11 +13,76 @@
 body {
   background-color: var(--background);
   color: var(--foreground);
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+  text-rendering: optimizeLegibility;
+}
+
+.nr-tabular {
+  font-variant-numeric: tabular-nums;
 }
 
 .bg-grid-pattern {
   background-color: transparent;
+}
+
+/* Solid opaque console elevation & subtle hairline styling (blocks background bleed-through) */
+@layer components {
+  .nr-console-surface {
+    background-color: #ffffff;
+    box-shadow:
+      0 1px 2px rgba(9, 9, 11, 0.05),
+      0 20px 50px -24px rgba(9, 9, 11, 0.16),
+      inset 0 1px 0 #ffffff;
+  }
+
+  .nr-card-surface {
+    background-color: #ffffff;
+    box-shadow: 0 1px 2px rgba(9, 9, 11, 0.04), 0 8px 24px -16px rgba(9, 9, 11, 0.08);
+  }
+}
+
+/* Subtle active nodehalo & shimmer keyframes */
+@keyframes nrFadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes nrNodeGlow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.18), 0 4px 12px -4px rgba(9, 9, 11, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.08), 0 6px 16px -4px rgba(9, 9, 11, 0.16);
+  }
+}
+
+@keyframes nrShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.nr-fade-slide-in {
+  animation: nrFadeSlideIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.nr-node-active {
+  animation: nrNodeGlow 1.9s ease-in-out infinite;
+}
+
+.nr-shimmer {
+  background: linear-gradient(90deg, #f4f4f5 25%, #e4e4e7 50%, #f4f4f5 75%);
+  background-size: 200% 100%;
+  animation: nrShimmer 1.6s ease-in-out infinite;
 }
 
 /* Custom neutral scrollbar */
@@ -39,10 +104,37 @@ body {
   background: #a1a1aa;
 }
 
-/* React Flow controls override for light surface (even under OS dark mode) */
+/* React Flow controls & edge visibility overrides for light surface */
 .react-flow {
   color-scheme: light !important;
   --xy-background-color-default: #fafafa !important;
+}
+
+.react-flow .react-flow__edges {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: visible !important;
+  z-index: 5 !important;
+  pointer-events: none;
+}
+
+.react-flow .react-flow__edges svg {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  overflow: visible !important;
+  pointer-events: none;
+}
+
+.react-flow .react-flow__nodes {
+  z-index: 4 !important;
+}
+
+.react-flow .react-flow__edge-path {
+  fill: none !important;
 }
 
 .react-flow__controls {

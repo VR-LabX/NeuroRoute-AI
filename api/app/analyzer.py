@@ -225,13 +225,39 @@ class RequestAnalyzer:
         signals = len(_COMPLEXITY_SIGNAL_RE.findall(query))
         q_marks = query.count("?")
         multi_clause = q_marks >= 2 or ";" in query or "\n" in query.strip()
+        structural_reasoning = bool(
+            re.search(
+                r"\b(if\b.{5,}\bthen\b|given\s+that|assuming|what\s+happens\s+when|"
+                r"how\s+does.{3,}(?:affect|impact|cause)|explain\s+why\b|root\s+cause|"
+                r"step\s*\d+|(?:^|\n)\s*\d+\.)",
+                query,
+                re.IGNORECASE,
+            )
+        )
+        multi_part_conj = bool(
+            re.search(
+                r"\b(and\s+(?:explain|compare|verify|identify|recommend|determine)|as\s+well\s+as)\b",
+                query,
+                re.IGNORECASE,
+            )
+        )
         if task_type in ("technical_diagnosis", "document_qa", "current_facts") or len(files) > 0:
-            if len(query) > 220 or len(files) > 3 or (signals >= 2 and len(query) >= 70):
+            if (
+                len(query) > 220
+                or len(files) > 3
+                or (signals >= 2 and len(query) >= 70)
+                or (structural_reasoning and (signals >= 1 or multi_part_conj))
+            ):
                 return "high"
             return "moderate"
-        if len(query) > 200 or (signals >= 2 and len(query) >= 60) or (multi_clause and len(query) >= 45):
+        if (
+            len(query) > 200
+            or (signals >= 2 and len(query) >= 60)
+            or (multi_clause and len(query) >= 45)
+            or (structural_reasoning and multi_part_conj)
+        ):
             return "high"
-        if signals >= 1 and len(query) >= 55:
+        if (signals >= 1 and len(query) >= 55) or structural_reasoning or multi_part_conj:
             return "moderate"
         return "low"
 

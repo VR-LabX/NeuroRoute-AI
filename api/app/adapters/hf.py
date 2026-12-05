@@ -23,9 +23,20 @@ from api.app.adapters.base import (
     ModelAdapter,
     redact_secret,
     registry as _registry,
-    resolve_configured_token_rate,
 )
+from api.app.adapters.pricing import compute_live_call_cost
 from packages.shared_schemas.schemas import NodeResult
+
+
+def _unavailable_usage() -> Dict[str, Any]:
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+        "usage_basis": "unavailable",
+    }
 
 
 def _is_url(value: Optional[str]) -> bool:
@@ -164,7 +175,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=int((time.monotonic() - start) * 1000),
@@ -182,7 +193,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model="unconfigured",
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=int((time.monotonic() - start) * 1000),
@@ -216,7 +227,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=duration_ms,
@@ -236,7 +247,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=duration_ms,
@@ -258,7 +269,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=duration_ms,
@@ -281,7 +292,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=duration_ms,
@@ -312,7 +323,7 @@ class HuggingFaceAdapter(ModelAdapter):
                 provider="huggingface",
                 model=model_id,
                 tier=self.tier,
-                usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+                usage=_unavailable_usage(),
                 cost_usd=None,
                 cost_basis="unavailable",
                 duration_ms=duration_ms,
@@ -325,30 +336,69 @@ class HuggingFaceAdapter(ModelAdapter):
                 },
             )
 
-        raw_usage = data.get("usage") or {}
+        raw_usage = data.get("usage")
+        cached_tokens = 0
+        reasoning_tokens = 0
+        if isinstance(raw_usage, dict) and (
+            raw_usage.get("prompt_tokens") is not None
+            or raw_usage.get("completion_tokens") is not None
+        ):
+            prompt_tokens = int(raw_usage.get("prompt_tokens") or 0)
+            completion_tokens = int(raw_usage.get("completion_tokens") or 0)
+            pt_details = raw_usage.get("prompt_tokens_details") or {}
+            ct_details = raw_usage.get("completion_tokens_details") or {}
+            if isinstance(pt_details, dict):
+                cached_tokens = int(pt_details.get("cached_tokens") or raw_usage.get("cached_tokens") or 0)
+            else:
+                cached_tokens = int(raw_usage.get("cached_tokens") or 0)
+            if isinstance(ct_details, dict):
+                reasoning_tokens = int(ct_details.get("reasoning_tokens") or 0)
+            total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+            usage_metered = True
+        else:
+            prompt_tokens = len(prompt.split())
+            completion_tokens = len(text.split())
+            total_tokens = prompt_tokens + completion_tokens
+            usage_metered = False
+
         usage = {
-            "prompt_tokens": int(raw_usage.get("prompt_tokens") or len(prompt.split())),
-            "completion_tokens": int(raw_usage.get("completion_tokens") or len(text.split())),
-            "usage_basis": "provider_reported" if raw_usage else "estimated",
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "total_tokens": total_tokens,
+            "usage_basis": "provider_reported" if usage_metered else "estimated",
         }
         duration_ms = int((time.monotonic() - start) * 1000)
 
-        rate = _configured_rate_per_1m(self.tier)
-        cost_usd: Optional[float] = None
-        cost_basis = "unavailable"
+        reported_model = data.get("model") or model_id
+        pricing_info = compute_live_call_cost(
+            provider="huggingface",
+            tier=self.tier,
+            requested_model=model_id,
+            reported_model=data.get("model"),
+            usage_metered=usage_metered,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
+        cost_usd: Optional[float] = pricing_info["cost_usd"]
+        cost_basis = pricing_info["cost_basis"]
         meta: Dict[str, Any] = {
             "role": "solver",
             "configured": True,
-            "model": data.get("model") or model_id,
-            "usage_metered": bool(raw_usage),
+            "model": reported_model,
+            "usage_metered": usage_metered,
+            "pricing_source": pricing_info["pricing_source"],
+            "pricing_reference": pricing_info["pricing_reference"],
+            "cost_calculation_method": pricing_info["cost_calculation_method"],
+            "actual_billed_cost_usd": pricing_info["actual_billed_cost_usd"],
+            "actual_billing_verified": pricing_info["actual_billing_verified"],
+            **({"cost_breakdown": pricing_info["cost_breakdown"]} if pricing_info["cost_breakdown"] else {}),
             "context_sources_count": len(request.get("sources") or []),
             "research_coverage": request.get("research_coverage"),
         }
-        if raw_usage and rate is not None:
-            total_tokens = usage["prompt_tokens"] + usage["completion_tokens"]
-            cost_usd = round((total_tokens / 1_000_000.0) * rate, 6)
-            cost_basis = "estimated"
-            meta["pricing_source"] = "configured_env_rate"
         if request.get("passages"):
             meta["passages"] = request["passages"]
         if request.get("sources"):
@@ -434,7 +484,10 @@ class HuggingFaceAdapter(ModelAdapter):
         has_evidence_scope = bool(
             passages
             or mm_ctx
-            or research_cov == "empty"
+            or (
+                research_cov == "empty"
+                and task_type in ("document_qa", "technical_diagnosis", "current_facts")
+            )
             or task_type in ("document_qa", "technical_diagnosis", "current_facts")
         )
         sys_msg = (

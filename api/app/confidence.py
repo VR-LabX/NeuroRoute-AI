@@ -33,6 +33,9 @@ class ConfidenceChecker:
         validation_passed: bool,
         sources: Optional[List[Dict[str, Any]]] = None,
         verification_results: Optional[List[Any]] = None,
+        *,
+        evidence_required: Optional[bool] = None,
+        risk: str = "low",
     ) -> Dict[str, Any]:
         """Compute confidence level and score from observable evidence."""
         evidence: List[str] = []
@@ -99,6 +102,9 @@ class ConfidenceChecker:
         any_unsupported_grounding = False
         has_failed_check = False
         grounding_passed = False
+        factual_support_passed = False
+        factual_support_status = "not_applicable"
+        relevance_passed = False
         source_support_passed = False
         arithmetic_check_status = "not_applicable"
         consistency_status = "single_output"
@@ -137,10 +143,15 @@ class ConfidenceChecker:
                     any_unsupported_grounding = True
                 if c_name == "document_grounding" and c_status == "passed" and c_passed:
                     grounding_passed = True
+                if c_name == "factual_support":
+                    factual_support_status = str(c_status)
+                    if c_status == "passed" and c_passed:
+                        factual_support_passed = True
                 if c_name == "source_support" and c_status == "passed" and c_passed:
                     source_support_passed = True
                 if c_name == "evidence_relevance" and c_status == "passed" and c_passed:
-                    grounding_passed = True
+                    # Retrieval relevance alone must never stand in for factual claim grounding.
+                    relevance_passed = True
                 if c_name == "arithmetic":
                     arithmetic_check_status = "passed" if (c_passed and c_status == "passed") else "failed"
                 if c_name == "consistency":
@@ -153,18 +164,22 @@ class ConfidenceChecker:
                         if "consistent across" in str(reason_txt):
                             consistency_status = "consistent"
 
-        # Source support boosts confidence ONLY when valid sources exist AND source checks did not fail
+        # Source support boosts confidence ONLY when valid sources exist AND claims are grounded/supported
         valid_sources = [
             s
             for s in (sources or [])
             if isinstance(s, dict) and s.get("source_id") and s.get("title")
         ]
-        # When parallel retrieval includes an empty secondary branch alongside grounded
-        # passages and validated sources, do not let the empty branch override grounding.
+        # Parallel retrieval may include an empty secondary branch alongside grounded primary passages
         has_unsupported_grounding = any_unsupported_grounding and not (
-            grounding_passed and source_support_passed and bool(valid_sources)
+            (grounding_passed or factual_support_passed) and source_support_passed and bool(valid_sources)
         )
-        if valid_sources and not has_failed_check:
+        if (
+            valid_sources
+            and not has_failed_check
+            and not has_unsupported_grounding
+            and factual_support_status not in ("insufficient_evidence", "unsupported", "failed")
+        ):
             score = min(0.95, score + 0.25)
             evidence.append(f"{len(valid_sources)} source(s) with provenance")
 
@@ -215,16 +230,32 @@ class ConfidenceChecker:
         if has_failed_check:
             score = min(score, 0.45)
 
-        if has_unsupported_grounding and task_type in ("document_qa", "current_facts", "technical_diagnosis"):
-            score = min(score, 0.45)
-            evidence.append("evidence grounding unsupported (no retrieved passages)")
-
         clarification_requested = any(
             r.get("status") == "completed"
             and isinstance(r.get("output"), dict)
             and r.get("output", {}).get("clarification_requested") is True
             for r in results.values()
         )
+        evidence_needy = bool(evidence_required) or task_type in (
+            "document_qa",
+            "current_facts",
+            "technical_diagnosis",
+        )
+        if has_unsupported_grounding and evidence_needy:
+            score = min(score, 0.45)
+            evidence.append("evidence grounding unsupported (no retrieved passages)")
+
+        unverified_high_risk = (
+            str(risk).lower() == "high"
+            and task_type != "arithmetic"
+            and not verifier_passed
+            and not valid_sources
+            and not clarification_requested
+        )
+        if unverified_high_risk:
+            score = min(score, 0.48)
+            evidence.append("high-risk request lacks retrieved sources and completed independent verifier")
+
         if clarification_requested and effective_validation_passed and not any_failed:
             score = max(score, self.thresholds["medium"])
             evidence.append("clarification requested cleanly instead of guessing")
@@ -240,20 +271,20 @@ class ConfidenceChecker:
         else:
             level = "insufficient"
 
-        evidence_needy = task_type in ("document_qa", "current_facts", "technical_diagnosis")
         passes_threshold = (
             level in ("high", "medium")
             and not has_failed_check
             and not any_provider_error
             and not any_empty_model
+            and not unverified_high_risk
             and not (evidence_needy and has_unsupported_grounding)
         )
 
         # Separated observable dimensions (distinct from calibrated probability)
         if evidence_needy:
-            if valid_sources and grounding_passed and source_support_passed:
+            if valid_sources and (grounding_passed or factual_support_passed) and source_support_passed:
                 evidence_quality = "strong"
-            elif valid_sources:
+            elif valid_sources or relevance_passed:
                 evidence_quality = "partial"
             else:
                 evidence_quality = "unsupported"

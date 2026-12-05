@@ -15,5 +15,6 @@ apps/web/.env.local
 tests
 evals/reports/*.json
 evals/reports/*.md
+!evals/reports/phase6_controlled_live_v2_20261205/
 evals/policies/*.json
 .DS_Store

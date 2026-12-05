@@ -1,0 +1,11 @@
+fastapi>=0.111.0
+uvicorn>=0.29.0
+pydantic>=2.5.0
+python-multipart>=0.0.7
+pypdf>=4.0.0
+chromadb>=1.0.0
+onnxruntime>=1.18.0
+tokenizers>=0.19.0
+tqdm>=4.66.0
+httpx>=0.25.0
+SQLAlchemy>=2.0.0

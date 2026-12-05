@@ -599,28 +599,61 @@ async def replay_and_prove(run_id: str) -> Dict[str, Any]:
 
 
 @router.get("/api/evals/latest", response_model=Dict[str, Any])
-async def get_latest_eval(mode: str = "all") -> Dict[str, Any]:
+async def get_latest_eval(mode: str = "all", comparison_type: str = "all") -> Dict[str, Any]:
     """Return the latest persisted benchmark report ('all', 'live', or 'mock')."""
     import glob
     import os
     from api.app.optimizer import DEFAULT_REPORTS_DIR
 
     norm_mode = (mode or "all").strip().lower()
-    if norm_mode == "live":
-        files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "live_eval_*.json")))
-    elif norm_mode == "mock":
-        files = sorted(glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")))
+    norm_cmp = (comparison_type or "all").strip().lower()
+    if norm_cmp == "controlled":
+        live_globs = [os.path.join(DEFAULT_REPORTS_DIR, "live_controlled_eval_*.json")]
+        mock_globs = [os.path.join(DEFAULT_REPORTS_DIR, "controlled_eval_*.json")]
     else:
-        combined = glob.glob(os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")) + glob.glob(
-            os.path.join(DEFAULT_REPORTS_DIR, "live_eval_*.json")
-        )
-        # Sort by embedded YYYYMMDD_HHMMSS suffix so mock and live share chronological order
-        files = sorted(
-            combined,
-            key=lambda p: os.path.basename(p).replace("live_eval_", "").replace("eval_", ""),
-        )
+        live_globs = [os.path.join(DEFAULT_REPORTS_DIR, "live_eval_*.json")]
+        mock_globs = [os.path.join(DEFAULT_REPORTS_DIR, "eval_*.json")]
+        if norm_cmp == "all":
+            live_globs.append(os.path.join(DEFAULT_REPORTS_DIR, "live_controlled_eval_*.json"))
+            mock_globs.append(os.path.join(DEFAULT_REPORTS_DIR, "controlled_eval_*.json"))
+
+    if norm_mode == "live":
+        candidates = [p for g in live_globs for p in glob.glob(g)]
+    elif norm_mode == "mock":
+        candidates = [p for g in mock_globs for p in glob.glob(g)]
+    else:
+        candidates = [p for g in (*live_globs, *mock_globs) for p in glob.glob(g)]
+
+    def _sort_key(path: str) -> str:
+        name = os.path.basename(path)
+        for pfx in ("live_controlled_eval_", "controlled_eval_", "live_eval_", "eval_"):
+            name = name.replace(pfx, "")
+        return name
+
+    files = sorted(candidates, key=_sort_key)
     if not files:
-        return {"available": False, "requested_mode": norm_mode}
+        # Fallback to bundled repository reports when NEUROROUTE_EVAL_DIR uses ephemeral storage
+        bundled_dirs = [
+            os.path.join("evals", "reports"),
+            os.path.join("evals", "reports", "phase6_controlled_live_v2_20261205"),
+        ]
+        fallback_candidates: List[str] = []
+        for bdir in bundled_dirs:
+            if norm_cmp == "controlled":
+                b_live = [os.path.join(bdir, "live_controlled_eval_*.json")]
+                b_mock = [os.path.join(bdir, "controlled_eval_*.json")]
+            else:
+                b_live = [os.path.join(bdir, "live_eval_*.json")]
+                b_mock = [os.path.join(bdir, "eval_*.json")]
+                if norm_cmp == "all":
+                    b_live.append(os.path.join(bdir, "live_controlled_eval_*.json"))
+                    b_mock.append(os.path.join(bdir, "controlled_eval_*.json"))
+            b_globs = b_live if norm_mode == "live" else (b_mock if norm_mode == "mock" else (*b_live, *b_mock))
+            for g in b_globs:
+                fallback_candidates.extend(glob.glob(g))
+        files = sorted(fallback_candidates, key=_sort_key)
+    if not files:
+        return {"available": False, "requested_mode": norm_mode, "comparison_type": norm_cmp}
     latest_path = files[-1]
     with open(latest_path, "r", encoding="utf-8") as f:
         data = json.load(f)
@@ -629,13 +662,23 @@ async def get_latest_eval(mode: str = "all") -> Dict[str, Any]:
         "report_id": data.get("report_id"),
         "benchmark_mode": data.get(
             "benchmark_mode",
-            "live" if os.path.basename(latest_path).startswith("live_eval_") else "mock",
+            "live" if os.path.basename(latest_path).startswith("live_") else "mock",
         ),
+        "comparison_mode": data.get("comparison_mode", "end_to_end"),
+        "comparison_type": data.get("comparison_type", "end_to_end_system"),
+        "comparison_label": data.get("comparison_label"),
+        "is_isolated_routing_measurement": data.get("is_isolated_routing_measurement", False),
         "dataset_version": data.get("dataset_version"),
         "dataset_case_count": data.get("dataset_case_count", data.get("baseline", {}).get("total_cases", 0)),
-        "attempted_cases": data.get("attempted_cases", data.get("baseline", {}).get("total_cases", 0)),
-        "completed_cases": data.get("completed_cases", data.get("baseline", {}).get("total_cases", 0)),
+        "selected_cases": data.get("selected_cases", data.get("baseline", {}).get("total_cases", 0)),
+        "attempted_cases": data.get("attempted_cases", data.get("baseline", {}).get("attempted_cases", data.get("baseline", {}).get("total_cases", 0))),
+        "completed_cases": data.get("completed_cases", data.get("adaptive", {}).get("completed_count", data.get("baseline", {}).get("total_cases", 0))),
+        "skipped_cases": data.get("skipped_cases", 0),
         "stopped_reason": data.get("stopped_reason", "completed"),
+        "is_incomplete_run": data.get("is_incomplete_run", False),
+        "incomplete_run_warning": data.get("incomplete_run_warning"),
+        "model_ids": data.get("model_ids"),
+        "case_reconciliation": data.get("case_reconciliation"),
         "dataset_reconciliation": data.get("dataset_reconciliation"),
         "seed": data.get("seed", 42),
         "baseline_version": data.get("baseline_version", "fixed-stronger-v1"),
@@ -652,6 +695,8 @@ async def get_latest_eval(mode: str = "all") -> Dict[str, Any]:
         "category_breakdown": data.get("category_breakdown", {}),
         "adaptive_worse_cases": data.get("adaptive_worse_cases", []),
         "comparison": data.get("comparison", {}),
+        **({"end_to_end_comparison": data["end_to_end_comparison"]} if "end_to_end_comparison" in data else {}),
+        **({"controlled_routing_comparison": data["controlled_routing_comparison"]} if "controlled_routing_comparison" in data else {}),
         "evaluation_methodology": data.get("evaluation_methodology"),
         "cases": data.get("case_comparisons", []),
         "json_path": latest_path,
@@ -661,23 +706,30 @@ async def get_latest_eval(mode: str = "all") -> Dict[str, Any]:
 @router.post("/api/evals/run", response_model=Dict[str, Any], dependencies=[Depends(_enforce_rate_limit)])
 async def run_evals(
     mode: str = "auto",
+    comparison_mode: str = "end_to_end",
     smoke: bool = False,
     max_cases: int | None = None,
     max_cost_usd: float | None = None,
     skip_preflight: bool = False,
 ) -> Dict[str, Any]:
-    """Run the benchmark suite: baseline vs adaptive on identical cases."""
+    """Run the benchmark suite: baseline/controlled vs adaptive on identical cases."""
     norm_mode = (mode or "auto").strip().lower()
     if norm_mode not in ("auto", "mock", "live"):
         raise HTTPException(
             status_code=400,
             detail="Unsupported benchmark mode. Expected 'auto', 'mock', or 'live'.",
         )
+    norm_cmp = (comparison_mode or "end_to_end").strip().lower()
+    if norm_cmp not in ("end_to_end", "controlled", "both"):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported comparison_mode. Expected 'end_to_end', 'controlled', or 'both'.",
+        )
     try:
         from api.app.evals.baseline import LiveBenchmarkConfigurationError
         from api.app.evals.runner import BenchmarkRunner
 
-        runner = BenchmarkRunner(mode=norm_mode)  # type: ignore[arg-type]
+        runner = BenchmarkRunner(mode=norm_mode, comparison_mode=norm_cmp)  # type: ignore[arg-type]
         result = await runner.run_dataset(
             smoke=smoke,
             max_cases=max_cases,

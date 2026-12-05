@@ -22,8 +22,8 @@ from api.app.retrieval.embeddings import (
     EmbeddingDimensionMismatchError,
     EmbeddingProvider,
     RetrievalError,
-    SentenceTransformerEmbeddingProvider,
     VectorStoreUnavailableError,
+    get_default_embedding_provider,
 )
 
 INGESTION_VERSION = "vector-v1"
@@ -158,7 +158,7 @@ class VectorDocumentStore:
         self.embedding_provider: EmbeddingProvider = (
             embedding_provider
             if embedding_provider is not None
-            else SentenceTransformerEmbeddingProvider(
+            else get_default_embedding_provider(
                 model_name=cfg.embedding_model_name,
                 device=cfg.embedding_device,
             )

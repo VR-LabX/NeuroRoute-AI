@@ -868,9 +868,15 @@ export function buildBenchmarkComparisonSummary(
   const ties = Number(c.ties ?? 0);
   const losses = Number(c.losses ?? 0);
 
-  const ci = Array.isArray(c.accuracy_delta_ci95) && c.accuracy_delta_ci95.length === 2
-    ? c.accuracy_delta_ci95.map(Number)
-    : null;
+  const bootCi =
+    Array.isArray(c.accuracy_delta_bootstrap_ci95) && c.accuracy_delta_bootstrap_ci95.length === 2
+      ? c.accuracy_delta_bootstrap_ci95.map(Number)
+      : null;
+  const studentCi =
+    Array.isArray(c.accuracy_delta_ci95) && c.accuracy_delta_ci95.length === 2
+      ? c.accuracy_delta_ci95.map(Number)
+      : null;
+  const ci = bootCi ?? studentCi;
   const ci95Display = ci
     ? `[${(ci[0] * 100).toFixed(1)}%, ${(ci[1] * 100).toFixed(1)}%]`
     : null;

@@ -97,10 +97,14 @@ class EnhancedAnalyzer:
         return {spec.component_id: spec for spec in adapter_registry.specs()}
 
     def _component_cost(self, component_id: str) -> float:
+        if component_id == "calculator":
+            return 0.0
         spec = adapter_registry.get_spec(component_id)
         if spec is not None and spec.estimated_cost_usd is not None:
             return float(spec.estimated_cost_usd)
-        return float(COST_ESTIMATES.get(component_id, 0.0))
+        if component_id in COST_ESTIMATES:
+            return float(COST_ESTIMATES[component_id])
+        return 0.005 if "model" in str(component_id).lower() else 0.002
 
     def _component_latency(self, component_id: str) -> int:
         spec = adapter_registry.get_spec(component_id)

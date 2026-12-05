@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 from api.app.adapters.base import registry as adapter_registry
 from api.app.analyzer import extract_arithmetic_expression, is_evidence_required
 from api.app.retrieval.evidence_gate import rewrite_retrieval_query
+from api.app.verification import is_honest_disclosure
 from packages.shared_schemas.schemas import AgentRole, Node, Plan, RecoveryFeedback
 
 
@@ -247,6 +248,49 @@ class EscalationController:
                 "stop_reason": "budget_exhausted",
             }
 
+        # 3b. Valid epistemic abstention when live search is unavailable and
+        # the completed model response already disclosed the evidence gap cleanly.
+        constraints_lower = [str(c).lower() for c in (deps.get("constraints_applied") or [])]
+        analysis_meta = deps.get("analysis", {}) if isinstance(deps.get("analysis"), dict) else {}
+        live_unavailable = (
+            task_type == "current_facts"
+            and (
+                any("live_web_search" in c for c in constraints_lower)
+                or bool(analysis_meta.get("freshness_needed"))
+            )
+        )
+        completed_texts = [
+            str((results.get(n.node_id) or {}).get("output", {}).get("text") or "").strip()
+            for n in plan.nodes
+            if n.component_type == "model"
+            and results.get(n.node_id, {}).get("status") == "completed"
+            and isinstance(results.get(n.node_id, {}).get("output"), dict)
+            and results.get(n.node_id, {}).get("output", {}).get("text")
+        ]
+        if (
+            live_unavailable
+            and not any_failed
+            and not verif_failed
+            and completed_texts
+            and is_honest_disclosure(completed_texts[-1])
+        ):
+            rejected_actions.append(
+                {
+                    "action": "escalate",
+                    "reason": "live external search unavailable and model already provided an honest epistemic disclosure",
+                }
+            )
+            return {
+                "action": "abstain",
+                "trigger": "epistemic_unavailable",
+                "selected_action": "abstain_epistemic_unavailable",
+                "rejected_actions": rejected_actions,
+                "reason": "required live external evidence is unavailable; returning honest epistemic abstention without extra escalation",
+                "additional_nodes": [],
+                "superseded_node_ids": [],
+                "stop_reason": "abstained_insufficient_evidence",
+            }
+
         # 4. Max escalation rounds check
         if self.escalation_count >= self.max_retries:
             rejected_actions.append(
@@ -263,7 +307,11 @@ class EscalationController:
                 "reason": "maximum escalation attempts reached",
                 "additional_nodes": [],
                 "superseded_node_ids": [],
-                "stop_reason": "max_escalations_reached",
+                "stop_reason": (
+                    "escalation_incomplete"
+                    if (any_failed or (verif_failed and self.escalation_count > 0))
+                    else "max_escalations_reached"
+                ),
             }
 
         # 5. Deterministic arithmetic failures never fall back to an LLM
@@ -677,7 +725,12 @@ class EscalationController:
                         }
                     )
 
-            if not retrieval_already_blocked and not already_verifier and "add_verifier" not in self.attempted_strategies:
+            if (
+                not verif_failed
+                and not retrieval_already_blocked
+                and not already_verifier
+                and "add_verifier" not in self.attempted_strategies
+            ):
                 if not include_verifier:
                     rejected_actions.append(
                         {
@@ -708,6 +761,13 @@ class EscalationController:
                         "superseded_node_ids": [],
                         "stop_reason": "escalation_verification",
                     }
+            elif verif_failed and not already_verifier:
+                rejected_actions.append(
+                    {
+                        "action": "add_verifier",
+                        "reason": "independent verifier cannot repair an already-failed verification check without regenerated evidence",
+                    }
+                )
             elif already_verifier:
                 rejected_actions.append(
                     {
@@ -729,7 +789,7 @@ class EscalationController:
             "superseded_node_ids": [],
             "stop_reason": (
                 "escalation_incomplete"
-                if (verif_failed and self.escalation_count > 0)
+                if ((any_failed or verif_failed) and self.escalation_count > 0)
                 else "abstained_insufficient_evidence"
             ),
         }

@@ -214,9 +214,11 @@ async def test_mocked_live_smoke_run_separates_reports_tracks_tokens_and_fixes_b
     assert a["live_case_count"] >= 4
     assert b["total_tokens"] > 0
     assert a["total_tokens"] > 0
-    # Missing token pricing env vars must keep live LLM costs honestly unavailable (None)
-    assert b["mean_cost_usd"] is None
-    assert b["cost_basis_distribution"].get("unavailable", 0) == 6
+    # Documented catalog pricing computes calculated estimates (never claimed as actual billing)
+    assert b["mean_cost_usd"] is not None
+    assert b["actual_billing_verified"] is False
+    assert b["cost_basis_distribution"].get("estimated", 0) == 6
+    assert "provider_reported_tokens_x_documented_rate" in b["cost_calculation_methods"]
 
     # Audit verification: inline-file doc_qa gets baseline evidence support, while corpus doc_qa stays unsupported
     inline_doc_case = next(
@@ -273,11 +275,15 @@ async def test_live_rate_limit_retries_cost_cap_and_checkpoint_resume(tmp_path):
                 validate_live_preflight=False,
             )
             assert part["stopped_reason"] == "benchmark_cost_limit_reached"
-            assert part["attempted_cases"] == 3
+            assert part["selected_cases"] == 3
+            assert part["attempted_cases"] == 1
             assert part["completed_cases"] == 1
+            assert part["skipped_cases"] == 2
             assert part["live_comparison_status"] == "partial_or_interrupted"
             # Verify HTTP 429 triggered baseline retry on m1
             assert part["cases"][0]["baseline"]["retries"] == 1
+            assert part["cases"][1]["adaptive"]["status"] == "skipped"
+            assert part["cases"][1]["adaptive"]["attempted"] is False
 
             calls_after_part = state["calls"]
             # Resume remaining 2 cases with higher budget -> skips m1 cleanly

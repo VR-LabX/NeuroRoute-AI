@@ -19,7 +19,12 @@ from packages.shared_schemas.schemas import (
 )
 from api.app.adapters.base import AdapterResult, registry as adapter_registry
 from api.app.analyzer import is_evidence_required
-from api.app.budget import BudgetController
+from api.app.budget import (
+    BudgetController,
+    BudgetReservation,
+    DEFAULT_UNKNOWN_MODEL_COST_USD,
+    DEFAULT_UNKNOWN_TOOL_COST_USD,
+)
 from api.app.confidence import ConfidenceChecker
 from api.app.config import redact_secrets, sanitize_trace_data
 from api.app.escalation import EscalationController
@@ -148,6 +153,7 @@ class BoundedExecutor:
         self._escalation_history: List[Dict[str, Any]] = []
         self._superseded_model_ids: set[str] = set()
 
+        self._budget_exhausted = False
         deps = plan.dependencies or {}
         max_cost = deps.get("max_cost_usd")
         max_calls = deps.get("max_model_calls") or plan.max_model_calls or 5
@@ -157,7 +163,28 @@ class BoundedExecutor:
             max_model_calls=int(max_calls),
             max_tokens=int(max_tokens) if max_tokens is not None else None,
             timeout_ms=plan.timeout_ms,
+            strict_cost_budget=(max_cost is not None),
         )
+
+    def _estimate_node_cost(self, node: Node) -> tuple[float, bool]:
+        """Return (estimated_cost_usd, is_priced) with conservative non-zero fallback."""
+        if node.component == "calculator":
+            return 0.0, True
+        spec = adapter_registry.get_spec(node.component)
+        if spec is not None and spec.estimated_cost_usd is not None:
+            return max(0.0, float(spec.estimated_cost_usd)), True
+        if node.component in COST_ESTIMATES:
+            return max(0.0, float(COST_ESTIMATES[node.component])), True
+        if node.component_type == "model":
+            return DEFAULT_UNKNOWN_MODEL_COST_USD, False
+        return DEFAULT_UNKNOWN_TOOL_COST_USD, False
+
+    @staticmethod
+    def _estimate_node_tokens(node: Node) -> int:
+        if node.component_type != "model":
+            return 0
+        prompt = str((node.input or {}).get("prompt") or "")
+        return max(1, len(prompt.split()))
 
     def cancel(self) -> None:
         """Request cooperative cancellation of in-flight execution."""
@@ -395,9 +422,15 @@ class BoundedExecutor:
     # -- node execution ---------------------------------------------------
 
     async def _run_node(
-        self, node: Node, prior_results: Dict[str, NodeResult]
+        self,
+        node: Node,
+        prior_results: Dict[str, NodeResult],
+        *,
+        initial_reservation: Optional[BudgetReservation] = None,
     ) -> NodeResult:
         if self._cancelled:
+            if initial_reservation is not None:
+                await self.budget.release_reservation(initial_reservation.reservation_id)
             cancelled = NodeResult(
                 node_id=node.node_id,
                 status="cancelled",
@@ -407,23 +440,38 @@ class BoundedExecutor:
             self._safe_save_node_result(cancelled)
             return cancelled
 
+        cand_cost, cand_priced = self._estimate_node_cost(node)
+        cand_tokens = self._estimate_node_tokens(node)
         elapsed_ms = int((time.monotonic() - self._started) * 1000)
-        violation = self.budget.check_before_node(node.component_type, elapsed_ms)
-        if violation is not None:
-            failed = NodeResult(
+
+        current_reservation = initial_reservation
+        if current_reservation is None:
+            current_reservation, violation = await self.budget.reserve(
                 node_id=node.node_id,
-                status="skipped",
-                error=f"Budget limit: {violation}",
-                duration_ms=0,
+                component_type=node.component_type,
+                component=node.component,
+                elapsed_ms=elapsed_ms,
+                next_node_cost_usd=cand_cost,
+                next_node_tokens=cand_tokens,
+                next_is_priced=cand_priced,
+                attempt=1,
             )
-            await self._emit(
-                EventType.NODE_FAILED,
-                "skipped",
-                node.node_id,
-                {"reason": violation},
-            )
-            self._safe_save_node_result(failed)
-            return failed
+            if violation is not None:
+                self._budget_exhausted = True
+                failed = NodeResult(
+                    node_id=node.node_id,
+                    status="skipped",
+                    error=f"Budget limit: {violation}",
+                    duration_ms=0,
+                )
+                await self._emit(
+                    EventType.NODE_FAILED,
+                    "skipped",
+                    node.node_id,
+                    {"reason": violation},
+                )
+                self._safe_save_node_result(failed)
+                return failed
 
         await self._emit(
             EventType.NODE_STARTED,
@@ -441,6 +489,9 @@ class BoundedExecutor:
         last_error: Optional[str] = None
         for attempt in range(node.max_retries + 1):
             if self._cancelled:
+                if current_reservation is not None:
+                    await self.budget.release_reservation(current_reservation.reservation_id)
+                    current_reservation = None
                 cancelled = NodeResult(
                     node_id=node.node_id,
                     status="cancelled",
@@ -452,8 +503,18 @@ class BoundedExecutor:
 
             elapsed_ms = int((time.monotonic() - self._started) * 1000)
             if attempt > 0:
-                retry_violation = self.budget.check_before_node(node.component_type, elapsed_ms)
+                current_reservation, retry_violation = await self.budget.reserve(
+                    node_id=node.node_id,
+                    component_type=node.component_type,
+                    component=node.component,
+                    elapsed_ms=elapsed_ms,
+                    next_node_cost_usd=cand_cost,
+                    next_node_tokens=cand_tokens,
+                    next_is_priced=cand_priced,
+                    attempt=attempt + 1,
+                )
                 if retry_violation is not None:
+                    self._budget_exhausted = True
                     budget_fail = NodeResult(
                         node_id=node.node_id,
                         status="failed",
@@ -471,13 +532,28 @@ class BoundedExecutor:
 
             remaining_global_s = max(0.05, (self.plan.timeout_ms - elapsed_ms) / 1000.0)
             attempt_timeout_s = min(node.timeout_ms / 1000.0, remaining_global_s)
+            reservation_id = (
+                current_reservation.reservation_id if current_reservation is not None else None
+            )
+            current_reservation = None
+            dispatched = False
+            committed = False
+            attempt_started = time.monotonic()
 
             try:
+                dispatched = True
                 result = await asyncio.wait_for(
                     self._execute_once(node, prior_results),
                     timeout=attempt_timeout_s,
                 )
-                self.budget.record(node.component_type, result)
+                await self.budget.commit_reservation(
+                    reservation_id,
+                    node.component_type,
+                    result,
+                    component=node.component,
+                    attempt=attempt + 1,
+                )
+                committed = True
                 if result.status == "failed":
                     last_error = result.error or "component execution failed"
                     is_retryable = (
@@ -542,6 +618,22 @@ class BoundedExecutor:
                 self._safe_save_node_result(result)
                 return result
             except asyncio.CancelledError:
+                attempt_ms = int((time.monotonic() - attempt_started) * 1000)
+                if not committed:
+                    if dispatched and reservation_id:
+                        await self.budget.commit_failure_or_timeout(
+                            reservation_id,
+                            node_id=node.node_id,
+                            component_type=node.component_type,
+                            component=node.component,
+                            attempt=attempt + 1,
+                            error="Run cancelled",
+                            duration_ms=attempt_ms,
+                            status="cancelled",
+                        )
+                    elif reservation_id:
+                        await self.budget.release_reservation(reservation_id)
+                    committed = True
                 cancelled = NodeResult(
                     node_id=node.node_id,
                     status="cancelled",
@@ -551,7 +643,21 @@ class BoundedExecutor:
                 self._safe_save_node_result(cancelled)
                 return cancelled
             except asyncio.TimeoutError:
+                attempt_ms = int((time.monotonic() - attempt_started) * 1000)
                 last_error = f"node timed out after {node.timeout_ms}ms"
+                if not committed:
+                    await self.budget.commit_failure_or_timeout(
+                        reservation_id,
+                        node_id=node.node_id,
+                        component_type=node.component_type,
+                        component=node.component,
+                        attempt=attempt + 1,
+                        error=last_error,
+                        duration_ms=attempt_ms,
+                        status="failed",
+                        is_timeout=True,
+                    )
+                    committed = True
                 will_retry = attempt < node.max_retries
                 backoff_s = min(0.25, 0.03 * (2**attempt)) if will_retry else 0.0
                 rem_s = max(0.0, (self.plan.timeout_ms - int((time.monotonic() - self._started) * 1000)) / 1000.0)
@@ -571,7 +677,21 @@ class BoundedExecutor:
                 if sleep_s > 0:
                     await asyncio.sleep(sleep_s)
             except Exception as exc:  # noqa: BLE001 — boundary
+                attempt_ms = int((time.monotonic() - attempt_started) * 1000)
                 last_error = str(exc)
+                if not committed:
+                    await self.budget.commit_failure_or_timeout(
+                        reservation_id,
+                        node_id=node.node_id,
+                        component_type=node.component_type,
+                        component=node.component,
+                        attempt=attempt + 1,
+                        error=last_error,
+                        duration_ms=attempt_ms,
+                        status="failed",
+                        is_timeout=False,
+                    )
+                    committed = True
                 will_retry = attempt < node.max_retries
                 backoff_s = min(0.25, 0.03 * (2**attempt)) if will_retry else 0.0
                 rem_s = max(0.0, (self.plan.timeout_ms - int((time.monotonic() - self._started) * 1000)) / 1000.0)
@@ -590,6 +710,9 @@ class BoundedExecutor:
                 )
                 if sleep_s > 0:
                     await asyncio.sleep(sleep_s)
+            finally:
+                if not committed and reservation_id:
+                    await self.budget.release_reservation(reservation_id)
 
         failed = NodeResult(
             node_id=node.node_id,
@@ -656,6 +779,7 @@ class BoundedExecutor:
 
         ready: List[str] = [nid for nid, deg in in_degree.items() if deg == 0]
         running: Dict[str, asyncio.Task] = {}
+        running_reservations: Dict[str, str] = {}
 
         async def _cascade_skip(failed_nid: str, cause_status: str) -> None:
             nonlocal ready
@@ -693,6 +817,9 @@ class BoundedExecutor:
                     task.cancel()
                 if running:
                     await asyncio.gather(*running.values(), return_exceptions=True)
+                for rid in list(running_reservations.values()):
+                    await self.budget.release_reservation(rid)
+                running_reservations.clear()
                 for nid in list(ready) + list(running.keys()) + [n.node_id for n in nodes]:
                     if nid not in results:
                         results[nid] = NodeResult(
@@ -712,6 +839,9 @@ class BoundedExecutor:
                     task.cancel()
                 if running:
                     await asyncio.gather(*running.values(), return_exceptions=True)
+                for rid in list(running_reservations.values()):
+                    await self.budget.release_reservation(rid)
+                running_reservations.clear()
                 for nid in list(ready) + list(running.keys()) + [n.node_id for n in nodes]:
                     if nid not in results:
                         results[nid] = NodeResult(
@@ -722,34 +852,26 @@ class BoundedExecutor:
                         self._safe_save_node_result(results[nid])
                 break
 
-            def _est_cost(comp_id: str) -> float:
-                spec = adapter_registry.get_spec(comp_id)
-                if spec is not None and spec.estimated_cost_usd is not None:
-                    return float(spec.estimated_cost_usd)
-                return float(COST_ESTIMATES.get(comp_id, 0.0))
-
-            in_flight_models = sum(
-                1 for rid in running if node_map[rid].component_type == "model"
-            )
-            in_flight_cost = sum(
-                _est_cost(node_map[rid].component) for rid in running
-            )
-
             while ready:
                 nid = ready.pop(0)
                 if nid in results:
                     continue
                 node_obj = node_map[nid]
                 cur_elapsed = int((time.monotonic() - self._started) * 1000)
-                candidate_cost = _est_cost(node_obj.component)
-                admission_err = self.budget.check_with_reserved(
-                    node_obj.component_type,
-                    cur_elapsed,
-                    in_flight_model_calls=in_flight_models,
-                    in_flight_cost_usd=in_flight_cost,
-                    next_node_cost_usd=candidate_cost,
+                cand_cost, cand_priced = self._estimate_node_cost(node_obj)
+                cand_tokens = self._estimate_node_tokens(node_obj)
+                reservation, admission_err = await self.budget.reserve(
+                    node_id=nid,
+                    component_type=node_obj.component_type,
+                    component=node_obj.component,
+                    elapsed_ms=cur_elapsed,
+                    next_node_cost_usd=cand_cost,
+                    next_node_tokens=cand_tokens,
+                    next_is_priced=cand_priced,
+                    attempt=1,
                 )
                 if admission_err is not None:
+                    self._budget_exhausted = True
                     skipped = NodeResult(
                         node_id=nid,
                         status="skipped",
@@ -767,10 +889,11 @@ class BoundedExecutor:
                     await _cascade_skip(nid, "skipped")
                     continue
 
-                if node_obj.component_type == "model":
-                    in_flight_models += 1
-                in_flight_cost += candidate_cost
-                task = asyncio.create_task(self._run_node(node_obj, results))
+                if reservation is not None:
+                    running_reservations[nid] = reservation.reservation_id
+                task = asyncio.create_task(
+                    self._run_node(node_obj, results, initial_reservation=reservation)
+                )
                 running[nid] = task
 
             if not running:
@@ -795,6 +918,9 @@ class BoundedExecutor:
                     task.cancel()
                 if running:
                     await asyncio.gather(*running.values(), return_exceptions=True)
+                for rid in list(running_reservations.values()):
+                    await self.budget.release_reservation(rid)
+                running_reservations.clear()
                 for nid in list(ready) + list(running.keys()) + [n.node_id for n in nodes]:
                     if nid not in results:
                         results[nid] = NodeResult(
@@ -809,7 +935,15 @@ class BoundedExecutor:
                 nid = next((k for k, v in running.items() if v is task), None)
                 if nid is None:
                     continue
-                result = await task
+                res_id = running_reservations.pop(nid, None)
+                try:
+                    result = await task
+                except asyncio.CancelledError:
+                    await self.budget.release_reservation(res_id)
+                    result = NodeResult(node_id=nid, status="cancelled", error="Run cancelled")
+                except Exception as exc:  # noqa: BLE001 — safeguard against unexpected task error
+                    await self.budget.release_reservation(res_id)
+                    result = NodeResult(node_id=nid, status="failed", error=str(exc))
                 results[nid] = result
                 del running[nid]
 
@@ -931,11 +1065,14 @@ class BoundedExecutor:
             # Fallback to full results if every node was a simulated draft prior to recovery
             eval_results = active_results if active_results else self.results
 
-            verification_results = verifier.verify(
-                task_type=task_type,
-                node_results=eval_results,
-                plan_dependencies=plan_deps,
-            )
+            if plan_deps.get("disable_verifier"):
+                verification_results = []
+            else:
+                verification_results = verifier.verify(
+                    task_type=task_type,
+                    node_results=eval_results,
+                    plan_dependencies=plan_deps,
+                )
 
             for vr in verification_results:
                 await self._emit(
@@ -958,12 +1095,15 @@ class BoundedExecutor:
             )
 
             sources = self._extract_sources(eval_results)
+            plan_analysis = plan_deps.get("analysis") if isinstance(plan_deps.get("analysis"), dict) else {}
             confidence = checker.check(
                 task_type=task_type,
                 results={k: v.model_dump() for k, v in eval_results.items()},
                 validation_passed=validation_passed,
                 sources=sources,
                 verification_results=verification_results,
+                evidence_required=is_evidence_required(plan_analysis.get("evidence_required"), task_type),
+                risk=str(plan_analysis.get("risk") or plan_deps.get("risk") or "low"),
             )
 
             # Record outcome & resolution of previous recovery round after re-verification
@@ -1025,7 +1165,35 @@ class BoundedExecutor:
                 }
                 break
 
-            controller.current_cost_usd = self.budget.cost_used_usd
+            if plan_deps.get("disable_adaptive_escalation"):
+                decision = {
+                    "action": "terminate",
+                    "trigger": "fixed_workflow",
+                    "selected_action": "terminate_fixed_workflow",
+                    "rejected_actions": [],
+                    "reason": "Fixed non-adaptive workflow terminates after single DAG pass without dynamic escalation.",
+                    "additional_nodes": [],
+                    "stop_reason": "completed",
+                }
+                break
+
+            if self._budget_exhausted or any(
+                r.status in ("skipped", "failed") and str(r.error or "").startswith("Budget limit")
+                for r in eval_results.values()
+            ):
+                self._budget_exhausted = True
+                decision = {
+                    "action": "abstain",
+                    "trigger": "budget",
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": [],
+                    "reason": "execution halted cleanly due to budget limit",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+                break
+
+            controller.current_cost_usd = self.budget.effective_cost_used_usd
             decision = controller.decide(
                 confidence=confidence,
                 results={k: v.model_dump() for k, v in eval_results.items()},
@@ -1117,7 +1285,11 @@ class BoundedExecutor:
                             "rejected_actions": [{"action": "escalate_stronger_model", "reason": reject_reason}],
                             "reason": "verification failed and no eligible distinct stronger model remains",
                             "additional_nodes": [],
-                            "stop_reason": "escalation_incomplete" if self._escalation_rounds > 0 else "abstained_insufficient_evidence",
+                            "stop_reason": (
+                                "escalation_incomplete"
+                                if self._escalation_rounds > 0
+                                else "abstained_insufficient_evidence"
+                            ),
                         }
                 else:
                     decision = {
@@ -1127,7 +1299,11 @@ class BoundedExecutor:
                         "rejected_actions": [{"action": "escalate", "reason": "max escalation rounds or strategy limit reached"}],
                         "reason": "verification failed after recovery limits were exhausted",
                         "additional_nodes": [],
-                        "stop_reason": "escalation_incomplete" if self._escalation_rounds > 0 else "max_escalations_reached",
+                        "stop_reason": (
+                            "escalation_incomplete"
+                            if self._escalation_rounds > 0
+                            else "max_escalations_reached"
+                        ),
                     }
 
             if decision["action"] != "escalate" or not decision.get("additional_nodes"):
@@ -1145,6 +1321,11 @@ class BoundedExecutor:
                 rejected_actions.append(
                     {"action": decision.get("selected_action", "escalate"), "reason": "duplicate recovery step prevented"}
                 )
+                any_active_failed = any(
+                    r.status == "failed"
+                    for nid, r in eval_results.items()
+                    if nid not in self._superseded_model_ids
+                )
                 decision = {
                     "action": "abstain",
                     "trigger": decision.get("trigger", "duplicate_prevented"),
@@ -1152,17 +1333,27 @@ class BoundedExecutor:
                     "rejected_actions": rejected_actions,
                     "reason": "prevented duplicate recovery action",
                     "additional_nodes": [],
-                    "stop_reason": "escalation_incomplete" if (not all_verifications_passed and self._escalation_rounds > 0) else "abstained_insufficient_evidence",
+                    "stop_reason": (
+                        "escalation_incomplete"
+                        if ((any_active_failed or not all_verifications_passed) and self._escalation_rounds > 0)
+                        else "abstained_insufficient_evidence"
+                    ),
                 }
                 break
 
-            # Enforce remaining model_calls budget
+            # Enforce remaining model_calls budget against ALL executed/reserved attempts
             add_models = sum(1 for n in new_nodes if n.component_type == "model")
-            if self.budget.model_calls_used + add_models > self.budget.max_model_calls:
+            if (
+                self.budget.model_attempts_used + self.budget.reserved_model_attempts + add_models
+                > self.budget.max_model_calls
+            ):
                 rejected_actions.append(
                     {
                         "action": decision.get("selected_action", "escalate"),
-                        "reason": f"max_model_calls reached ({self.budget.model_calls_used} + {add_models} > {self.budget.max_model_calls})",
+                        "reason": (
+                            f"max_model_calls reached ({self.budget.model_attempts_used} "
+                            f"+ {add_models} > {self.budget.max_model_calls})"
+                        ),
                     }
                 )
                 decision = {
@@ -1176,17 +1367,68 @@ class BoundedExecutor:
                 }
                 break
 
-            # Enforce remaining cost budget (including $0.00 ceiling against paid recovery nodes)
-            est_add_cost = sum(COST_ESTIMATES.get(n.component, 0.0) for n in new_nodes)
+            # Enforce remaining token & strict unknown-cost budgets before adding recovery nodes
             if (
-                self.budget.cost_used_usd > self.budget.max_cost_usd
-                or (self.budget.max_cost_usd > 0 and self.budget.cost_used_usd >= self.budget.max_cost_usd)
-                or (est_add_cost > 0 and self.budget.cost_used_usd + est_add_cost > self.budget.max_cost_usd)
+                self.budget.max_tokens is not None
+                and self.budget.total_tokens_used >= self.budget.max_tokens
             ):
                 rejected_actions.append(
                     {
                         "action": decision.get("selected_action", "escalate"),
-                        "reason": f"remaining cost budget insufficient (${self.budget.cost_used_usd:.4f} + ${est_add_cost:.4f} > ${self.budget.max_cost_usd:.4f})",
+                        "reason": f"max_tokens reached ({self.budget.total_tokens_used} >= {self.budget.max_tokens})",
+                    }
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "budget"),
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": rejected_actions,
+                    "reason": "max_tokens budget reached before escalation could run",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+                break
+
+            if (
+                add_models > 0
+                and self.budget.strict_cost_budget
+                and self.budget.unpriced_model_attempts >= 1
+            ):
+                rejected_actions.append(
+                    {
+                        "action": decision.get("selected_action", "escalate"),
+                        "reason": "unknown model cost under strict max_cost_usd budget",
+                    }
+                )
+                decision = {
+                    "action": "abstain",
+                    "trigger": decision.get("trigger", "budget"),
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": rejected_actions,
+                    "reason": "unknown model cost blocked recovery under strict max_cost_usd budget",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+                break
+
+            # Enforce remaining cost budget (including $0.00 ceiling & conservative unpriced floors)
+            est_add_cost = sum(self._estimate_node_cost(n)[0] for n in new_nodes)
+            used_cost = self.budget.effective_cost_used_usd
+            if (
+                used_cost > (self.budget.max_cost_usd + 1e-9)
+                or (
+                    self.budget.max_cost_usd > 0
+                    and used_cost >= (self.budget.max_cost_usd - 1e-9)
+                )
+                or (
+                    est_add_cost > 0
+                    and (used_cost + est_add_cost) > (self.budget.max_cost_usd + 1e-9)
+                )
+            ):
+                rejected_actions.append(
+                    {
+                        "action": decision.get("selected_action", "escalate"),
+                        "reason": f"remaining cost budget insufficient (${used_cost:.4f} + ${est_add_cost:.4f} > ${self.budget.max_cost_usd:.4f})",
                     }
                 )
                 decision = {
@@ -1287,8 +1529,8 @@ class BoundedExecutor:
                 "execution_performed": [f"{n.component}" for n in new_nodes],
                 "superseded_nodes": superseded_now,
                 "rejected_actions": rejected_actions,
-                "remaining_budget_usd": round(max(0.0, self.budget.max_cost_usd - self.budget.cost_used_usd), 6),
-                "remaining_model_calls": max(0, self.budget.max_model_calls - self.budget.model_calls_used),
+                "remaining_budget_usd": round(max(0.0, self.budget.max_cost_usd - self.budget.effective_cost_used_usd), 6),
+                "remaining_model_calls": max(0, self.budget.max_model_calls - self.budget.model_attempts_used),
             }
             self._escalation_history.append(round_record)
             await self._emit(
@@ -1327,8 +1569,8 @@ class BoundedExecutor:
         active_final_results = {
             nid: r for nid, r in self.results.items() if nid not in self._superseded_model_ids
         }
-        has_budget_skip = any(
-            r.status == "skipped" and str(r.error or "").startswith("Budget limit:")
+        has_budget_skip = self._budget_exhausted or any(
+            r.status in ("skipped", "failed") and str(r.error or "").startswith("Budget limit")
             for r in active_final_results.values()
         )
         if self._cancelled:
@@ -1337,6 +1579,28 @@ class BoundedExecutor:
             self._stop_reason = "global_timeout"
         elif has_budget_skip:
             self._stop_reason = "budget_exhausted"
+            if decision.get("action") != "abstain":
+                decision = {
+                    "action": "abstain",
+                    "trigger": "budget",
+                    "selected_action": "abstain_budget_exhausted",
+                    "rejected_actions": decision.get("rejected_actions", []),
+                    "reason": "execution stopped cleanly at budget limit",
+                    "additional_nodes": [],
+                    "stop_reason": "budget_exhausted",
+                }
+            await self._emit(
+                EventType.RUN_ABSTAINED,
+                "abstained",
+                payload={
+                    "reason": decision.get("reason") or "budget exhausted",
+                    "stop_reason": "budget_exhausted",
+                    "rejected_actions": decision.get("rejected_actions", []),
+                    "budget_consumption": self.budget.summary(
+                        int((time.monotonic() - self._started) * 1000)
+                    ),
+                },
+            )
         elif decision["action"] == "terminate":
             self._stop_reason = "completed_after_escalation" if self._escalation_rounds > 0 else "completed"
         elif decision["action"] == "abstain":
@@ -1572,8 +1836,6 @@ class BoundedExecutor:
             task_outcome = "execution_failed"
         elif has_verif_failed or validation_status == "failed":
             task_outcome = "verification_failed"
-        elif self._stop_reason == "max_escalations_reached":
-            task_outcome = "budget_exhausted"
         elif validation_status == "abstained":
             task_outcome = "abstained"
         elif verification_missing:
@@ -1730,8 +1992,9 @@ class BoundedExecutor:
         )
         self.plan.dependencies["task_outcome"] = task_outcome
 
-        # Cost basis aggregation
-        completed_model_unpriced = any(
+        # Cost basis aggregation across EVERY recorded attempt (retries + initial + escalated/verifier calls)
+        total_cost = round(float(self.budget.cost_used_usd), 8)
+        completed_model_unpriced = self.budget.unpriced_model_attempts > 0 or any(
             n.component_type == "model"
             and (r := self.results.get(n.node_id)) is not None
             and r.status == "completed"
@@ -1748,7 +2011,7 @@ class BoundedExecutor:
         elif "metered" in bases and bases == {"metered"}:
             cost_basis = "metered"
             receipt_cost_usd = round(total_cost, 6) if self.results else None
-        elif "estimated" in bases:
+        elif self.budget._saw_estimated_cost or "estimated" in bases:
             cost_basis = "estimated"
             receipt_cost_usd = round(total_cost, 6) if self.results else None
         else:
@@ -1827,12 +2090,21 @@ class BoundedExecutor:
         usage_summary: Dict[str, Any] = {
             "prompt_tokens": self.budget.prompt_tokens_used,
             "completion_tokens": self.budget.completion_tokens_used,
+            "cached_tokens": self.budget.cached_tokens_used,
+            "reasoning_tokens": self.budget.reasoning_tokens_used,
             "total_tokens": self.budget.total_tokens_used,
             "provider_reported_tokens": self.budget.provider_reported_tokens_used,
+            "estimated_tokens": self.budget.estimated_tokens_used,
+            "simulated_tokens": self.budget.simulated_tokens_used,
             "token_usage_basis": self.budget.token_usage_basis,
+            "model_attempts": self.budget.model_attempts_used,
+            "cost_estimate_usd": receipt_cost_usd,
+            "actual_billed_cost_usd": None,
+            "actual_billing_verified": False,
             "latency_basis": latency_basis,
             "retrieval_queries": retrieval_queries,
             "retrieved_source_ids": retrieved_source_ids,
+            "component_executions": list(self.budget.execution_records),
         }
         if media_analyzed_live:
             usage_summary["media_analyzed"] = True

@@ -24,8 +24,8 @@ from api.app.adapters.base import (
     ModelAdapter,
     redact_secret,
     registry as _registry,
-    resolve_configured_token_rate,
 )
+from api.app.adapters.pricing import compute_live_call_cost
 from api.app.gateway import MAX_FILE_SIZE_BYTES, canonical_mime_type
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -269,6 +269,9 @@ class GeminiAdapter(ModelAdapter):
             "provider_error": True,
             "retryable": retryable,
             "corrective_action": corrective_action,
+            "pricing_source": "unavailable",
+            "actual_billed_cost_usd": None,
+            "actual_billing_verified": False,
         }
         if http_status is not None:
             meta["http_status"] = http_status
@@ -282,7 +285,14 @@ class GeminiAdapter(ModelAdapter):
             provider="gemini",
             model=model_id,
             tier=self.tier,
-            usage={"prompt_tokens": len(prompt.split()), "completion_tokens": 0},
+            usage={
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cached_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+                "usage_basis": "unavailable",
+            },
             cost_usd=None,
             cost_basis="unavailable",
             duration_ms=duration_ms,
@@ -343,7 +353,10 @@ class GeminiAdapter(ModelAdapter):
             passages
             or inline_parts
             or svg_notes
-            or research_cov == "empty"
+            or (
+                research_cov == "empty"
+                and task_type in ("document_qa", "technical_diagnosis", "current_facts")
+            )
             or task_type in ("document_qa", "technical_diagnosis", "current_facts")
         )
         system_instruction = (
@@ -532,13 +545,26 @@ class GeminiAdapter(ModelAdapter):
             )
 
         raw_usage = data.get("usageMetadata")
+        cached_tokens = 0
+        reasoning_tokens = 0
+        audio_input_tokens = 0
         if isinstance(raw_usage, dict) and (
             raw_usage.get("promptTokenCount") is not None
             or raw_usage.get("candidatesTokenCount") is not None
         ):
             prompt_tokens = int(raw_usage.get("promptTokenCount") or 0)
             completion_tokens = int(raw_usage.get("candidatesTokenCount") or 0)
-            total_tokens = int(raw_usage.get("totalTokenCount") or (prompt_tokens + completion_tokens))
+            cached_tokens = int(raw_usage.get("cachedContentTokenCount") or 0)
+            reasoning_tokens = int(raw_usage.get("thoughtsTokenCount") or 0)
+            prompt_details = raw_usage.get("promptTokensDetails")
+            if isinstance(prompt_details, list):
+                for item in prompt_details:
+                    if isinstance(item, dict) and str(item.get("modality") or "").upper() == "AUDIO":
+                        audio_input_tokens += int(item.get("tokenCount") or 0)
+            total_tokens = int(
+                raw_usage.get("totalTokenCount")
+                or (prompt_tokens + completion_tokens + reasoning_tokens)
+            )
             usage_metered = True
         else:
             prompt_tokens = len(prompt.split())
@@ -549,23 +575,40 @@ class GeminiAdapter(ModelAdapter):
         usage = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "audio_input_tokens": audio_input_tokens,
             "total_tokens": total_tokens,
             "usage_basis": "provider_reported" if usage_metered else "estimated",
         }
 
-        rate_keys = (
-            ("GEMINI_LIGHTWEIGHT_COST_PER_1M_TOKENS", "GEMINI_COST_PER_1M_TOKENS")
-            if self.tier == "lightweight"
-            else ("GEMINI_STRONGER_COST_PER_1M_TOKENS", "GEMINI_COST_PER_1M_TOKENS")
+        reported_model = str(data.get("modelVersion") or model_id)
+        pricing_info = compute_live_call_cost(
+            provider="gemini",
+            tier=self.tier,
+            requested_model=model_id,
+            reported_model=data.get("modelVersion"),
+            usage_metered=usage_metered,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+            audio_input_tokens=audio_input_tokens,
+            has_audio_media=any(m.startswith("audio/") for m in sent_mimes),
         )
-        rate = resolve_configured_token_rate(rate_keys)
-        cost_usd: Optional[float] = None
-        cost_basis = "unavailable"
+        cost_usd: Optional[float] = pricing_info["cost_usd"]
+        cost_basis = pricing_info["cost_basis"]
         meta: Dict[str, Any] = {
             "role": "solver",
             "configured": True,
-            "model": data.get("modelVersion") or model_id,
+            "model": reported_model,
             "usage_metered": usage_metered,
+            "pricing_source": pricing_info["pricing_source"],
+            "pricing_reference": pricing_info["pricing_reference"],
+            "cost_calculation_method": pricing_info["cost_calculation_method"],
+            "actual_billed_cost_usd": pricing_info["actual_billed_cost_usd"],
+            "actual_billing_verified": pricing_info["actual_billing_verified"],
+            **({"cost_breakdown": pricing_info["cost_breakdown"]} if pricing_info["cost_breakdown"] else {}),
             "context_sources_count": len(request.get("sources") or []),
             "research_coverage": request.get("research_coverage"),
         }
@@ -575,10 +618,6 @@ class GeminiAdapter(ModelAdapter):
             meta["media_mime_types"] = sent_mimes
         if svg_text_inspected:
             meta["svg_text_structure_inspected"] = True
-        if usage_metered and rate is not None:
-            cost_usd = round((total_tokens / 1_000_000.0) * rate, 6)
-            cost_basis = "estimated"
-            meta["pricing_source"] = "configured_env_rate"
 
         if request.get("passages"):
             meta["passages"] = request["passages"]

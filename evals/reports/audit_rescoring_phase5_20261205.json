@@ -1,0 +1,581 @@
+{
+  "evaluator_version": "eval-metrics-v4",
+  "historical_v1_rescore": {
+    "evals/reports/live_controlled_eval_20261204_162936.json": {
+      "arms": {
+        "baseline": {
+          "orig_accuracy": 0.38461538461538464,
+          "orig_correct": 40,
+          "rescored_accuracy": 0.38461538461538464,
+          "rescored_correct": 40,
+          "rescored_ungradable": 0,
+          "total_cases": 104,
+          "changed_count": 0,
+          "changed_cases": []
+        },
+        "adaptive": {
+          "orig_accuracy": 0.6153846153846154,
+          "orig_correct": 64,
+          "rescored_accuracy": 0.6057692307692307,
+          "rescored_correct": 63,
+          "rescored_ungradable": 0,
+          "total_cases": 104,
+          "changed_count": 1,
+          "changed_cases": [
+            {
+              "case_id": "facts_008",
+              "orig": "correct",
+              "new": "incorrect",
+              "new_method": "abstention_or_refusal_output"
+            }
+          ]
+        }
+      },
+      "paired_rescored": {
+        "sample_size": 104,
+        "paired_by": "case_id",
+        "unpaired_case_ids": [],
+        "evaluated_pairs": 104,
+        "missing_or_failed_pairs": 0,
+        "adaptive_wins": 40,
+        "ties": 47,
+        "losses": 17,
+        "disagreements": 57,
+        "both_correct": 23,
+        "both_incorrect": 24,
+        "adaptive_only_correct_case_ids": [
+          "arith_001",
+          "arith_002",
+          "arith_003",
+          "arith_004",
+          "arith_005",
+          "arith_006",
+          "arith_007",
+          "arith_008",
+          "arith_009",
+          "arith_010",
+          "arith_011",
+          "arith_012",
+          "arith_013",
+          "arith_014",
+          "arith_015",
+          "arith_016",
+          "arith_017",
+          "arith_018",
+          "arith_019",
+          "arith_020",
+          "arith_021",
+          "arith_022",
+          "arith_023",
+          "arith_024",
+          "arith_025",
+          "diag_003",
+          "diag_015",
+          "doc_007",
+          "doc_008",
+          "doc_010",
+          "doc_012",
+          "doc_016",
+          "doc_018",
+          "general_001",
+          "general_010",
+          "general_011",
+          "general_012",
+          "general_013",
+          "general_014",
+          "general_015"
+        ],
+        "baseline_only_correct_case_ids": [
+          "diag_001",
+          "diag_002",
+          "diag_005",
+          "diag_008",
+          "diag_012",
+          "doc_009",
+          "doc_013",
+          "doc_014",
+          "doc_003",
+          "facts_001",
+          "facts_002",
+          "facts_004",
+          "facts_009",
+          "facts_011",
+          "general_002",
+          "general_003",
+          "general_009"
+        ],
+        "adaptive_accuracy_regressions": [
+          {
+            "case_id": "diag_001",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 2129,
+            "adaptive_ms": 19392,
+            "baseline_cost_usd": 0.001024,
+            "adaptive_cost_usd": 0.003608
+          },
+          {
+            "case_id": "diag_002",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 11981,
+            "adaptive_ms": 20007,
+            "baseline_cost_usd": 0.000828,
+            "adaptive_cost_usd": 0.001
+          },
+          {
+            "case_id": "diag_005",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 2987,
+            "adaptive_ms": 20005,
+            "baseline_cost_usd": 0.001003,
+            "adaptive_cost_usd": 0.001
+          },
+          {
+            "case_id": "diag_008",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 1636,
+            "adaptive_ms": 20008,
+            "baseline_cost_usd": 0.000932,
+            "adaptive_cost_usd": 0.001
+          },
+          {
+            "case_id": "diag_012",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 7394,
+            "adaptive_ms": 20012,
+            "baseline_cost_usd": 0.000822,
+            "adaptive_cost_usd": 0.003355
+          },
+          {
+            "case_id": "doc_009",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 3264,
+            "adaptive_ms": 10008,
+            "baseline_cost_usd": 0.00061,
+            "adaptive_cost_usd": 0.0005
+          },
+          {
+            "case_id": "doc_013",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 4979,
+            "adaptive_ms": 10007,
+            "baseline_cost_usd": 0.000585,
+            "adaptive_cost_usd": 0.0005
+          },
+          {
+            "case_id": "doc_014",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 10908,
+            "adaptive_ms": 4515,
+            "baseline_cost_usd": 0.000577,
+            "adaptive_cost_usd": 0.002828
+          },
+          {
+            "case_id": "doc_003",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 1362,
+            "adaptive_ms": 20006,
+            "baseline_cost_usd": 0.000678,
+            "adaptive_cost_usd": 0.0005
+          },
+          {
+            "case_id": "facts_001",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 2515,
+            "adaptive_ms": 11638,
+            "baseline_cost_usd": 0.000656,
+            "adaptive_cost_usd": 0.003035
+          },
+          {
+            "case_id": "facts_002",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 15575,
+            "adaptive_ms": 20008,
+            "baseline_cost_usd": 0.000911,
+            "adaptive_cost_usd": 0.000915
+          },
+          {
+            "case_id": "facts_004",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 6858,
+            "adaptive_ms": 20006,
+            "baseline_cost_usd": 0.000718,
+            "adaptive_cost_usd": 0.000736
+          },
+          {
+            "case_id": "facts_009",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 9054,
+            "adaptive_ms": 20007,
+            "baseline_cost_usd": 0.000794,
+            "adaptive_cost_usd": 0.000843
+          },
+          {
+            "case_id": "facts_011",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 3844,
+            "adaptive_ms": 10005,
+            "baseline_cost_usd": 0.000656,
+            "adaptive_cost_usd": 0.000785
+          },
+          {
+            "case_id": "general_002",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 8313,
+            "adaptive_ms": 1454,
+            "baseline_cost_usd": 0.000873,
+            "adaptive_cost_usd": 0.000396
+          },
+          {
+            "case_id": "general_003",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 6656,
+            "adaptive_ms": 20005,
+            "baseline_cost_usd": 0.000661,
+            "adaptive_cost_usd": null
+          },
+          {
+            "case_id": "general_009",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 5754,
+            "adaptive_ms": 20006,
+            "baseline_cost_usd": 0.000596,
+            "adaptive_cost_usd": null
+          }
+        ],
+        "efficiency_regressions_count": 42,
+        "accuracy_delta_paired_mean": 0.221154,
+        "accuracy_delta_ci95": [
+          0.083316,
+          0.358992
+        ],
+        "accuracy_delta_bootstrap_ci95": [
+          0.086538,
+          0.355769
+        ],
+        "bootstrap_ci_method": "paired_bootstrap_percentile_95",
+        "bootstrap_resamples": 2000,
+        "mcnemar_p_value": 0.00320154,
+        "significance_test": "mcnemar_exact_two_sided_and_bootstrap_ci95",
+        "cost_delta_ci95": [
+          0.000285,
+          0.000729
+        ],
+        "latency_delta_ci95_ms": [
+          -4173.927471,
+          -114.610991
+        ],
+        "ci_method": "paired_student_t_95",
+        "statistically_significant": true,
+        "small_sample": false,
+        "sample_size_note": "Evaluated on n=104 paired cases (95% bootstrap CI=[0.086538, 0.355769], McNemar exact p=0.003202).",
+        "assumptions": "Paired percentile bootstrap (2,000 resamples) and exact two-sided McNemar test assume independent benchmark items; statistical significance is flagged only when evaluated_pairs >= 10, McNemar p < 0.05, and the 95% bootstrap CI excludes 0."
+      }
+    },
+    "evals/reports/live_eval_20261204_112902.json": {
+      "arms": {
+        "baseline": {
+          "orig_accuracy": 0.41346153846153844,
+          "orig_correct": 43,
+          "rescored_accuracy": 0.40384615384615385,
+          "rescored_correct": 42,
+          "rescored_ungradable": 0,
+          "total_cases": 104,
+          "changed_count": 1,
+          "changed_cases": [
+            {
+              "case_id": "doc_004",
+              "orig": "correct",
+              "new": "incorrect",
+              "new_method": "abstention_or_refusal_output"
+            }
+          ]
+        },
+        "adaptive": {
+          "orig_accuracy": 0.8076923076923077,
+          "orig_correct": 84,
+          "rescored_accuracy": 0.7788461538461539,
+          "rescored_correct": 81,
+          "rescored_ungradable": 0,
+          "total_cases": 104,
+          "changed_count": 3,
+          "changed_cases": [
+            {
+              "case_id": "doc_017",
+              "orig": "correct",
+              "new": "incorrect",
+              "new_method": "execution_timed_out"
+            },
+            {
+              "case_id": "doc_004",
+              "orig": "correct",
+              "new": "incorrect",
+              "new_method": "execution_timed_out"
+            },
+            {
+              "case_id": "facts_002",
+              "orig": "correct",
+              "new": "incorrect",
+              "new_method": "execution_timed_out"
+            }
+          ]
+        }
+      },
+      "paired_rescored": {
+        "sample_size": 104,
+        "paired_by": "case_id",
+        "unpaired_case_ids": [],
+        "evaluated_pairs": 104,
+        "missing_or_failed_pairs": 0,
+        "adaptive_wins": 41,
+        "ties": 61,
+        "losses": 2,
+        "disagreements": 43,
+        "both_correct": 40,
+        "both_incorrect": 21,
+        "adaptive_only_correct_case_ids": [
+          "arith_001",
+          "arith_002",
+          "arith_003",
+          "arith_004",
+          "arith_005",
+          "arith_006",
+          "arith_007",
+          "arith_008",
+          "arith_009",
+          "arith_010",
+          "arith_011",
+          "arith_012",
+          "arith_013",
+          "arith_014",
+          "arith_015",
+          "arith_016",
+          "arith_017",
+          "arith_018",
+          "arith_019",
+          "arith_020",
+          "arith_021",
+          "arith_022",
+          "arith_023",
+          "arith_024",
+          "arith_025",
+          "diag_006",
+          "diag_007",
+          "diag_010",
+          "diag_011",
+          "diag_012",
+          "doc_001",
+          "doc_002",
+          "doc_005",
+          "doc_006",
+          "facts_001",
+          "facts_003",
+          "facts_006",
+          "facts_009",
+          "facts_010",
+          "facts_011",
+          "general_012"
+        ],
+        "baseline_only_correct_case_ids": [
+          "doc_017",
+          "general_003"
+        ],
+        "adaptive_accuracy_regressions": [
+          {
+            "case_id": "doc_017",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 901,
+            "adaptive_ms": 10007,
+            "baseline_cost_usd": null,
+            "adaptive_cost_usd": 0.0005
+          },
+          {
+            "case_id": "general_003",
+            "reason": "adaptive_incorrect_where_baseline_correct",
+            "baseline_correctness": "correct",
+            "adaptive_correctness": "incorrect",
+            "baseline_ms": 8200,
+            "adaptive_ms": 2232,
+            "baseline_cost_usd": null,
+            "adaptive_cost_usd": null
+          }
+        ],
+        "efficiency_regressions_count": 17,
+        "accuracy_delta_paired_mean": 0.375,
+        "accuracy_delta_ci95": [
+          0.273094,
+          0.476906
+        ],
+        "accuracy_delta_bootstrap_ci95": [
+          0.269231,
+          0.471154
+        ],
+        "bootstrap_ci_method": "paired_bootstrap_percentile_95",
+        "bootstrap_resamples": 2000,
+        "mcnemar_p_value": 0.0,
+        "significance_test": "mcnemar_exact_two_sided_and_bootstrap_ci95",
+        "cost_delta_ci95": null,
+        "latency_delta_ci95_ms": [
+          -6299.694359,
+          -2186.344103
+        ],
+        "ci_method": "paired_student_t_95",
+        "statistically_significant": true,
+        "small_sample": false,
+        "sample_size_note": "Evaluated on n=104 paired cases (95% bootstrap CI=[0.269231, 0.471154], McNemar exact p=0).",
+        "assumptions": "Paired percentile bootstrap (2,000 resamples) and exact two-sided McNemar test assume independent benchmark items; statistical significance is flagged only when evaluated_pairs >= 10, McNemar p < 0.05, and the 95% bootstrap CI excludes 0."
+      }
+    },
+    "evals/reports/live_eval_20261204_155031.json": {
+      "arms": {
+        "baseline": {
+          "orig_accuracy": 0.5,
+          "orig_correct": 3,
+          "rescored_accuracy": 0.5,
+          "rescored_correct": 3,
+          "rescored_ungradable": 0,
+          "total_cases": 6,
+          "changed_count": 0,
+          "changed_cases": []
+        },
+        "adaptive": {
+          "orig_accuracy": 1.0,
+          "orig_correct": 6,
+          "rescored_accuracy": 1.0,
+          "rescored_correct": 6,
+          "rescored_ungradable": 0,
+          "total_cases": 6,
+          "changed_count": 0,
+          "changed_cases": []
+        }
+      },
+      "paired_rescored": {
+        "sample_size": 6,
+        "paired_by": "case_id",
+        "unpaired_case_ids": [],
+        "evaluated_pairs": 6,
+        "missing_or_failed_pairs": 0,
+        "adaptive_wins": 3,
+        "ties": 3,
+        "losses": 0,
+        "disagreements": 3,
+        "both_correct": 3,
+        "both_incorrect": 0,
+        "adaptive_only_correct_case_ids": [
+          "arith_001",
+          "doc_001",
+          "facts_001"
+        ],
+        "baseline_only_correct_case_ids": [],
+        "adaptive_accuracy_regressions": [],
+        "efficiency_regressions_count": 3,
+        "accuracy_delta_paired_mean": 0.5,
+        "accuracy_delta_ci95": [
+          -0.074893,
+          1.074893
+        ],
+        "accuracy_delta_bootstrap_ci95": null,
+        "bootstrap_ci_method": "unavailable_n_lt_10",
+        "bootstrap_resamples": 0,
+        "mcnemar_p_value": 0.25,
+        "significance_test": "mcnemar_exact_two_sided_and_bootstrap_ci95",
+        "cost_delta_ci95": [
+          0.000605,
+          0.003056
+        ],
+        "latency_delta_ci95_ms": [
+          -17082.802021,
+          7603.135354
+        ],
+        "ci_method": "paired_student_t_95",
+        "statistically_significant": false,
+        "small_sample": true,
+        "sample_size_note": "Small sample size (n=6 < 10): insufficient for bootstrap CI or statistical significance claims.",
+        "assumptions": "Paired percentile bootstrap (2,000 resamples) and exact two-sided McNemar test assume independent benchmark items; statistical significance is flagged only when evaluated_pairs >= 10, McNemar p < 0.05, and the 95% bootstrap CI excludes 0."
+      }
+    }
+  },
+  "v2_dataset_version": "2.0.0",
+  "migration_summary": {
+    "v1_case_count": 104,
+    "v2_case_count": 93,
+    "action_counts": {
+      "retained_with_rubric": 82,
+      "transformed_to_abstention": 3,
+      "rewritten_to_static_kb": 7,
+      "excluded": 11,
+      "retained_unchanged": 1
+    }
+  },
+  "v2_rubric_coverage": {
+    "total_cases": 93,
+    "with_expected_aliases": 58,
+    "with_expected_sources": 40,
+    "with_required_elements": 17,
+    "with_expected_numeric": 33,
+    "with_expected_unit": 8,
+    "with_expects_abstention": 13,
+    "ungradable_count": 0
+  },
+  "v2_offline_mock_controlled": {
+    "dataset_version": "2.0.0",
+    "evaluator_version": "eval-metrics-v4",
+    "selected_cases": 93,
+    "attempted_cases": 93,
+    "reconciles": true,
+    "live_cases": 0,
+    "mock_cases": 68,
+    "deterministic_cases": 25,
+    "baseline_mock": {
+      "accuracy": 0.6451612903225806,
+      "correct_count": 60,
+      "accuracy_eval_count": 93,
+      "ungradable_count": 0,
+      "evidence_support_rate": 0.9767441860465116,
+      "budget_violation_count": 0
+    },
+    "adaptive_mock": {
+      "accuracy": 0.956989247311828,
+      "correct_count": 89,
+      "accuracy_eval_count": 93,
+      "ungradable_count": 0,
+      "evidence_support_rate": 0.9767441860465116,
+      "budget_violation_count": 0
+    }
+  }
+}

@@ -147,9 +147,11 @@ async def test_gemini_mocked_success_and_executor_live_receipt():
     assert receipt.usage_summary["prompt_tokens"] == 14
     assert receipt.usage_summary["completion_tokens"] == 11
     assert receipt.usage_summary["total_tokens"] == 25
-    # Without configured rate env var, metered spend stays unavailable rather than invented
-    assert receipt.node_results["gem_1"].cost_basis == "unavailable"
-    assert receipt.node_results["gem_1"].cost_usd is None
+    assert receipt.usage_summary["actual_billing_verified"] is False
+    # Exact documented catalog rate for gemini-2.5-flash-lite ($0.10/1M in, $0.40/1M out) computes estimated USD
+    assert receipt.node_results["gem_1"].cost_basis == "estimated"
+    expected_gem_cost = round((14 * 0.10 + 11 * 0.40) / 1_000_000.0, 8)
+    assert receipt.node_results["gem_1"].cost_usd == pytest.approx(expected_gem_cost)
 
 
 @pytest.mark.asyncio

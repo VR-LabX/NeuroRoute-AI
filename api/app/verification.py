@@ -57,15 +57,35 @@ _DISCLOSURE_CUES = (
     "not provided",
     "not present",
     "not found in retrieved",
+    "not found in the retrieved",
+    "not found in the provided",
+    "missing from the provided",
+    "not in the provided",
     "unsupported dimensions",
     "no supporting",
-    "no information available",
+    "no information",
     "insufficient evidence",
     "insufficient information",
     "does not contain",
     "does not mention",
+    "does not provide",
+    "no mention of",
     "unable to verify",
     "covers only",
+    "only define",
+    "only describes",
+    "only provides",
+    "only states",
+    "based strictly on",
+    "is a markdown file",
+    "is a text file",
+    "not a pdf",
+    "instead of a pdf",
+    "markdown format",
+    "no other documents",
+    "no other sources",
+    "other provided",
+    "remaining documents",
 )
 
 
@@ -73,6 +93,49 @@ def is_honest_disclosure(text: str) -> bool:
     """Return True when a sentence/answer explicitly discloses missing or unsupported evidence."""
     low = (text or "").lower()
     return any(cue in low for cue in _DISCLOSURE_CUES)
+
+
+def has_clause_polarity_conflict(snippet: str, answer_text: str) -> bool:
+    """Return True only when an overlapping clause reverses negation polarity vs snippet.
+
+    Compares aligned answer sentences/clauses against matching snippet clauses rather than
+    XOR-ing unrelated negation words across an entire multi-sentence answer.
+    """
+    ans_clauses = [
+        c.strip()
+        for c in re.split(r"(?<=[.!?])\s+|\n+|;\s*", answer_text or "")
+        if c.strip() and not is_honest_disclosure(c)
+    ]
+    snip_clauses = [
+        c.strip()
+        for c in re.split(r"(?<=[.!?])\s+|\n+|;\s*", snippet or "")
+        if c.strip()
+    ]
+    if not ans_clauses or not snip_clauses:
+        return False
+
+    best_same_polarity = False
+    saw_conflict = False
+    for ac in ans_clauses:
+        ac_toks = _content_tokens(ac)
+        if not ac_toks:
+            continue
+        ac_negs = set(_WORD_RE.findall(ac.lower())) & _NEGATION_TOKENS
+        for sc in snip_clauses:
+            sc_toks = _content_tokens(sc)
+            if not sc_toks:
+                continue
+            shared = ac_toks & sc_toks
+            req = 2 if (len(ac_toks) >= 4 and len(sc_toks) >= 4) else 1
+            if len(shared) < req:
+                continue
+            sc_negs = set(_WORD_RE.findall(sc.lower())) & _NEGATION_TOKENS
+            if bool(ac_negs) == bool(sc_negs):
+                best_same_polarity = True
+            else:
+                saw_conflict = True
+
+    return saw_conflict and not best_same_polarity
 
 
 def _content_tokens(text: str) -> Set[str]:
@@ -276,7 +339,7 @@ class Verifier:
                 )
             if has_attached_evidence:
                 _add(self._citation_correctness_check(output))
-                _add(self._factual_support_check(output))
+                _add(self._factual_support_check(output, query=query))
                 _add(
                     self._conflict_resolution_check(
                         output=output,
@@ -482,8 +545,6 @@ class Verifier:
 
         answer_tokens = _content_tokens(answer_text)
         answer_numbers = _extract_numbers(answer_text)
-        answer_negs = set(_WORD_RE.findall(answer_text.lower())) & _NEGATION_TOKENS
-        is_disclosure = is_honest_disclosure(answer_text)
         grounded = False
         polarity_contradiction = False
 
@@ -499,8 +560,7 @@ class Verifier:
                 passage_numbers = _extract_numbers(snippet)
                 if passage_numbers and answer_numbers and answer_numbers.isdisjoint(passage_numbers):
                     continue
-                passage_negs = set(_WORD_RE.findall(snippet.lower())) & _NEGATION_TOKENS
-                if bool(answer_negs) != bool(passage_negs) and not is_disclosure:
+                if has_clause_polarity_conflict(snippet, answer_text):
                     polarity_contradiction = True
                     continue
                 grounded = True
@@ -708,7 +768,9 @@ class Verifier:
             )
         if eval_res["freshness_stale"]:
             ans_lower = str(output.get("text") or "").lower()
-            discloses_stale = any(c in ans_lower for c in ("stale", "outdated", "older", "as of 202", "not current", "limited"))
+            discloses_stale = is_honest_disclosure(ans_lower) or any(
+                c in ans_lower for c in ("stale", "outdated", "older", "as of 202", "not current", "limited")
+            )
             if not discloses_stale:
                 return VerificationCheck(
                     name="evidence_relevance",
@@ -915,7 +977,9 @@ class Verifier:
             reason="inline citations align with retrieved sources",
         )
 
-    def _factual_support_check(self, output: Dict[str, Any]) -> VerificationCheck:
+    def _factual_support_check(
+        self, output: Dict[str, Any], *, query: str = ""
+    ) -> VerificationCheck:
         """Detect material numeric/factual claims in answer sentences absent from retrieved passages."""
         passages = list(output.get("passages") or [])
         text = str(output.get("text") or "").strip()
@@ -929,6 +993,8 @@ class Verifier:
         all_snip_text = " ".join(str(p.get("snippet") or "") for p in passages)
         all_snip_tokens = _content_tokens(all_snip_text)
         all_snip_nums = _extract_numbers(all_snip_text)
+        query_tokens = _content_tokens(query) if query else set()
+        evidence_only_tokens = all_snip_tokens - query_tokens
         provenance_meta = " ".join(
             f"{p.get('source_title') or ''} {p.get('filename') or ''} "
             f"{p.get('page_number') or ''} {p.get('chunk_id') or ''} {p.get('timestamp') or ''}"
@@ -938,13 +1004,26 @@ class Verifier:
             for s in (output.get("sources") or [])
             if isinstance(s, dict)
         )
-        allowed_nums = all_snip_nums | _extract_numbers(provenance_meta)
+        allowed_nums = all_snip_nums | _extract_numbers(provenance_meta) | _extract_numbers(query)
 
         sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
         for sent in sentences:
             if sent.startswith("#") or sent.endswith(":"):
                 continue
             low = sent.lower()
+            s_nums = _extract_numbers(sent)
+            # Catch fabricated numeric metrics/SLAs/prices BEFORE exempting honest disclosure cues
+            # so disclaimer+hallucination traps cannot bypass factual support checks.
+            if s_nums and not s_nums.issubset(allowed_nums) and not any(
+                any(num in str(pn) or str(pn) in num for pn in allowed_nums) for num in s_nums
+            ):
+                return VerificationCheck(
+                    name="factual_support",
+                    passed=False,
+                    status="failed",
+                    method="heuristic",
+                    reason=f"answer includes numeric metric(s) {sorted(s_nums - allowed_nums)} unsupported by retrieved passages",
+                )
             if is_honest_disclosure(sent) or any(
                 cue in low
                 for cue in (
@@ -957,20 +1036,8 @@ class Verifier:
                 )
             ):
                 continue
-            s_nums = _extract_numbers(sent)
             s_toks = _content_tokens(sent) - {"according", "additional", "context", "source", "sources"}
-            # Catch fabricated numeric metrics/SLAs/prices absent from all passages and provenance dates/titles
-            if s_nums and not s_nums.issubset(allowed_nums) and not any(
-                any(num in str(pn) or str(pn) in num for pn in allowed_nums) for num in s_nums
-            ):
-                return VerificationCheck(
-                    name="factual_support",
-                    passed=False,
-                    status="failed",
-                    method="heuristic",
-                    reason=f"answer includes numeric metric(s) {sorted(s_nums - allowed_nums)} unsupported by retrieved passages",
-                )
-            # Catch substantive declarative sentence with 6+ content tokens having zero overlap with retrieved passages
+            # Catch substantive declarative sentence with zero overlap or borrowing ONLY query keywords without evidence terms
             if len(s_toks) >= 6 and len(s_toks & all_snip_tokens) == 0:
                 return VerificationCheck(
                     name="factual_support",
@@ -978,6 +1045,22 @@ class Verifier:
                     status="failed",
                     method="heuristic",
                     reason="answer contains a substantive factual claim ungrounded in retrieved passages",
+                )
+            non_query_claim_toks = s_toks - query_tokens
+            if (
+                query_tokens
+                and len(evidence_only_tokens) >= 3
+                and len(s_toks) >= 6
+                and len(non_query_claim_toks) >= 4
+                and len(non_query_claim_toks & evidence_only_tokens) == 0
+                and not (s_nums and s_nums.issubset(allowed_nums))
+            ):
+                return VerificationCheck(
+                    name="factual_support",
+                    passed=False,
+                    status="failed",
+                    method="heuristic",
+                    reason="answer overlaps query terms but asserts factual claims absent from retrieved passage evidence",
                 )
         return VerificationCheck(
             name="factual_support",

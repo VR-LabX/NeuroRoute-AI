@@ -645,12 +645,13 @@ async def test_exact_zero_cost_cap_and_permanent_provider_failures_no_mock_fallb
     assert rec_calc.validation_status == "passed"
     assert rec_calc.answer == "27"
 
+    # Strict $0.00 cap blocks paid LLM execution upfront without overspending $0.00
     zero_llm_rec_plan = Plan(
         run_id="r_zero_llm_rec",
         max_retries=2,
         nodes=[
             Node(
-                node_id="m_free",
+                node_id="m_paid",
                 component_type="model",
                 component="mock-model",
                 input={"prompt": "[trigger-recovery] zero budget"},
@@ -663,7 +664,30 @@ async def test_exact_zero_cost_cap_and_permanent_provider_failures_no_mock_fallb
     await ex_zero_rec.execute()
     rec_zero = ex_zero_rec.build_receipt()
     assert rec_zero.stop_reason == "budget_exhausted"
-    assert rec_zero.model_calls == 1
+    assert rec_zero.model_calls == 0
+    assert (rec_zero.cost_usd or 0.0) == 0.0
+
+    # Exact initial-node cost cap ($0.0008) allows initial call once and blocks paid recovery
+    exact_llm_rec_plan = Plan(
+        run_id="r_exact_llm_rec",
+        max_retries=2,
+        nodes=[
+            Node(
+                node_id="m_exact",
+                component_type="model",
+                component="mock-model",
+                input={"prompt": "[trigger-recovery] exact budget"},
+            )
+        ],
+        route=["mock-model"],
+        dependencies={"task_type": "general", "mode": "balanced", "max_cost_usd": 0.0008},
+    )
+    ex_exact_rec = BoundedExecutor(Run(run_id="r_exact_llm_rec", mode="balanced"), exact_llm_rec_plan)
+    await ex_exact_rec.execute()
+    rec_exact = ex_exact_rec.build_receipt()
+    assert rec_exact.stop_reason == "budget_exhausted"
+    assert rec_exact.model_calls == 1
+    assert rec_exact.cost_usd == pytest.approx(0.0008)
 
     # 2. Permanent 401/402 stops without mock fallback and receipt separates planned vs executed
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)

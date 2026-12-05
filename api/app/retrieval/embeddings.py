@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 from typing import Dict, List, Optional, Tuple
 
@@ -101,6 +102,95 @@ class EmbeddingProvider:
                 f"Embedding model '{self.model_name}' returned an empty query vector."
             )
         return vectors[0]
+
+
+class OnnxMiniLMEmbeddingProvider(EmbeddingProvider):
+    """Lightweight ONNX `all-MiniLM-L6-v2` provider via ChromaDB (no PyTorch; fits 512MB containers)."""
+
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
+        self.model_name = model_name
+        self._dimension: Optional[int] = None
+        self._ef: Optional[object] = None
+
+    def _get_ef(self):
+        with _MODEL_LOCK:
+            if self._ef is not None:
+                return self._ef
+            cached = _MODEL_CACHE.get(("onnx", self.model_name, True))
+            if cached is not None:
+                self._ef = cached
+                return cached
+            try:
+                from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2  # type: ignore
+
+                ef = ONNXMiniLM_L6_V2()
+            except Exception as exc:
+                raise EmbeddingModelUnavailableError(
+                    f"Failed to initialize ONNXMiniLM_L6_V2 embedder: {type(exc).__name__}"
+                ) from exc
+            _MODEL_CACHE[("onnx", self.model_name, True)] = ef
+            self._ef = ef
+            return ef
+
+    @property
+    def dimension(self) -> int:
+        if self._dimension is not None:
+            return self._dimension
+        probe = self.embed_documents(["dimension check"])
+        dim = len(probe[0]) if probe and probe[0] else 0
+        if dim <= 0:
+            raise EmbeddingModelUnavailableError(
+                f"ONNX embedding model '{self.model_name}' returned invalid dimension."
+            )
+        self._dimension = dim
+        return dim
+
+    def health_check(self) -> bool:
+        try:
+            return self.dimension > 0
+        except RetrievalError:
+            return False
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        ef = self._get_ef()
+        try:
+            raw = ef(texts)
+        except Exception as exc:
+            raise EmbeddingModelUnavailableError(
+                f"ONNX embedding generation failed for '{self.model_name}': {type(exc).__name__}"
+            ) from exc
+        vectors: List[List[float]] = []
+        for row in raw:
+            vec = row.tolist() if hasattr(row, "tolist") else list(row)
+            float_vec = l2_normalize([float(x) for x in vec])
+            if not float_vec:
+                raise EmbeddingModelUnavailableError(
+                    f"ONNX embedding model '{self.model_name}' produced an empty vector."
+                )
+            if self._dimension is None:
+                self._dimension = len(float_vec)
+            vectors.append(float_vec)
+        return vectors
+
+
+def get_default_embedding_provider(
+    model_name: str = "all-MiniLM-L6-v2",
+    *,
+    device: str = "cpu",
+) -> EmbeddingProvider:
+    """Select SentenceTransformer when explicitly active/available, else lightweight ONNX MiniLM."""
+    backend = os.environ.get("EMBEDDING_PROVIDER", "auto").strip().lower()
+    if backend == "onnx":
+        return OnnxMiniLMEmbeddingProvider(model_name=model_name)
+    if backend == "sentence_transformers":
+        return SentenceTransformerEmbeddingProvider(model_name=model_name, device=device)
+    try:
+        import sentence_transformers  # noqa: F401
+        return SentenceTransformerEmbeddingProvider(model_name=model_name, device=device)
+    except Exception:
+        return OnnxMiniLMEmbeddingProvider(model_name=model_name)
 
 
 _MODEL_LOCK = threading.RLock()

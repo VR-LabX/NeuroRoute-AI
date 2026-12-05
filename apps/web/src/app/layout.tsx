@@ -2,9 +2,9 @@ import "./globals.css";
 import DotWaveBackground from "@/components/DotWaveBackground";
 
 export const metadata = {
-  title: "NeuroRoute — Self-Optimizing AI Inference Engine",
+  title: "NeuroRoute — Adaptive AI Inference",
   description:
-    "The right intelligence. The right evidence. The right amount of compute.",
+    "Agentic orchestration, adaptive execution, retrieval-grounded generation, and evidence-aware verification.",
 };
 
 export default function RootLayout({

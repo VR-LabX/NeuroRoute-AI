@@ -62,18 +62,18 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
   const plannedCount = receipt.route.length;
 
   return (
-    <div className="rounded-2xl border border-zinc-200 bg-white shadow-xs p-5 space-y-5">
+    <div className="nr-card-surface bg-white rounded-2xl border border-zinc-200 p-5 space-y-5">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-bold text-zinc-600 uppercase tracking-wider flex items-center gap-2">
+        <h3 className="text-xs font-bold text-zinc-700 uppercase tracking-[0.08em] flex items-center gap-2">
           <Gauge className="w-3.5 h-3.5 text-zinc-900" /> Guardrails &amp; Receipt
         </h3>
-        <span className="px-2 py-0.5 rounded bg-zinc-100 border border-zinc-200 text-[10px] font-mono text-zinc-700">
+        <span className="px-2 py-0.5 rounded-md bg-zinc-100 border border-zinc-200 text-[10px] font-mono text-zinc-700 nr-tabular">
           {executedCount}/{plannedCount} steps run
         </span>
       </div>
 
       {/* Compact Run Accounting Summary */}
-      <dl className="grid grid-cols-2 gap-2.5 text-[11px] rounded-xl border border-zinc-200 bg-zinc-50/70 p-3">
+      <dl className="grid grid-cols-2 gap-2.5 text-[11px] rounded-xl border border-zinc-200 bg-zinc-50 p-3">
         <div>
           <dt className="text-[10px] text-zinc-500 uppercase font-semibold">Verification</dt>
           <dd className="font-semibold text-zinc-950 mt-0.5">{verif.label}</dd>
@@ -111,7 +111,7 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
       </dl>
 
       {/* Confidence Rubric (non-probabilistic) */}
-      <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3.5 space-y-2.5">
+      <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 space-y-2.5">
         <div className="flex items-center justify-between text-xs">
           <span className="font-semibold text-zinc-700 flex items-center gap-1.5">
             <Shield className="w-3.5 h-3.5 text-zinc-600" /> Evidence Rubric
@@ -135,7 +135,7 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
         </div>
         {analysis && (
           <div className="flex items-center justify-between text-[11px] text-zinc-600 pt-0.5">
-            <span>Risk ≠ Complexity</span>
+            <span>Risk vs. Complexity</span>
             <span className="font-medium text-zinc-900 capitalize">
               {analysis.risk ?? "low"} risk / {analysis.complexity ?? "low"} complexity
             </span>
@@ -162,7 +162,13 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
                 </span>
               </div>
               <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
-                <div className="h-full bg-emerald-600" style={{ width: `${costPct}%` }} />
+                <div
+                  className={cn(
+                    "h-full transition-all duration-300 motion-reduce:transition-none rounded-full",
+                    costPct >= 90 ? "bg-rose-600" : costPct >= 70 ? "bg-amber-500" : "bg-emerald-600"
+                  )}
+                  style={{ width: `${costPct}%` }}
+                />
               </div>
             </div>
 
@@ -191,7 +197,13 @@ export default function ReceiptCard({ receipt, run, analysis }: ReceiptCardProps
                 </div>
                 {maxTokens != null && (
                   <div className="w-full bg-zinc-100 h-1.5 rounded-full overflow-hidden">
-                    <div className="h-full bg-indigo-600" style={{ width: `${tokensPct}%` }} />
+                    <div
+                      className={cn(
+                        "h-full transition-all duration-300 motion-reduce:transition-none rounded-full",
+                        tokensPct >= 90 ? "bg-rose-600" : tokensPct >= 70 ? "bg-amber-500" : "bg-zinc-900"
+                      )}
+                      style={{ width: `${tokensPct}%` }}
+                    />
                   </div>
                 )}
               </div>

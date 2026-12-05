@@ -405,11 +405,30 @@ export interface BenchmarkReportData {
   benchmark_mode?: "live" | "mock" | "auto" | string;
   dataset_version?: string;
   dataset_case_count?: number;
+  selected_cases?: number;
   attempted_cases?: number;
   completed_cases?: number;
+  skipped_cases?: number;
   stopped_reason?: string;
+  is_incomplete_run?: boolean;
+  incomplete_run_warning?: string | null;
+  case_reconciliation?: {
+    reconciles?: boolean;
+    selected_cases?: number;
+    diagnostics?: string[];
+    baseline?: Record<string, unknown>;
+    adaptive?: Record<string, unknown>;
+    controlled_baseline?: Record<string, unknown>;
+  };
   seed?: number;
   policy_version?: string;
+  evaluator_version?: string;
+  budget_policy?: {
+    benchmark_max_cost_usd?: number | null;
+    per_run_default_max_cost_usd?: number | null;
+    per_run_default_max_model_calls?: number | null;
+    per_case_timeout_s?: number | null;
+  };
   live_comparison_status?:
     | "executed"
     | "partial_or_interrupted"
@@ -441,10 +460,13 @@ export interface BenchmarkReportData {
     adaptive_wins?: number;
     ties?: number;
     losses?: number;
+    disagreements?: number;
     statistically_significant?: boolean;
     small_sample?: boolean;
     sample_size_note?: string;
     accuracy_delta_ci95?: number[] | null;
+    accuracy_delta_bootstrap_ci95?: number[] | null;
+    mcnemar_p_value?: number | null;
     cost_delta_ci95?: number[] | null;
   };
   execution_mode_summary?: {
